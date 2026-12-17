@@ -1,0 +1,48 @@
+module;
+#include <windows.h>
+
+module kivovik.keyboard_route;
+
+import std;
+
+namespace kivovik {
+bool KeyboardRoute::held() const
+{
+    return std::ranges::any_of(pressed, [](int code) { return code != 0; });
+}
+
+int KeyboardRoute::scanFor(unsigned vk, unsigned scan, bool extended)
+{
+    if (!vk || vk >= 256 || vk == VK_PACKET) return 0;
+    // Virtual keyboards can supply just the virtual key. Keep hardware scans intact.
+    const auto mapped = (scan & 0xff) ? scan : MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+    if (!(mapped & 0xff)) return 0;
+    return int(mapped & 0xff) | (extended || (mapped & 0xff00) == 0xe000 ? 0x100 : 0);
+}
+
+std::pair<KeyRoute, int> KeyboardRoute::decide(unsigned vk, unsigned scan, bool extended, bool down, bool active)
+{
+    const auto mapped = scanFor(vk, scan, extended);
+    if (!mapped) return {KeyRoute::local, 0};
+    if (vk == VK_CONTROL) vk = (mapped & 0x100) ? VK_RCONTROL : VK_LCONTROL;
+    if (vk == VK_MENU) vk = (mapped & 0x100) ? VK_RMENU : VK_LMENU;
+    if (vk == VK_SHIFT) vk = (mapped & 0xff) == 0x36 ? VK_RSHIFT : VK_LSHIFT;
+    const int owned = pressed[vk];
+    if (!active) {
+        if (!down) pressed[vk] = 0;
+        return {owned ? KeyRoute::swallow : KeyRoute::local, 0};
+    }
+    if (!down) return owned ? std::pair{KeyRoute::remote, std::exchange(pressed[vk], 0)}
+                            : std::pair{KeyRoute::local, 0};
+
+    const bool control = pressed[VK_LCONTROL] || pressed[VK_RCONTROL];
+    const bool alt = pressed[VK_LMENU] || pressed[VK_RMENU];
+    const bool shift = pressed[VK_LSHIFT] || pressed[VK_RSHIFT];
+    if ((vk == VK_DELETE && control && alt) || (vk == 'L' && (pressed[VK_LWIN] || pressed[VK_RWIN])))
+        return {KeyRoute::local, 0};
+    if (!owned) pressed[vk] = mapped;
+    if (vk == VK_F12) return {KeyRoute::release, 0};
+    if (vk == 'X' && control && alt && shift) return {KeyRoute::fullScreen, 0};
+    return {KeyRoute::remote, pressed[vk]};
+}
+}
