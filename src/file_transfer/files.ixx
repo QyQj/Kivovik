@@ -8,12 +8,13 @@ enum class FileState { idle, connecting, running, paused, complete, cancelled, f
 
 struct FileRequest {
     FileOperation operation = FileOperation::list;
-    // Absolute path on the host. An empty list path requests its fixed drives.
+    // Absolute path on the host. An empty path lists drives unless the initial desktop was requested.
     std::wstring remoteDirectory;
     std::wstring localDirectory;
     // Upload sources are absolute local paths. Downloads name children of remoteDirectory.
     std::vector<std::wstring> names;
     unsigned limitMbps = 8;
+    bool openDesktop = false;
 };
 
 struct FileEntry {
@@ -29,6 +30,7 @@ struct FileProgress {
     std::wstring error;
     std::uint64_t done = 0, total = 0;
     unsigned bytesPerSecond = 0;
+    std::wstring remoteDirectory;
     std::shared_ptr<const std::vector<FileEntry>> entries;
     bool busy() const { return state == FileState::connecting || state == FileState::running || state == FileState::paused; }
 };

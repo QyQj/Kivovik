@@ -2,6 +2,7 @@ module;
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <windows.h>
 
@@ -50,8 +51,27 @@ void checkFileTransfer()
                       << " host: " << QString::fromStdWString(host.fileProgress().error).toStdString() << '\n';
         require((report.state == FileState::complete) == success, "Correct file transfer outcome");
     };
-    require(controller.startFiles({}), "List fixed drives as soon as control is granted");
+    require(!controller.startFiles({.operation = FileOperation::upload, .remoteDirectory = path("host"),
+                                    .names = {path("local/empty")}, .openDesktop = true})
+            && !controller.startFiles({.remoteDirectory = path("host"), .openDesktop = true}),
+            "Only the initial empty directory listing can request the desktop");
+    const auto desktop = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation).toStdWString();
+    bool readable = false;
+    try {
+        listLocalFiles(desktop);
+        readable = true;
+    } catch (const std::runtime_error& error) {
+        std::cout << "File TLS: desktop unavailable, checking drive fallback: " << error.what() << '\n';
+    }
+    require(controller.startFiles({.openDesktop = true}), "Request the host desktop without configuring a path");
     finish();
+    const auto initial = controller.fileProgress();
+    require(initial.entries && initial.remoteDirectory == (readable ? desktop : std::wstring{}),
+            "Report the directory actually opened on the host");
+    std::cout << (readable ? "File TLS: opened the host desktop.\n" : "File TLS: opened the drive list.\n");
+    require(controller.startFiles({}), "Return to the drive list after opening the desktop");
+    finish();
+    require(controller.fileProgress().remoteDirectory.empty(), "The drive list has no transfer target");
     const auto drives = controller.fileProgress().entries;
     const auto drive = root.absolutePath().left(3).toStdWString();
     require(drives && std::ranges::any_of(*drives, [&](const FileEntry& entry) {
@@ -71,7 +91,8 @@ void checkFileTransfer()
     require(root.exists("host/资料/空目录"), "Empty folder survives upload");
     require(controller.startFiles({FileOperation::list, path("host")}), "List the upload destination");
     finish();
-    require(controller.fileProgress().entries && controller.fileProgress().entries->size() == 3, "List the remote directory");
+    require(controller.fileProgress().remoteDirectory == path("host") && controller.fileProgress().entries
+            && controller.fileProgress().entries->size() == 3, "List the requested remote directory");
     require(controller.startFiles({FileOperation::download, path("host"), path("download"), {L"资料", L"empty"}}), "Download selected directory");
     finish();
     same("download/资料/内容.bin", data);

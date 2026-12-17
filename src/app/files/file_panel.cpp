@@ -90,7 +90,7 @@ public:
         remotePath.clear();
         remote.clear();
         request = {};
-        listingPath.clear();
+        firstRemoteListing = true;
         task.clear();
         error.clear();
         emit remoteChanged();
@@ -129,7 +129,8 @@ public:
     Q_INVOKABLE void listRemote(QString path)
     {
         if (timer.isActive()) return;
-        start({FileOperation::list, path.toStdWString()});
+        start({.operation = FileOperation::list, .remoteDirectory = path.toStdWString(),
+               .openDesktop = firstRemoteListing && path.isEmpty()});
     }
 
     Q_INVOKABLE void transfer(bool upload, const QStringList& names, int limit, bool external = false)
@@ -172,7 +173,8 @@ private:
     bool readingLocal = false;
     bool polling = false;
     unsigned serial = 0;
-    QString localPath, remotePath, listingPath, localError, error;
+    bool firstRemoteListing = true;
+    QString localPath, remotePath, localError, error;
     QVariantList local, remote;
     QVariantMap task;
     FileRequest request;
@@ -206,9 +208,7 @@ private:
         if (!accepted) {
             error = tr("无法启动传输，请检查远控连接或稍后重试。");
         } else {
-            if (next.operation == FileOperation::list) {
-                listingPath = QString::fromStdWString(next.remoteDirectory);
-            } else {
+            if (next.operation != FileOperation::list) {
                 request = std::move(next);
                 task.clear();
             }
@@ -226,8 +226,10 @@ private:
         error = QString::fromStdWString(value.error);
         if (value.operation == FileOperation::list) {
             if (complete && value.entries) {
-                if (remotePath != listingPath) discardRetry();
-                remotePath = listingPath;
+                firstRemoteListing = false;
+                const auto path = QString::fromStdWString(value.remoteDirectory);
+                if (remotePath != path) discardRetry();
+                remotePath = path;
                 remote.clear();
                 for (const auto& item : *value.entries)
                     remote.append(entry(QString::fromStdWString(item.name), item.directory, item.size));

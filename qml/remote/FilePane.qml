@@ -59,10 +59,10 @@ Frame {
                 onClicked: pane.openDirectory("..")
             }
             ToolButton {
-                text: qsTr("选择…")
-                enabled: !pane.busy
-                visible: !pane.remote
-                onClicked: pane.chooseDirectory()
+                objectName: "chooseDirectory"
+                text: pane.remote ? qsTr("此电脑") : qsTr("选择…")
+                enabled: !pane.busy && !pane.showingDrives
+                onClicked: pane.remote ? pane.navigate("") : pane.chooseDirectory()
             }
         }
         Label {
@@ -124,13 +124,14 @@ Frame {
                     anchors.rightMargin: 14
                     spacing: 8
                     CheckBox {
+                        Layout.preferredWidth: 32
                         visible: !pane.showingDrives
                         checked: row.marked
                         Accessible.name: qsTr("选择 %1").arg(row.modelData.name)
                         onClicked: pane.select(row.modelData.name, true)
                     }
                     Label {
-                        text: pane.showingDrives ? "\ueeda" : row.modelData.folder ? "\ue8b7" : "\ue8a5"
+                        text: pane.showingDrives ? "\ueda2" : row.modelData.folder ? "\ue8b7" : "\ue8a5"
                         font.family: "Segoe Fluent Icons"
                         Accessible.ignored: true
                     }

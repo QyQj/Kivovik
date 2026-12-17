@@ -25,13 +25,15 @@ bool Session::startFiles(FileRequest request)
     auto& s = *impl;
     if (s.view.state != SessionState::controlling || s.reconnect || s.transfer.busy()
         || request.operation > FileOperation::download || request.limitMbps < 1 || request.limitMbps > 1000
+        || (request.openDesktop && (request.operation != FileOperation::list || !request.remoteDirectory.empty()))
         || request.names.size() > 50000
         || (request.operation != FileOperation::list && (request.names.empty() || request.remoteDirectory.empty()))) return false;
     const auto id = secureRandom(16);
     if (id.isEmpty()) return false;
     s.transfer.prepare(std::move(request), id);
-    s.sendControl({{"type", "fileOpen"}, {"id", s.hexField(id)}, {"op", int(s.transfer.request.operation)},
-                   {"limit", int(s.transfer.request.limitMbps)}});
+    const auto& task = s.transfer.request;
+    s.sendControl({{"type", "fileOpen"}, {"id", s.hexField(id)}, {"op", int(task.operation)},
+                   {"limit", int(task.limitMbps)}, {"desktop", task.openDesktop}});
     return true;
 }
 
@@ -69,7 +71,8 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
             sendControl({{"type", "fileReject"}, {"id", hexField(id)}});
             return true;
         }
-        transfer.prepare({.operation = operation, .limitMbps = unsigned(limit)}, id);
+        const bool desktop = operation == FileOperation::list && message.value("desktop").toBool();
+        transfer.prepare({.operation = operation, .limitMbps = unsigned(limit), .openDesktop = desktop}, id);
         transfer.token = secureRandom(32);
         transfer.listener.acceptConnection = [this](qintptr descriptor) {
             transfer.listener.close();
@@ -80,7 +83,7 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
             return true;
         }
         sendControl({{"type", "filePort"}, {"id", hexField(id)}, {"port", transfer.listener.serverPort()},
-                     {"token", hexField(transfer.token)}});
+                     {"token", hexField(transfer.token)}, {"desktop", desktop}});
         return true;
     }
     if (transfer.id != id || !transfer.busy()) return true;
@@ -93,6 +96,8 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
         const auto port = message.value("port").toInt();
         transfer.token = decodeHex(message, "token", 32);
         if (port < 1 || port > 65535 || transfer.token.isEmpty()) return false;
+        // Older v21 hosts only return entries for the requested path.
+        transfer.request.openDesktop = transfer.request.openDesktop && message.value("desktop").toBool();
         transfer.run(transport, quint16(port));
     } else return false;
     return true;

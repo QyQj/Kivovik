@@ -1,6 +1,8 @@
 module;
+#include <QStandardPaths>
 #include <QString>
 #include <QStringList>
+#include <QtLogging>
 
 module kivovik.session:file_exchange;
 
@@ -13,6 +15,18 @@ import kivovik.files;
 import std;
 
 namespace kivovik::files {
+std::pair<QString, std::vector<FileEntry>> desktopListing(const Progress& progress)
+{
+    try {
+        const Directory desktop(QStandardPaths::writableLocation(QStandardPaths::DesktopLocation));
+        return {desktop.path, list(desktop, progress)};
+    } catch (const std::runtime_error& failure) {
+        progress.checkpoint();
+        qWarning("Cannot list the remote desktop, showing drives: %s", failure.what());
+        return {QString{}, fixedDrives()};
+    }
+}
+
 void hostExchange(FileStream& stream, FileRequest request)
 {
     const auto path = stream.text();
@@ -31,7 +45,14 @@ void hostExchange(FileStream& stream, FileRequest request)
         }
         sendFiles(stream, request, &source);
     } else {
-        const auto entries = path.isEmpty() ? fixedDrives() : list(Directory(path), stream.progress);
+        std::vector<FileEntry> entries;
+        if (request.openDesktop) {
+            auto [directory, items] = desktopListing(stream.progress);
+            stream.text(directory);
+            entries = std::move(items);
+        } else {
+            entries = path.isEmpty() ? fixedDrives() : list(Directory(path), stream.progress);
+        }
         stream.put(entries.size());
         for (const auto& entry : entries) {
             stream.text(QString::fromStdWString(entry.name));
@@ -44,7 +65,7 @@ void hostExchange(FileStream& stream, FileRequest request)
 
 void clientExchange(FileStream& stream, const FileRequest& request)
 {
-    const auto path = QString::fromStdWString(request.remoteDirectory);
+    auto path = QString::fromStdWString(request.remoteDirectory);
     stream.text(path);
     if (request.operation == FileOperation::upload) {
         sendFiles(stream, request, nullptr);
@@ -58,6 +79,13 @@ void clientExchange(FileStream& stream, const FileRequest& request)
         }
         receiveFiles(stream, destination, request.names);
     } else {
+        if (request.openDesktop) {
+            path = stream.text();
+            if (!path.isEmpty()) {
+                check(isDriveRoot(path.left(3)), "远端桌面路径无效。");
+                components(path.mid(3));
+            }
+        }
         const auto count = stream.number(path.isEmpty() ? 26 : maxEntries);
         std::vector<FileEntry> entries;
         std::size_t chars = 0;
@@ -71,7 +99,7 @@ void clientExchange(FileStream& stream, const FileRequest& request)
             check(chars <= 8 * 1024 * 1024, "目录内容过多。");
             entries.push_back({name.toStdWString(), folder, size});
         }
-        stream.progress.directory(std::move(entries));
+        stream.progress.directory(path.toStdWString(), std::move(entries));
     }
 }
 }

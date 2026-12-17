@@ -43,7 +43,7 @@ Item {
         function init() {
             model.reset()
             model.busy = false
-            model.remotePath = "D:/"
+            model.remotePath = "D:/已重定向/桌面"
             bridge.controlling = true
             const comp = Qt.createComponent(Qt.resolvedUrl("../../qml/remote/FileWindow.qml"))
             verify(comp.status === Component.Ready, comp.errorString())
@@ -117,6 +117,25 @@ Item {
             tryCompare(panel, "incoming", [])
             compare(model.sent.length, 0)
         }
+        function test_desktopToDrivesAndReopen() {
+            const pane = findChild(panel.contentItem, "remotePane")
+            verify(!!pane, "Remote pane")
+            const drives = findChild(pane, "chooseDirectory")
+            verify(!!drives, "Drive picker")
+            compare(drives.text, "此电脑")
+            compare(pane.path, "D:/已重定向/桌面")
+            verify(panel.canUpload && panel.canDownload)
+            mouseClick(drives)
+            tryCompare(model, "requestedPath", "")
+            model.remotePath = ""
+            model.busy = false
+            verify(!drives.enabled && !panel.canUpload && !panel.canDownload)
+            model.remotePath = "D:/资料"
+            panel.close()
+            tryCompare(panel, "visible", false)
+            panel.show()
+            tryCompare(model, "requestedPath", "D:/资料")
+        }
         function test_driveListAndParentNavigation() {
             const pane = findChild(panel.contentItem, "remotePane")
             verify(!!pane, "Remote pane")
@@ -162,7 +181,7 @@ Item {
             tryVerify(() => !!findChild(panel.contentItem, "remoteRow1"))
             const row = findChild(panel.contentItem, "remoteRow1")
             mouseDoubleClickSequence(row, 140, 20)
-            tryCompare(model, "requestedPath", "D:/资料")
+            tryCompare(model, "requestedPath", "D:/已重定向/桌面/资料")
             compare(panel.canUpload, false)
             compare(panel.canDownload, false)
             model.busy = false
