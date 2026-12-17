@@ -1,0 +1,463 @@
+export module kivovik.video;
+
+import std;
+export import kivovik.congestion;
+export import :encoder_backend;
+export import :decoder_backend;
+
+export namespace kivovik {
+inline constexpr int desktopFrameMaxDimension = 8192;
+inline constexpr int desktopFrameMaxPixels = 8192 * 4320;
+inline constexpr int defaultDesktopFrameRate = 60;
+inline constexpr int minDesktopFrameRate = 15;
+inline constexpr int maxDesktopFrameRate = 144;
+inline constexpr std::size_t maxDesktopFrameBytes = 4 * 1024 * 1024;
+inline constexpr std::uint32_t defaultVideoBitrate = 12'000'000;
+inline constexpr std::uint32_t minVideoBitrate = 1'000'000;
+inline constexpr std::uint32_t minEncoderBitrate = 400'000;
+inline constexpr std::uint32_t maxVideoBitrate = 100'000'000;
+
+enum class VideoCodec : std::uint8_t { h264, hevc, av1 };
+enum class EncoderPreference : std::uint8_t { automatic, hardware, software };
+enum class VideoEncoder : std::uint8_t { software, hardware };
+enum class CaptureBackend : std::uint8_t { wgc, dxgi };
+
+constexpr bool usesVideoPipeline(VideoCodec codec)
+{
+    return codec == VideoCodec::h264 || codec == VideoCodec::hevc || codec == VideoCodec::av1;
+}
+
+inline constexpr std::array videoCodecs{VideoCodec::h264, VideoCodec::hevc, VideoCodec::av1};
+
+constexpr std::uint32_t codecBit(VideoCodec codec)
+{
+    return 1u << std::to_underlying(codec);
+}
+
+inline constexpr std::uint32_t allVideoCodecs = codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc) | codecBit(VideoCodec::av1);
+
+struct DisplayResolution {
+    int width = 0;
+    int height = 0;
+
+    bool operator==(const DisplayResolution&) const = default;
+};
+
+struct VideoCapabilities {
+    DisplayResolution display;
+    std::vector<DisplayResolution> resolutions;
+    std::uint32_t hardwareCodecs = 0;
+    std::uint32_t softwareCodecs = codecBit(VideoCodec::h264);
+    bool canRenderLocalCursor = true;
+    bool canSelectVideoEncryption = true;
+    bool canSelectFrameRate = true;
+    bool chroma444 = false;
+
+    bool canUseDxgi = false;
+    bool canUseAmfRoi = false;
+    std::uint32_t hardwareDecoders = 0;
+
+    bool operator==(const VideoCapabilities&) const = default;
+};
+
+struct VideoSettings {
+    std::uint32_t bitrate = defaultVideoBitrate;
+    DisplayResolution display;
+    VideoCodec codec = VideoCodec::h264;
+    EncoderPreference preference = EncoderPreference::automatic;
+    bool localCursor = false;
+    int frameRate = defaultDesktopFrameRate;
+    bool chroma444 = false;
+
+    CaptureBackend capture = CaptureBackend::wgc;
+    bool roiEnabled = false;
+
+    bool operator==(const VideoSettings&) const = default;
+};
+
+constexpr bool encoderFormatChanged(VideoSettings current, VideoSettings next)
+{
+    return current.frameRate != next.frameRate || current.codec != next.codec || current.chroma444 != next.chroma444;
+}
+
+constexpr bool encoderParametersChanged(VideoSettings current, VideoSettings next)
+{
+    return current.bitrate != next.bitrate || encoderFormatChanged(current, next);
+}
+
+constexpr bool validVideoSettings(VideoSettings settings, unsigned minimumBitrate = minVideoBitrate)
+{
+    return settings.frameRate >= minDesktopFrameRate && settings.frameRate <= maxDesktopFrameRate
+        && settings.bitrate >= minimumBitrate && settings.bitrate <= maxVideoBitrate
+        && settings.codec <= VideoCodec::av1 && settings.preference <= EncoderPreference::software
+        && settings.capture <= CaptureBackend::dxgi
+        && (!settings.roiEnabled || (settings.codec == VideoCodec::h264
+            && settings.preference == EncoderPreference::hardware && !settings.chroma444))
+        && (!settings.chroma444 || (settings.codec == VideoCodec::h264 && settings.preference == EncoderPreference::hardware));
+}
+
+constexpr bool validVideoSize(int width, int height)
+{
+    return width >= 48 && width <= desktopFrameMaxDimension && height >= 48 && height <= desktopFrameMaxDimension
+        && width * height <= desktopFrameMaxPixels && width % 2 == 0 && height % 2 == 0;
+}
+
+inline bool supportedVideoSettings(const VideoCapabilities& capabilities, VideoSettings settings)
+{
+    if (!validVideoSettings(settings) || (settings.capture == CaptureBackend::dxgi && !capabilities.canUseDxgi)
+        || (settings.roiEnabled && !capabilities.canUseAmfRoi)
+        || (!capabilities.canSelectFrameRate && settings.frameRate != defaultDesktopFrameRate)
+        || (!capabilities.canRenderLocalCursor && settings.localCursor)) return false;
+    if (settings.display != DisplayResolution{}
+        && (!validVideoSize(settings.display.width, settings.display.height)
+            || (settings.display != capabilities.display
+                && std::ranges::find(capabilities.resolutions, settings.display) == capabilities.resolutions.end())))
+        return false;
+    if (settings.chroma444 && !capabilities.chroma444) return false;
+    const auto bit = codecBit(settings.codec);
+    return (settings.preference != EncoderPreference::software && (capabilities.hardwareCodecs & bit))
+        || (settings.preference != EncoderPreference::hardware && (capabilities.softwareCodecs & bit));
+}
+
+constexpr VideoCodec defaultVideoCodec(const VideoCapabilities& caps, EncoderPreference preference)
+{
+    if (preference == EncoderPreference::software) return VideoCodec::h264;
+    const auto common = caps.hardwareCodecs & caps.hardwareDecoders;
+    for (auto codec : {VideoCodec::av1, VideoCodec::hevc})
+        if (common & codecBit(codec)) return codec;
+    return VideoCodec::h264;
+}
+
+inline VideoSettings selectVideoPreferences(VideoSettings settings, const VideoCapabilities& caps,
+                                             bool automaticCodec = false)
+{
+    if (!caps.canSelectFrameRate) settings.frameRate = defaultDesktopFrameRate;
+    settings.localCursor &= caps.canRenderLocalCursor;
+    if (!caps.canUseDxgi) settings.capture = CaptureBackend::wgc;
+    if (settings.display != caps.display && !std::ranges::contains(caps.resolutions, settings.display))
+        settings.display = {};
+    if (automaticCodec && !settings.chroma444 && !settings.roiEnabled)
+        settings.codec = defaultVideoCodec(caps, settings.preference);
+    settings.chroma444 &= caps.chroma444;
+    settings.roiEnabled &= caps.canUseAmfRoi && (caps.hardwareCodecs & codecBit(VideoCodec::h264));
+    if (!supportedVideoSettings(caps, settings) && settings.preference != EncoderPreference::software)
+        settings.preference = EncoderPreference::automatic;
+    if (!supportedVideoSettings(caps, settings)) settings.codec = VideoCodec::h264;
+    return settings;
+}
+
+struct HostFrameTiming {
+    int sendGapMs = 0;
+    int captureWorkMs = 0;
+    int sendQueueWaitMs = 0;
+    int emptyCaptures = 0;
+    int imagesWithoutOutput = 0;
+    int socketQueueBytes = 0;
+    int sourceGapMs = 0;
+
+    bool operator==(const HostFrameTiming&) const = default;
+};
+
+struct VideoEncodeTiming {
+    std::chrono::steady_clock::time_point captured, encodeStart, encodeFinish;
+};
+
+enum class DxgiInput { none, direct, copy, retained, unsupported };
+
+struct DxgiFrameTiming {
+    unsigned refreshMilliHz = 0;
+    int gpuPriority = -8;
+    std::int32_t prioritySetResult = 0, priorityReadResult = 0;
+    std::int64_t presentAgeUs = -1, presentGapUs = -1;
+    std::int64_t pollGapUs = -1, maxPollGapUs = -1;
+    std::int64_t maxWakeLateUs = -1, wakeToPollUs = -1;
+    std::int64_t releaseToAcquireUs = -1, acquireCallUs = -1, releaseToPollUs = -1;
+};
+
+struct GpuFrameTiming {
+    DxgiInput input = DxgiInput::none;
+    unsigned timeouts = 0;
+    std::chrono::steady_clock::duration acquire{}, releaseWait{}, release{};
+    std::int64_t copyUs = -1, shaderUs = -1, stageUs = -1, totalUs = -1;
+    bool splitFence = false;
+    DxgiFrameTiming dxgi;
+};
+
+struct PipelineFrameTiming {
+    using Time = std::chrono::steady_clock::time_point;
+    Time acquired{}, prepared{}, requested{}, picked{}, encodeStart{}, encodeFinish{};
+    std::int64_t sourceUs = -1;
+    unsigned accumulatedFrames = 0;
+    unsigned replaced = 0;
+    bool reused = false;
+    Time::duration submitLock{}, submit{}, fenceWait{}, readLock{}, dirtyRead{}, roiBuild{};
+    bool compared = false, bypassed = false, probe = false, roiBuilt = false;
+    GpuFrameTiming gpu;
+};
+
+struct RtpVideoTiming {
+    std::uint16_t encodeStartMs, encodeFinishMs, packetizationMs, pacerExitMs;
+
+    bool operator==(const RtpVideoTiming&) const = default;
+};
+
+struct FrameTiming {
+    std::int64_t number = 0;
+    std::chrono::steady_clock::time_point receivedAt{};
+    std::chrono::steady_clock::time_point dequeuedAt{};
+    int arrivalGapMs = 0;
+    int assembleMs = 0;
+    std::optional<HostFrameTiming> host;
+    std::optional<RtpVideoTiming> rtp;
+    std::chrono::steady_clock::time_point queuedForPresentationAt{};
+};
+
+struct VideoRectangle {
+    int x, y, width, height;
+
+    constexpr bool within(int boundsWidth, int boundsHeight) const {
+        return x >= 0 && y >= 0 && width > 0 && height > 0
+            && x <= boundsWidth - width && y <= boundsHeight - height;
+    }
+    bool operator==(const VideoRectangle&) const = default;
+};
+
+struct DirtyRegionStats {
+    int dirtyBlocks = 0, outputRects = 0;
+    int addedBlocks = 0;
+    int compareUs = 0, regionUs = 0;
+};
+
+struct VideoRecovery {
+    // Tokens name the exact encoded contents of slots 0 and 1.
+    std::array<std::uint64_t, 2> confirmedLtr{};
+    int ltrDistance = 0;
+
+    bool requiresIdr() const { return confirmedLtr == std::array<std::uint64_t, 2>{}; }
+    bool operator==(const VideoRecovery&) const = default;
+};
+
+struct VideoCaptureRate {
+    unsigned bitrate = 0;
+    int frameRate = 0;
+    int minQp = 0;
+    double pendingMs = 0;
+    congestion::RateDecision budget;
+    std::optional<VideoRecovery> recovery;
+    std::function<void()> outputReady;
+    bool outputOnly = false;
+    bool retryHardware = false;
+};
+
+struct AmfH264FrameStats {
+    int frameBudgetRate = 0;
+    int minQp = 0;
+    bool canChangeMinQp = true;
+    std::optional<int> averageQp;
+    unsigned targetBitrate = 0;
+    std::size_t outputBytes = 0;
+    std::optional<int> maxQp;
+    std::size_t maxAuBytes = 0;
+    bool roiAttached = false;
+    double dirtyRatio = -1.0;
+};
+
+struct EncodedVideoFrame {
+    int width = 0;
+    int height = 0;
+    std::vector<std::byte> bytes;
+    bool keyFrame = false;
+    VideoEncoder encoder = VideoEncoder::software;
+    bool streamStart = false;
+    VideoCodec codec = VideoCodec::h264;
+    std::uint32_t encodeTimeUs = 0;
+    bool localCursor = false;
+    int frameRate = defaultDesktopFrameRate;
+
+    FrameTiming timing;
+    bool chroma444 = false;
+    std::optional<DirtyRegionStats> dirtyRegions;
+    std::optional<VideoEncodeTiming> encodeTiming;
+    std::optional<PipelineFrameTiming> pipelineTiming;
+    std::size_t rejectedBytes = 0;
+    std::optional<AmfH264FrameStats> amfH264;
+    bool ltrRecovery = false;
+    std::int8_t markedLtrSlot = -1;
+    std::uint64_t ltrToken = 0;
+    std::optional<congestion::RateDecision> appliedBudget;
+
+    int sourceWidth = 0, sourceHeight = 0;
+    bool drsAtLowestTier = false;
+
+    std::span<const std::byte> bytesWithoutFiller() const;
+    std::optional<std::array<std::span<const std::byte>, 2>> chromaSubframes() const;
+};
+
+struct DecodedVideoFrame {
+    int width;
+    int height;
+    std::shared_ptr<std::uint32_t[]> pixels;
+    std::uint32_t decodeTimeUs = 0;
+    bool hardwareDecoded = false;
+    std::shared_ptr<void> d3d11RgbaTexture;
+    int sourceWidth = 0, sourceHeight = 0;
+};
+
+class SoftwareVideoEncoder {
+public:
+    SoftwareVideoEncoder(int width, int height, VideoSettings settings = {});
+    ~SoftwareVideoEncoder();
+    bool supportsIndependentRefresh() const;
+    bool tryUpdateBitrate(unsigned bitrate);
+    std::optional<EncodedVideoFrame> encode(std::span<const std::uint32_t> bgra, bool refresh = false);
+    std::optional<EncodedVideoFrame> encodeNv12(std::span<const std::byte> nv12, bool refresh = false);
+    std::optional<EncodedVideoFrame> encodeNv12(const CpuNv12View& nv12, bool refresh);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+
+class VideoDecoder {
+public:
+    explicit VideoDecoder(void* d3d11DisplayDevice = nullptr);
+    ~VideoDecoder();
+    std::optional<DecodedVideoFrame> decode(const EncodedVideoFrame& frame);
+    bool decodePacket(const EncodedVideoFrame& frame);
+    std::optional<DecodedVideoFrame> presentLatest(const EncodedVideoFrame& frame);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+
+std::uint32_t availableVideoDecoders();
+struct HardwareDecoderCapabilities {
+    std::uint32_t codecs = 0;
+    bool chroma444 = false;
+};
+HardwareDecoderCapabilities availableHardwareVideoDecoders();
+
+struct CapturePickup {
+    std::chrono::steady_clock::time_point pickedAt;
+    std::int64_t sourceUs, sourceDeltaUs;
+    bool waited, replacedOlder;
+    std::chrono::steady_clock::time_point lastNotification;
+    int sourceGapMs = 0;
+    unsigned accumulatedFrames = 0;
+};
+
+struct CaptureSetupTiming {
+    int wgcMs = -1, dxgiMs = -1, hardwareEncoderMs = -1, softwareEncoderMs = -1;
+    std::string hardwareError;
+    std::string pipelineError;
+    int pipelineRetryMs = -1;
+};
+
+struct CapturePipelineStats {
+    std::uint64_t preprocessed = 0;
+    std::uint64_t overwritten = 0;
+    std::uint64_t staticTicks = 0;
+    unsigned queuedFrames = 0;
+    double pendingMs = 0;
+    bool roiBypassed = false;
+    bool refinementPending = false;
+    std::uint64_t roiProbes = 0;
+    unsigned drsTier = 0;
+    bool drsAtLowestTier = false;
+};
+
+class DesktopVideo {
+public:
+    DesktopVideo();
+    ~DesktopVideo();
+    static int probeHardware();
+    VideoCapabilities capabilities(std::string& error);
+    bool capturedNewImage() const;
+    std::optional<CapturePipelineStats> pipelineStats() const;
+    CaptureSetupTiming takeSetupTiming();
+    void setSettings(VideoSettings settings);
+    void restartEncoder();
+    bool requestIndependentRefresh(VideoRecovery recovery = {});
+    std::optional<EncodedVideoFrame> capture(std::optional<CapturePickup>& pickup, std::string& error,
+                                             VideoCaptureRate rate = {});
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+}
+
+export namespace kivovik {
+class FusedPreprocessUnavailable : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+struct CapturePipelineOptions {
+    EncoderConfig encoder;
+    // Empty selects the injectable offscreen source.
+    std::optional<CaptureBackend> desktopSource;
+    bool localCursor = true;
+    bool allowDynamicResolution = false;
+    bool enableDirtyTracking = true;
+    std::shared_ptr<const EncoderRegistry> registry;
+    std::shared_ptr<std::atomic<bool>> softwareFallback;
+    bool enableRoi = false;
+    bool externallyScheduled = false;
+    bool enableAutoDrs = false;
+    // Called by the encoder thread after publishing a frame.
+    std::function<void()> outputReady;
+};
+
+struct PipelineEncodedFrame {
+    static constexpr std::size_t headerBytes = 24;
+    std::shared_ptr<std::byte[]> slab;
+    DisplayResolution sourceSize;
+    DisplayResolution encodedSize;
+    EncodeFrameResult result;
+    bool fullFrameDirty = false;
+    std::size_t dirtyBlocks = 0;
+    bool streamStart = false;
+
+    bool ltrRecovery = false;
+    std::uint64_t ltrToken = 0;
+    std::optional<congestion::RateDecision> appliedBudget;
+
+    bool drsAtLowestTier = false;
+
+    int sourceGapMs = 0;
+    int encodedFrameRate = 0;
+    std::size_t totalBlocks = 0;
+    PipelineFrameTiming timing;
+
+    std::span<std::byte> header() const { return {slab.get(), headerBytes}; }
+    std::span<const std::byte> payload() const { return {slab.get() + headerBytes, result.payloadBytes}; }
+};
+
+class CapturePipeline {
+public:
+    explicit CapturePipeline(CapturePipelineOptions options);
+    ~CapturePipeline();
+
+    // Offscreen frames contain tightly packed BGRA8 rows. One capture producer
+    // may replace a pending source before the capture thread picks it up.
+    void submitBgra(DisplayResolution size, std::vector<std::uint32_t> pixels);
+    void setEncodedSize(DisplayResolution size);
+    void setFrameRate(int frameRate);
+    void setRefinementPending(bool pending);
+    void setPendingMs(double pendingMs);
+    void setEncoderRate(std::uint32_t targetBitrateBps, std::uint8_t minQp);
+    void requestReference(ReferenceMode mode, std::uint8_t ltrSlot = 0);
+    void requestRecovery(VideoRecovery recovery);
+    void requestFrame(const VideoCaptureRate& rate);
+    CapturePipelineStats stats() const;
+
+    // Exactly one downstream consumer. The slab remains valid until released.
+    std::optional<PipelineEncodedFrame> waitFrame(std::chrono::milliseconds timeout);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+}

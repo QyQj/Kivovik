@@ -1,0 +1,158 @@
+module kivovik.video:frame_payload;
+
+import kivovik.video;
+import std;
+
+namespace kivovik {
+
+inline constexpr std::size_t chromaSubframeHeaderBytes = 2 * sizeof(std::uint32_t);
+
+std::span<const std::byte> av1Payload(std::span<const std::byte> bytes, bool* independent = nullptr)
+{
+    // A trimming-only caller must preserve incomplete samples for the decoder.
+    // A producer checking the frame type must reject malformed output.
+    const auto malformed = independent ? std::span<const std::byte>{} : bytes;
+    if (independent) *independent = false;
+    bool sequence = false, frameHeader = false, shownKey = false, tiles = false;
+    std::size_t offset = 0, pictureEnd = 0;
+    while (offset < bytes.size()) {
+        const auto header = std::to_integer<unsigned>(bytes[offset++]);
+        if (header & 0x81) return malformed;
+        if (header & 4) {
+            if (offset == bytes.size() || (std::to_integer<unsigned>(bytes[offset++]) & 7)) return malformed;
+        }
+        std::uint64_t size = bytes.size() - offset;
+        if (header & 2) {
+            size = 0;
+            for (unsigned shift = 0; ; shift += 7) {
+                if (shift == 56 || offset == bytes.size()) return malformed;
+                const auto part = std::to_integer<unsigned>(bytes[offset++]);
+                size |= std::uint64_t(part & 127) << shift;
+                if (!(part & 128)) break;
+            }
+        }
+        if (size > bytes.size() - offset) return malformed;
+        const auto type = (header >> 3) & 15;
+        if (independent) {
+            if (type == 1) {
+                // Only Main profile video sequences, never reduced still-picture headers.
+                if (frameHeader || size < 2 || (std::to_integer<unsigned>(bytes[offset]) & 0xf8)) return malformed;
+                sequence = true;
+            } else if (type == 3 || type == 6) {
+                if (frameHeader || !size) return malformed;
+                // show_existing_frame=0, frame_type=KEY_FRAME, show_frame=1.
+                shownKey = sequence && (std::to_integer<unsigned>(bytes[offset]) & 0xf0) == 0x10;
+                frameHeader = true;
+                tiles = type == 6 && size > 1;
+            } else if (type == 4) {
+                if (!frameHeader || !size) return malformed;
+                tiles = true;
+            }
+        }
+        offset += static_cast<std::size_t>(size);
+        if (type != 15) pictureEnd = offset;
+    }
+    if (independent) *independent = shownKey && tiles;
+    return bytes.first(pictureEnd);
+}
+
+bool hasIndependentAv1Picture(std::span<const std::byte> bytes)
+{
+    bool independent = false;
+    av1Payload(bytes, &independent);
+    return independent;
+}
+
+namespace {
+std::span<const std::byte> withoutTrailingAnnexBFiller(std::span<const std::byte> bytes, bool hevc)
+{
+    // Filler ends with 0x80 after its 0xff bytes. Skip it without scanning the compressed picture.
+    const std::size_t headerBytes = hevc ? 2 : 1;
+    auto end = bytes.size();
+    for (;;) {
+        auto payload = end;
+        while (payload && bytes[payload - 1] == std::byte{}) --payload;
+        if (!payload || bytes[--payload] != std::byte{0x80}) break;
+        while (payload && bytes[payload - 1] == std::byte{0xff}) --payload;
+        if (payload < headerBytes + 3) break;
+        const auto start = payload - headerBytes - 3;
+        if (bytes[start] != std::byte{} || bytes[start + 1] != std::byte{} || bytes[start + 2] != std::byte{1}) break;
+        const auto nal = std::to_integer<unsigned>(bytes[start + 3]);
+        if (hevc ? ((nal >> 1) & 63) != 38 : (nal & 31) != 12) break;
+        end = start > 0 && bytes[start - 1] == std::byte{} ? start - 1 : start;
+    }
+    return bytes.first(end);
+}
+}
+
+std::span<const std::byte> hevcPayload(std::span<const std::byte> bytes)
+{
+    return withoutTrailingAnnexBFiller(bytes, true);
+}
+
+bool hasIndependentHevcPicture(std::span<const std::byte> bytes)
+{
+    constexpr std::array startCode{std::byte{0}, std::byte{0}, std::byte{1}};
+    unsigned parameterSets = 0;
+    for (;;) {
+        const auto header = std::ranges::search(bytes, startCode).end();
+        if (bytes.end() - header < 3) return false;
+        const auto first = std::to_integer<unsigned>(header[0]);
+        const auto second = std::to_integer<unsigned>(header[1]);
+        if ((first & 0x81) || (second & 0xf8) || !(second & 7)) return false;
+        const auto type = first >> 1;
+        if (type < 32)
+            return (type == 19 || type == 20) && parameterSets == 7 && (header[2] & std::byte{0x80}) != std::byte{};
+        if (type <= 34) parameterSets |= 1u << (type - 32);
+        bytes = {header + 2, bytes.end()};
+    }
+}
+
+bool hasIndependentH264Picture(std::span<const std::byte> bytes)
+{
+    constexpr std::array startCode{std::byte{0}, std::byte{0}, std::byte{1}};
+    bool hasSps = false, hasPps = false;
+    for (;;) {
+        const auto next = std::ranges::search(bytes, startCode).end();
+        if (next == bytes.end()) return false;
+        const auto nalType = std::to_integer<unsigned>(*next) & 31;
+        if (nalType >= 1 && nalType <= 5) return nalType == 5 && hasSps && hasPps;
+        hasSps |= nalType == 7;
+        hasPps |= nalType == 8;
+        bytes = {next + 1, bytes.end()};
+    }
+}
+
+std::vector<std::byte> packChromaSubframes(std::span<const std::byte> mainBytes, std::span<const std::byte> auxBytes)
+{
+    std::vector<std::byte> pair;
+    pair.reserve(chromaSubframeHeaderBytes + mainBytes.size() + auxBytes.size());
+    for (const auto size : {mainBytes.size(), auxBytes.size()}) {
+        for (const int shift : {24, 16, 8, 0}) pair.push_back(std::byte((size >> shift) & 0xff));
+    }
+    pair.append_range(mainBytes);
+    pair.append_range(auxBytes);
+    return pair;
+}
+std::span<const std::byte> EncodedVideoFrame::bytesWithoutFiller() const
+{
+    if (chroma444) return bytes;
+    if (codec == VideoCodec::av1) return av1Payload(bytes);
+    return withoutTrailingAnnexBFiller(bytes, codec == VideoCodec::hevc);
+}
+
+std::optional<std::array<std::span<const std::byte>, 2>> EncodedVideoFrame::chromaSubframes() const
+{
+    constexpr auto header = chromaSubframeHeaderBytes;
+    if (bytes.size() <= header || bytes.size() > maxDesktopFrameBytes) return {};
+    const auto size = [this](int offset) {
+        std::uint32_t result = 0;
+        for (int i = 0; i < 4; ++i) result = (result << 8) | std::to_integer<unsigned>(bytes[offset + i]);
+        return result;
+    };
+    const auto main = size(0), aux = size(4);
+    if (!main || !aux || main >= bytes.size() - header || aux != bytes.size() - header - main) return {};
+    const std::span<const std::byte> payload(bytes);
+    return std::array{payload.subspan(header, main), payload.subspan(header + main, aux)};
+}
+}
