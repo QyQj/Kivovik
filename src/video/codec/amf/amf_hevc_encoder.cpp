@@ -1,0 +1,120 @@
+module;
+#include <windows.h>
+#include <d3d11.h>
+#include <core/Factory.h>
+#include <components/ColorSpace.h>
+#include <components/VideoEncoderHEVC.h>
+#include <QScopeGuard>
+
+module kivovik.video:amf_hevc;
+
+import kivovik.video;
+import :amf_output;
+import :frame_payload;
+import std;
+
+namespace kivovik::native_amf {
+class AmfHevcEncoder final : public VideoEncoderBackend {
+public:
+    AmfHevcEncoder(amf::AMFFactory& factory, std::shared_ptr<amf::AMFContext> context, const EncoderConfig& config)
+        : context_(std::move(context)), frameRate_(config.frameRate)
+    {
+        checkAmf(factory.CreateComponent(context_.get(), AMFVideoEncoder_HEVC, &encoder_), L"Create HEVC encoder");
+        const auto terminateOnFailure = qScopeGuard([&] { if (!ready_) encoder_->Terminate(); });
+        set(AMF_VIDEO_ENCODER_HEVC_USAGE, amf_int64(AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY));
+        set(AMF_VIDEO_ENCODER_HEVC_PROFILE, amf_int64(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN));
+        set(AMF_VIDEO_ENCODER_HEVC_FRAMERATE, AMFConstructRate(frameRate_, 1));
+        set(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, amf_int64(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR));
+        set(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
+        set(AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, false);
+        set(AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, true);
+        set(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, amf_int64(0));
+        set(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, amf_int64(65535));
+        set(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE,
+            amf_int64(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE_IDR_ALIGNED));
+        set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, amf_int64(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
+        set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC, amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+        set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, amf_int64(AMF_COLOR_PRIMARIES_BT709));
+        set(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, amf_int64(config.vbvBufferBits ? config.vbvBufferBits
+            : std::max(3u * config.bitrateBps / frameRate_, config.bitrateBps / 16)));
+        setRate(config.bitrateBps);
+        waitsForOutput_ = encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, amf_int64(2)) == AMF_OK;
+        checkAmf(encoder_->Init(amf::AMF_SURFACE_NV12, config.width, config.height), L"Init HEVC encoder");
+        ready_ = true;
+    }
+
+    ~AmfHevcEncoder() override { if (ready_) encoder_->Terminate(); }
+    EncoderBackendCaps caps() const noexcept override { return {.supportsLiveBitrate = true}; }
+
+    std::optional<EncodeFrameResult> encode(const EncodeFrameInput& input, const EncodeFrameParams& params,
+        std::span<std::byte> destination) override
+    {
+        if (!ready_ || !input.gpuD3d11Nv12Texture || (params.targetBitrateBps
+            && (params.targetBitrateBps < minEncoderBitrate || params.targetBitrateBps > maxVideoBitrate))) return {};
+        const auto start = std::chrono::steady_clock::now();
+        if (params.targetBitrateBps) setRate(params.targetBitrateBps);
+        const bool refresh = !sequence_ || params.refMode == ReferenceMode::ForceKeyFrame
+            || params.refMode == ReferenceMode::RecoverFromLtr;
+        amf::AMFSurfacePtr surface;
+        checkAmf(context_->CreateSurfaceFromDX11Native(input.gpuD3d11Nv12Texture, &surface, nullptr), L"Wrap NV12");
+        surface->SetPts(sequence_ * AMF_SECOND / frameRate_);
+        if (refresh) {
+            checkAmf(surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
+                amf_int64(AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR)), L"Force HEVC IDR");
+            checkAmf(surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true), L"Insert HEVC headers");
+        }
+        amf::AMFDataPtr output;
+        try {
+            output = encodeSurface(*encoder_.GetPtr(), *surface.GetPtr(), waitsForOutput_);
+        } catch (...) {
+            encoder_->Terminate();
+            ready_ = false;
+            throw;
+        }
+        ++sequence_;
+        amf::AMFBufferPtr packet(output);
+        if (!packet) throw std::runtime_error("AMF HEVC returned no buffer");
+        const auto bytes = hevcPayload({static_cast<const std::byte*>(packet->GetNative()), packet->GetSize()});
+        amf_int64 type = -1;
+        checkAmf(output->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &type), L"Read HEVC picture type");
+        const bool idr = type == AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR;
+        if (bytes.empty() || bytes.size() > destination.size() || (refresh && !idr)
+            || (idr && !hasIndependentHevcPicture(bytes))) return {};
+        std::memcpy(destination.data(), bytes.data(), bytes.size());
+        const auto time = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+        return EncodeFrameResult{.payloadBytes = bytes.size(), .isKeyFrame = idr, .isHardware = true,
+            .encodeTimeUs = static_cast<unsigned>(time.count()), .appliedBitrateBps = bitrate_};
+    }
+
+private:
+    void set(const wchar_t* property, auto value) { checkAmf(encoder_->SetProperty(property, value), property); }
+    void setRate(unsigned target)
+    {
+        if (target == bitrate_) return;
+        set(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, amf_int64(target));
+        set(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(target));
+        amf_int64 actual = 0;
+        checkAmf(encoder_->GetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, &actual), L"Read HEVC bitrate");
+        if (actual != target) throw std::runtime_error("AMF rejected the HEVC bitrate");
+        bitrate_ = target;
+    }
+
+    std::shared_ptr<amf::AMFContext> context_;
+    amf::AMFComponentPtr encoder_;
+    int frameRate_;
+    unsigned bitrate_ = 0;
+    amf_pts sequence_ = 0;
+    bool ready_ = false, waitsForOutput_ = false;
+};
+}
+
+namespace kivovik {
+std::unique_ptr<VideoEncoderBackend> makeAmfHevcEncoder(amf::AMFFactory& factory,
+    std::shared_ptr<amf::AMFContext> context, const EncoderConfig& config)
+{
+    if (!validVideoSize(config.width, config.height)
+        || config.frameRate < minDesktopFrameRate || config.frameRate > maxDesktopFrameRate
+        || config.bitrateBps < minEncoderBitrate || config.bitrateBps > maxVideoBitrate) return {};
+    return std::make_unique<native_amf::AmfHevcEncoder>(factory, std::move(context), config);
+}
+}
