@@ -1,0 +1,47 @@
+module;
+#include <windows.h>
+
+module kivovik.tests;
+
+import std;
+import kivovik.keyboard_route;
+
+namespace kivovik::tests {
+void checkKeyboardRoute()
+{
+    KeyboardRoute keys;
+    const auto press = [&](unsigned key, unsigned scan = 0, bool extended = false) {
+        return keys.decide(key, scan, extended, true, true);
+    };
+    const auto up = [&](unsigned key, bool active = true) {
+        return keys.decide(key, 0, false, false, active);
+    };
+
+    require(keys.decide('C', 0x2e, false, true, false).first == KeyRoute::local && !keys.held(),
+            "Never take new keys outside confirmed foreground capture");
+    require(up(VK_LCONTROL).first == KeyRoute::local, "An unowned modifier release remains local");
+    require(press(VK_PACKET, 0x3a).first == KeyRoute::local, "Ignore Unicode packets");
+    require(press(VK_LCONTROL, 0x1d) == std::pair{KeyRoute::remote, 0x1d}
+            && press('C').first == KeyRoute::remote && up('C').first == KeyRoute::remote
+            && up(VK_LCONTROL).second == 0x1d, "Handle a virtual Ctrl+C with no scan and a hardware modifier");
+    for (auto key : {VK_F11, VK_ESCAPE, VK_TAB, VK_F4, VK_LWIN, VK_RWIN}) {
+        require(press(key).first == KeyRoute::remote && up(key).first == KeyRoute::remote, "Pass regular system keys");
+    }
+    require(press(VK_MENU, 0x38, true).second == 0x138 && press(VK_TAB).first == KeyRoute::remote
+            && up(VK_TAB).first == KeyRoute::remote && up(VK_RMENU).second == 0x138,
+            "Right Alt and Tab preserve extended scan codes");
+    require(press(VK_LWIN).first == KeyRoute::remote && press('E').first == KeyRoute::remote
+            && up('E').first == KeyRoute::remote && press('L').first == KeyRoute::local
+            && up('L').first == KeyRoute::local && up(VK_LWIN).first == KeyRoute::remote, "Route Win+E and exclude Win+L");
+    require(press('X', 0x2d).second == 0x2d && press('X', 0x2c).second == 0x2d && up('X').second == 0x2d,
+            "A repeated key owns its initial scan until release");
+    require(press(VK_CONTROL, 0x1d, true).second == 0x11d && press(VK_LMENU).first == KeyRoute::remote
+            && press(VK_SHIFT, 0x36).second == 0x36 && press(VK_DELETE, 0x53, true).first == KeyRoute::local
+            && press('X').first == KeyRoute::fullScreen, "Recognize reserved combinations with right modifiers");
+    for (auto key : {VK_RCONTROL, VK_LMENU, VK_RSHIFT, int('X')})
+        require(up(key, false).first == KeyRoute::swallow, "Drain only keys owned before the local shortcut");
+    require(!keys.held() && press(VK_F12).first == KeyRoute::release
+            && keys.decide(VK_F12, 0, false, true, false).first == KeyRoute::swallow
+            && up(VK_F12, false).first == KeyRoute::swallow && !keys.held(), "F12 release is local and consumes repeats");
+}
+}
