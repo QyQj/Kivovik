@@ -59,4 +59,5 @@ target_sources(kivovik_core
 target_link_libraries(kivovik_core PRIVATE Qt6::Network kcp advapi32 avrt bcrypt crypt32 d3d11 d3dcompiler dnsapi dxgi gdi32 ncrypt ole32 oleaut32 runtimeobject user32 winmm ws2_32)
 
 add_subdirectory(src/discovery)
+add_subdirectory(src/input)
 add_subdirectory(src/video)
