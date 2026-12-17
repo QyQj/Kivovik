@@ -1,0 +1,10 @@
+export module kivovik.app;
+
+import kivovik.session;
+
+extern "C++" { class QObject; }
+
+export extern "C++" QObject* createFilePanel(kivovik::SessionService& session, const kivovik::SessionStatus& view, QObject* parent);
+
+export extern "C++" int runInterface();
+export extern "C++" QObject* createSystemTray(QObject* parent);
