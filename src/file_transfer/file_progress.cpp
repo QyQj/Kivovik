@@ -1,0 +1,130 @@
+module kivovik.session:file_progress;
+
+import std;
+import kivovik.files;
+
+namespace kivovik::files {
+using namespace std::chrono_literals;
+
+class Progress {
+    using Clock = std::chrono::steady_clock;
+    mutable std::mutex mutex;
+    std::condition_variable stopped;
+    FileProgress status;
+    Clock::time_point sample{};
+    std::uint64_t lastBytes = 0;
+    Clock::time_point next{};
+
+public:
+    std::atomic_bool cancelled = false;
+    std::atomic_bool paused = false;
+    std::atomic_uint networkKbps = 8000;
+
+    explicit Progress(FileOperation op)
+    {
+        status.operation = op;
+        status.state = FileState::connecting;
+    }
+
+    FileProgress snapshot() const
+    {
+        std::lock_guard lock(mutex);
+        auto copy = status;
+        if (paused && copy.busy()) copy.state = FileState::paused;
+        return copy;
+    }
+
+    void finish(FileState state, std::wstring error = {})
+    {
+        std::lock_guard lock(mutex);
+        if (!status.busy()) return;
+        status.state = cancelled ? FileState::cancelled : state;
+        status.error = cancelled ? L"" : std::move(error);
+    }
+
+    void cancel()
+    {
+        std::lock_guard lock(mutex);
+        if (!status.busy()) return;
+        cancelled = true;
+        stopped.notify_all();
+    }
+
+    void awaitRejection()
+    {
+        // The authenticated control connection may carry a more specific disk error
+        // just after the file socket closes. Only its worker waits here.
+        std::unique_lock lock(mutex);
+        stopped.wait_for(lock, 1s, [this] { return cancelled.load(); });
+    }
+
+    void reject(std::wstring reason)
+    {
+        std::lock_guard lock(mutex);
+        if (!status.busy()) return;
+        cancelled = true;
+        status.error = std::move(reason);
+        status.state = FileState::failed;
+        stopped.notify_all();
+    }
+
+    void begin(std::uint64_t total)
+    {
+        std::lock_guard lock(mutex);
+        if (cancelled) throw std::runtime_error("已取消。");
+        status.total = total;
+        status.state = FileState::running;
+        sample = Clock::now();
+    }
+
+    void directory(std::vector<FileEntry> result)
+    {
+        std::lock_guard lock(mutex);
+        status.entries = std::make_shared<const std::vector<FileEntry>>(std::move(result));
+    }
+
+    void current(std::wstring name)
+    {
+        std::lock_guard lock(mutex);
+        status.name = std::move(name);
+    }
+
+    void advance(unsigned bytes)
+    {
+        std::lock_guard lock(mutex);
+        status.done += bytes;
+        const auto now = Clock::now();
+        if (now - sample < 350ms) return;
+        status.bytesPerSecond = unsigned((status.done - lastBytes) / std::chrono::duration<double>(now - sample).count());
+        lastBytes = status.done;
+        sample = now;
+    }
+
+    void checkpoint() const
+    {
+        while (paused && !cancelled) std::this_thread::sleep_for(15ms);
+        if (cancelled) throw std::runtime_error("已取消。");
+    }
+
+    void pace(unsigned bytes, unsigned limitMbps)
+    {
+        const auto kbps = std::max(128u, std::min(limitMbps * 1000, networkKbps.load()));
+        const auto now = Clock::now();
+        if (next < now - 25ms) next = now;
+        next += std::chrono::microseconds(8000ull * bytes / kbps);
+        while (Clock::now() < next) {
+            checkpoint();
+            std::this_thread::sleep_until(std::min(next, Clock::now() + 15ms));
+        }
+    }
+
+    template<class Action> auto commit(Action action)
+    {
+        checkpoint();
+        // Serialize revocation with just one no-replace filesystem operation.
+        std::lock_guard lock(mutex);
+        if (cancelled) throw std::runtime_error("已取消。");
+        return action();
+    }
+};
+}

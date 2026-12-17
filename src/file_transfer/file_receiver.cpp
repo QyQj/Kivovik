@@ -1,0 +1,66 @@
+module;
+#include <QHash>
+#include <QString>
+#include <QStringList>
+#include <QSet>
+
+module kivovik.session:file_receiver;
+
+import :file_paths;
+import :file_stream;
+import :file_progress;
+import :incoming_file;
+import kivovik.files;
+import std;
+
+namespace kivovik::files {
+void receiveFiles(FileStream& stream, const Directory& destination, const std::vector<std::wstring>& selected)
+{
+    const auto count = stream.number(maxEntries);
+    const auto total = stream.number(maxTransfer);
+    check(count > 0, "未收到文件清单。");
+    stream.progress.begin(total);
+    std::uint64_t done = 0;
+    QHash<QString, QString> created;
+    QSet<QString> expected;
+    for (const auto& name : selected) expected.insert(QString::fromStdWString(name));
+    std::size_t pathBytes = 0;
+    for (std::uint64_t index = 1; index <= count; ++index) {
+        check(stream.number(count) == index, "文件编号不连续。");
+        const auto relative = stream.text();
+        auto parts = components(relative);
+        pathBytes += relative.size() * 2;
+        check(!parts.empty() && pathBytes <= 16 * 1024 * 1024, "无效的文件清单。");
+        const auto name = parts.takeLast();
+        const auto parentPath = parts.join('/');
+        if (!selected.empty() && parentPath.isEmpty())
+            check(expected.remove(name), "收到未选择的文件。");
+        check(parentPath.isEmpty() || created.contains(parentPath), "目标不属于本任务的目录。");
+        const auto folder = stream.number(1);
+        const auto size = stream.number(total - done);
+        stream.progress.current(relative.toStdWString());
+        Directory parent(destination.path, created.value(parentPath));
+        if (folder) {
+            check(!size && !created.contains(relative), "目录清单无效或重复。");
+            const auto prefix = parentPath.isEmpty() ? QString{} : created.value(parentPath) + "/";
+            created.insert(relative, prefix + createFolder(parent, name, stream.progress));
+            continue;
+        }
+        IncomingFile file(parent);
+        for (std::uint64_t offset = 0; offset < size;) {
+            check(stream.number(count) == index && stream.number(size) == offset, "文件数据偏移不一致。");
+            const auto bytes = unsigned(stream.number(std::min<std::uint64_t>(chunkBytes, size - offset)));
+            check(bytes > 0, "文件数据块为空。");
+            file.write(stream.read(bytes));
+            stream.progress.advance(bytes);
+            offset += bytes;
+        }
+        check(stream.number(count) == index, "源文件未确认。");
+        file.commit(name, stream.progress);
+        done += size;
+    }
+    check(done == total && expected.isEmpty(), "文件清单与实际传输不符。");
+    stream.put(done);
+    stream.flush();
+}
+}
