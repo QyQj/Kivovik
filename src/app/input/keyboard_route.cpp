@@ -17,6 +17,8 @@ int KeyboardRoute::scanFor(unsigned vk, unsigned scan, bool extended)
     // Virtual keyboards can supply just the virtual key. Keep hardware scans intact.
     const auto mapped = (scan & 0xff) ? scan : MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
     if (!(mapped & 0xff)) return 0;
+    // The low-level hook can flag right Shift as extended, but E0 36 is not a Shift make code.
+    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return int(mapped & 0xff);
     return int(mapped & 0xff) | (extended || (mapped & 0xff00) == 0xe000 ? 0x100 : 0);
 }
 

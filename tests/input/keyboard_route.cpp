@@ -21,6 +21,15 @@ void checkKeyboardRoute()
             "Never take new keys outside confirmed foreground capture");
     require(up(VK_LCONTROL).first == KeyRoute::local, "An unowned modifier release remains local");
     require(press(VK_PACKET, 0x3a).first == KeyRoute::local, "Ignore Unicode packets");
+    require(press(VK_RSHIFT, 0x36, true) == std::pair{KeyRoute::remote, 0x36}
+            && press(VK_OEM_2, 0x35) == std::pair{KeyRoute::remote, 0x35}
+            && keys.decide(VK_OEM_2, 0x35, false, false, true) == std::pair{KeyRoute::remote, 0x35}
+            && up(VK_RSHIFT) == std::pair{KeyRoute::remote, 0x36} && !keys.held(),
+            "Forward right Shift + slash without an E0 prefix on either key");
+    require(KeyboardRoute::scanFor(VK_SHIFT, 0x36, true) == 0x36
+            && KeyboardRoute::scanFor(VK_LSHIFT, 0xe02a, false) == 0x2a
+            && KeyboardRoute::scanFor(VK_DIVIDE, 0x35, true) == 0x135,
+            "Normalize Shift in window messages while keeping keypad divide extended");
     require(press(VK_LCONTROL, 0x1d) == std::pair{KeyRoute::remote, 0x1d}
             && press('C').first == KeyRoute::remote && up('C').first == KeyRoute::remote
             && up(VK_LCONTROL).second == 0x1d, "Handle a virtual Ctrl+C with no scan and a hardware modifier");
