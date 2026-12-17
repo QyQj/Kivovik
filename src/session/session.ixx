@@ -1,0 +1,199 @@
+export module kivovik.session;
+
+import std;
+export import kivovik.discovery;
+export import kivovik.input;
+export import kivovik.files;
+export import kivovik.video;
+
+namespace kivovik::session_detail { struct Context; }
+
+export namespace kivovik {
+enum class SessionState { idle, connecting, pairing, authorizing, negotiating, hosting, controlling };
+enum class RecoveryStage { none, grace, waiting, reconnecting, restoring, expired };
+enum class CaptureState { released, acquiring, captured, releasing };
+enum class AuthorizationPolicy { automatic, explicitApproval };
+enum class ListenScope { lan, loopback };
+
+// May enumerate a large directory. Call from a file worker, never from the session loop.
+std::vector<FileEntry> listLocalFiles(const std::wstring& directory);
+
+struct TrustedDevice {
+    std::string id;
+    std::wstring name;
+    bool allowsControl;
+};
+
+inline constexpr int streamStallMs = 100;
+
+inline int streamElapsedMs(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to)
+{
+    if (from == std::chrono::steady_clock::time_point{}) return 0;
+    return static_cast<int>(std::clamp<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count(), 0, std::numeric_limits<int>::max()));
+}
+
+struct PresentationTiming {
+    FrameTiming frame;
+    int bytes = 0;
+    int width = 0;
+    int height = 0;
+    bool keyFrame = false;
+    bool hardwareEncode = false;
+    bool hardwareDecode = false;
+    int encodeMs = 0;
+    int receiverQueueMs = 0;
+    int guiPickupMs = 0;
+    int decoderQueueMs = 0;
+    int decodeWorkMs = 0;
+    int uiWaitMs = 0;
+    int outputGapMs = 0;
+    int swapWaitMs = 0;
+    std::int64_t skippedOutputFrames = 0;
+    int pacingSkipped = 0;
+    int pacingBacklogMs = 0;
+    int presentationWaitMs = 0;
+    std::string error;
+
+    int confirmedSourceGapMs() const;
+    std::string_view longestStage() const;
+    std::string_view gapEvent() const;
+};
+
+std::wstring streamLogDirectory();
+
+struct SessionStatus {
+    SessionState state = SessionState::idle;
+    RecoveryStage recovery = RecoveryStage::none;
+    int reconnectAttempts = 0;
+    int recoverySeconds = 0;
+    CaptureState capture = CaptureState::released;
+    bool listenEnabled = false;
+    std::wstring peerName;
+    std::string pairingCode;
+    std::wstring message;
+    std::wstring inputMessage;
+    MouseMode mode = MouseMode::desktop;
+    VideoSettings videoSettings;
+    std::optional<VideoCapabilities> videoCapabilities;
+    bool videoEncrypted = true;
+    bool initialVideoNegotiated = false;
+    bool videoSettingsPending = false;
+    std::wstring videoSettingsMessage;
+    std::optional<std::uint64_t> receivedVideoBitsPerSecond;
+    std::optional<double> videoPacketLossPercent;
+    std::optional<std::chrono::microseconds> videoRoundTrip;
+    std::shared_ptr<const CursorAppearance> cursor;
+    std::string traceId;
+    std::string hostPhase;
+    std::chrono::steady_clock::time_point hostSampleReceived{};
+    std::uint32_t hostTargetBps = 0;
+    std::uint32_t hostLimitBps = 0;
+    bool hostActive = false;
+    int partialFrameBytes = 0;
+    int expectedFrameBytes = 0;
+
+    bool operator==(const SessionStatus&) const = default;
+};
+
+class Session {
+public:
+    explicit Session(std::wstring profile = L"default", Playback::Submit submit = {},
+                     AuthorizationPolicy policy = AuthorizationPolicy::automatic);
+    ~Session();
+
+    const SessionStatus& status() const;
+    const std::wstring& computerName() const;
+    const std::string& deviceId() const;
+    std::vector<TrustedDevice> trustedDevices() const;
+
+    bool setListening(bool enabled, std::uint16_t port = sessionPort, ListenScope scope = ListenScope::lan);
+    void connect(Endpoint endpoint, std::string expectedDevice = {});
+    void connect(Endpoint endpoint, std::string expectedDevice, VideoSettings initialSettings, bool automaticCodec = false);
+    void confirmPairing(bool matches);
+    void authorize(bool allow);
+    void revoke(std::string_view deviceId);
+    void forget(std::string_view deviceId);
+    void disconnect();
+    void retryConnection();
+    void confirmRecoveryFrame(std::string_view traceId, std::chrono::steady_clock::time_point receivedAt);
+
+    bool startFiles(FileRequest request);
+    void pauseFiles(bool paused);
+    void cancelFiles();
+    FileProgress fileProgress() const;
+
+    void acquireInput();
+    void releaseInput();
+    void chooseMode(MouseMode mode);
+    void sendInput(InputEvent event);
+    void setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapabilities hardware = {});
+    bool needsInitialCapabilities() const;
+    void publishVideoCapabilities(VideoCapabilities capabilities);
+    void requestVideoSettings(VideoSettings settings, bool retryHardware = false);
+    void requestVideoEncryption(bool enabled);
+    std::optional<VideoSettings> requestedVideoSettings() const;
+    void resolveVideoSettings(bool applied, std::string error = {});
+    void confirmVideoChroma(bool chroma444, std::wstring error = {});
+    void onDesktopFrame(std::function<void()> ready);
+    void setVideoPaused(bool paused);
+    bool takeVideoRefresh();
+    unsigned captureBitrate(const VideoSettings& settings) const;
+    VideoCaptureRate prepareCaptureRate(VideoSettings settings);
+    bool invalidateVideoDecoder(std::string_view reason = "decoder_reset");
+    bool readyForDesktopCapture(std::chrono::milliseconds captureTime) const;
+    bool needsDesktopFrame() const;
+    void sendDesktopFrame(const EncodedVideoFrame& frame);
+    std::optional<EncodedVideoFrame> takeDesktopFrame();
+
+    void reportPresentation(const PresentationTiming& timing, std::string_view event);
+    void recordCapturePickup(const CapturePickup& pickup, CaptureBackend backend);
+    void sampleStream(std::string_view hostState, int captureAgeMs, int emptyCaptures, int sessionLoopGapMs,
+                      std::optional<CapturePipelineStats> pipelineStats = {});
+    void update();
+
+private:
+    std::unique_ptr<session_detail::Context> impl;
+};
+
+struct SessionSnapshot {
+    SessionStatus status;
+    std::optional<EncodedVideoFrame> frame;
+    std::string captureError;
+    std::optional<VideoEncoder> videoEncoder;
+};
+
+struct ControllerProgress {
+    std::atomic<std::chrono::steady_clock::time_point> guiTick{};
+    std::atomic<std::int64_t> dispatchedFrame = 0;
+    std::atomic<std::int64_t> decodingFrame = 0;
+    std::atomic<std::int64_t> decodedFrame = 0;
+    std::atomic<std::int64_t> submittedFrame = 0;
+    std::atomic<std::int64_t> swappedFrame = 0;
+};
+
+class SessionService {
+public:
+    using Command = std::function<void(Session&)>;
+    using FrameSource = std::function<std::optional<EncodedVideoFrame>(VideoSettings)>;
+
+    explicit SessionService(std::wstring profile = L"default", Playback::Submit submit = {}, FrameSource source = {},
+                            VideoCapabilities sourceCapabilities = {});
+    ~SessionService();
+
+    const std::wstring& computerName() const;
+    const std::string& deviceId() const;
+    void sendInput(InputEvent event);
+    void post(Command command);
+    SessionStatus call(Command command);
+    SessionSnapshot snapshot(bool receiveFrame = false);
+    void onUpdate(std::function<void()> notify);
+    SessionSnapshot takeUpdate();
+    void requestDesktopFrame(bool receive);
+    ControllerProgress& controllerProgress();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+}

@@ -1,0 +1,326 @@
+module;
+#include <QHostAddress>
+#include <QJsonObject>
+#include <QSslSocket>
+#include <QtEndian>
+
+module kivovik.session;
+
+import :state;
+import :identity;
+import std;
+
+namespace kivovik {
+
+bool session_detail::Context::readCursor()
+{
+    if (incoming || view.state != SessionState::controlling || !desktopStarted || !view.videoSettings.localCursor) {
+        finish(L"鼠标外观到达顺序无效。");
+        return false;
+    }
+    const auto header = transport->peek(cursorHeaderBytes);
+    if (header.size() < cursorHeaderBytes) return false;
+    const auto width = qFromBigEndian<quint16>(header.constData() + 1);
+    const auto height = qFromBigEndian<quint16>(header.constData() + 3);
+    const auto hotX = qFromBigEndian<quint16>(header.constData() + 5);
+    const auto hotY = qFromBigEndian<quint16>(header.constData() + 7);
+    const bool hidden = width == 0 && height == 0 && hotX == 0 && hotY == 0;
+    if (!hidden && !validCursorGeometry(width, height, hotX, hotY)) {
+        finish(L"收到无效的鼠标外观。");
+        return false;
+    }
+
+    const qsizetype bytes = static_cast<qsizetype>(width) * height * sizeof(std::uint32_t);
+    if (transport->bytesAvailable() < cursorHeaderBytes + bytes) return false;
+    transport->skip(cursorHeaderBytes);
+    if (hidden) {
+        view.cursor.reset();
+    } else {
+        auto cursor = std::make_shared<CursorAppearance>(CursorAppearance{width, height, hotX, hotY});
+        cursor->premultipliedArgb.resize(width * height);
+        transport->read(reinterpret_cast<char*>(cursor->premultipliedArgb.data()), bytes);
+        view.cursor = std::move(cursor);
+    }
+    return true;
+}
+
+quint16 session_detail::Context::openInput(const QByteArray& secret)
+{
+    InputMasterKey keys;
+    std::memcpy(keys.data(), secret.constData(), keys.size());
+    const auto port = input.open(transport->localAddress().toString().toStdString(),
+                                 transport->peerAddress().toString().toStdString(), keys, incoming);
+    if (port && incoming) {
+        input.setReceiveHandler([this, epoch = inputEpoch](InputEvent event) { applyHostInput(event, epoch); });
+    } else if (port) {
+        input.setReceiveHandler([](InputEvent) {}); // The controller consumes only ACKs.
+    }
+    return port;
+}
+
+void session_detail::Context::sendInputProtocol(InputEvent event, bool releaseAck)
+{
+    sendControl({{"type", "input"}, {"kind", static_cast<int>(event.kind)}, {"x", event.x}, {"y", event.y},
+                 {"generation", qint64(event.modeGeneration)}, {"releaseAck", releaseAck}});
+}
+
+void session_detail::Context::publishMode(MouseMode mode, const std::optional<PointerState>& pointer)
+{
+    view.mode = mode;
+    std::uint32_t generation;
+    {
+        std::lock_guard lock(playbackMutex);
+        hostInputMode = mode;
+        generation = ++hostInputGeneration;
+    }
+    auto position = pointer
+        ? (static_cast<std::uint32_t>(pointer->horizontalPosition) << 16)
+            | static_cast<std::uint32_t>(pointer->verticalPosition)
+        : 0u;
+    sendInputProtocol({InputKind::modeChanged, std::to_underlying(mode),
+                       std::bit_cast<std::int32_t>(position), generation});
+}
+
+void session_detail::Context::closeInput()
+{
+    {
+        std::lock_guard lock(inputSendMutex);
+        inputSendActive = false;
+        ++inputEpoch;
+    }
+    hostInputCaptured = false;
+    input.close();
+}
+
+void session_detail::Context::releaseHeldInput()
+{
+    std::lock_guard lock(playbackMutex);
+    keysNeedRelease = !playback.releaseAll();
+}
+
+void session_detail::Context::applyHostInput(InputEvent event, std::uint64_t epoch)
+{
+    {
+        std::lock_guard lock(playbackMutex);
+        if (!hostInputCaptured) return;
+        if (event.kind == InputKind::absoluteMove || event.kind == InputKind::relativeMove) {
+            if (event.modeGeneration != hostInputGeneration
+                || (event.kind == InputKind::relativeMove) != (hostInputMode == MouseMode::game)) return;
+        }
+        if (playback.apply(event)) return;
+        hostInputCaptured = false;
+    }
+    QMetaObject::invokeMethod(this, [this, epoch] {
+        if (inputEpoch == epoch) releaseRemoteInput(InputReleaseReason::playbackRejected);
+    }, Qt::QueuedConnection);
+}
+
+void session_detail::Context::releaseRemoteInput(InputReleaseReason reason)
+{
+    closeInput();
+    remoteCaptured = false;
+    lastCursorHandle = 0;
+    releaseHeldInput();
+    const bool releaseAck = reason == InputReleaseReason::requested;
+    if (keysNeedRelease) reason = InputReleaseReason::playbackRejected;
+    const bool rejected = reason == InputReleaseReason::playbackRejected;
+    const bool higherIntegrity = rejected && foregroundRequiresHigherIntegrity();
+    if (rejected)
+        view.inputMessage = higherIntegrity ? L"前台程序的权限高于 Kivovik，Windows 拒绝了键鼠输入。"
+                                            : L"Windows 未能回放或释放远端键鼠。";
+    sendInputProtocol({InputKind::released, std::to_underlying(reason), higherIntegrity ? 1 : 0}, releaseAck);
+}
+
+void session_detail::Context::receiveOnHost(InputEvent event)
+{
+    switch (event.kind) {
+    case InputKind::acquire: {
+        if (remoteCaptured) return;
+        if (keysNeedRelease) {
+            releaseRemoteInput(InputReleaseReason::playbackRejected);
+            return;
+        }
+        view.inputMessage.clear();
+        stableModeSamples = 0;
+        const auto pointer = observePointer();
+        remoteCaptured = true;
+        lastCursorHandle = std::numeric_limits<std::uintptr_t>::max();
+        publishMode(mouseModeForPointer(requestedMode, pointer, MouseMode::desktop), pointer);
+        hostInputCaptured = true;
+        sendInputProtocol({InputKind::acquired, event.x});
+        return;
+    }
+    case InputKind::release:
+        releaseRemoteInput(InputReleaseReason::requested);
+        return;
+    case InputKind::chooseMode:
+        if (event.x < std::to_underlying(MouseMode::automatic)
+            || event.x > std::to_underlying(MouseMode::game))
+            return;
+        requestedMode = static_cast<MouseMode>(event.x);
+        stableModeSamples = 0;
+        if (remoteCaptured && requestedMode != MouseMode::automatic && requestedMode != view.mode)
+            publishMode(requestedMode, observePointer());
+        return;
+    default:
+        return;
+    }
+}
+
+void session_detail::Context::receiveOnController(InputEvent event, bool releaseAck)
+{
+    switch (event.kind) {
+    case InputKind::acquired:
+        if (view.capture == CaptureState::acquiring) {
+            view.capture = CaptureState::captured;
+            inputSendActive = true;
+        }
+        break;
+    case InputKind::released:
+        if (event.x == std::to_underlying(InputReleaseReason::requested)) {
+            if (view.capture == CaptureState::releasing) view.capture = CaptureState::released;
+            break;
+        }
+        closeInput();
+        if (releaseAck || view.capture != CaptureState::releasing) view.capture = CaptureState::released;
+        if (event.x == std::to_underlying(InputReleaseReason::transportFailed)) {
+            view.inputMessage = L"无法使用键鼠数据通道。";
+        } else {
+            view.inputMessage = event.y == 1
+                ? L"被控端前台程序的权限高于 Kivovik，Windows 拒绝了键鼠输入。"
+                : L"被控端未能回放键鼠，请检查前台程序是否接受 Windows 模拟输入。";
+        }
+        break;
+    case InputKind::modeChanged: {
+        if ((event.x != std::to_underlying(MouseMode::desktop) && event.x != std::to_underlying(MouseMode::game))
+            || event.modeGeneration <= inputGeneration)
+            return;
+        view.mode = static_cast<MouseMode>(event.x);
+        inputGeneration = event.modeGeneration;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void session_detail::Context::samplePointer(Clock::time_point now)
+{
+    if (!incoming || !remoteCaptured || requestedMode != MouseMode::automatic
+        || now - lastPointerSample < std::chrono::milliseconds(16))
+        return;
+    lastPointerSample = now;
+    const auto pointer = observePointer();
+    const auto mode = mouseModeForPointer(requestedMode, pointer, view.mode);
+    if (mode != pendingMode || mode == view.mode) {
+        pendingMode = mode;
+        stableModeSamples = 0;
+    }
+    const int requiredSamples = mode == MouseMode::game ? 2 : 4;
+    if (mode != view.mode && ++stableModeSamples >= requiredSamples) {
+        stableModeSamples = 0;
+        publishMode(mode, pointer);
+    }
+}
+
+void session_detail::Context::sampleCursor(Clock::time_point now)
+{
+    if (!remoteCaptured || !view.videoSettings.localCursor || now - lastCursorSample < std::chrono::milliseconds(16)
+        || transport->bytesToWrite() + transport->encryptedBytesToWrite() >= static_cast<qint64>(maxDesktopFrameBytes))
+        return;
+    lastCursorSample = now;
+    const auto cursor = cursorChange(lastCursorHandle);
+    if (!cursor) return;
+
+    const auto pixels = std::as_bytes(std::span(cursor->premultipliedArgb));
+    QByteArray packet(cursorHeaderBytes + pixels.size(), Qt::Uninitialized);
+    packet[0] = 'C';
+    qToBigEndian<quint16>(cursor->width, packet.data() + 1);
+    qToBigEndian<quint16>(cursor->height, packet.data() + 3);
+    qToBigEndian<quint16>(cursor->hotX, packet.data() + 5);
+    qToBigEndian<quint16>(cursor->hotY, packet.data() + 7);
+    std::ranges::copy(pixels, reinterpret_cast<std::byte*>(packet.data() + cursorHeaderBytes));
+    transport->write(packet);
+    lastControlWrite = now;
+}
+
+bool session_detail::Context::handleInputControl(const QJsonObject& message)
+{
+    const int kind = message.value("kind").toInt(-1);
+    const int port = message.value("port").toInt();
+    if (kind < 1 || kind > std::to_underlying(InputKind::modeChanged)) return false;
+    InputEvent event{static_cast<InputKind>(kind), message.value("x").toInt(), message.value("y").toInt(),
+                     static_cast<std::uint32_t>(message.value("generation").toInteger())};
+    if (incoming && event.kind == InputKind::acquire) {
+        const auto secret = decodeHex(message, "keys", sizeof(InputMasterKey));
+        if (remoteCaptured || port < 1 || port > 65535 || secret.isEmpty()) return false;
+        const auto localPort = openInput(secret);
+        if (!localPort) {
+            releaseRemoteInput(InputReleaseReason::transportFailed);
+            return true;
+        }
+        input.setPeerPort(static_cast<quint16>(port));
+        event.x = localPort;
+    } else if (!incoming && event.kind == InputKind::acquired) {
+        if (event.x < 1 || event.x > 65535) return false;
+        if (view.capture == CaptureState::acquiring) input.setPeerPort(static_cast<quint16>(event.x));
+    }
+    if (incoming) receiveOnHost(event);
+    else receiveOnController(event, message.value("releaseAck").toBool());
+    return true;
+}
+
+void session_detail::Context::stopSendingInput()
+{
+    closeInput();
+    view.capture = CaptureState::releasing;
+    sendInputProtocol({InputKind::release});
+}
+
+void Session::acquireInput()
+{
+    if (impl->view.state != SessionState::controlling
+        || impl->reconnect || impl->view.capture != CaptureState::released) return;
+    impl->view.inputMessage.clear();
+    impl->view.cursor.reset();
+    const auto secret = secureRandom(sizeof(InputMasterKey));
+    const auto port = secret.isEmpty() ? 0 : impl->openInput(secret);
+    if (!port) {
+        impl->closeInput();
+        impl->view.inputMessage = L"无法建立键鼠数据通道。";
+        return;
+    }
+    impl->view.capture = CaptureState::acquiring;
+    impl->sendControl({{"type", "input"}, {"kind", static_cast<int>(InputKind::acquire)},
+                       {"port", port}, {"keys", session_detail::Context::hexField(secret)}});
+}
+
+void Session::releaseInput()
+{
+    if (impl->view.capture != CaptureState::captured && impl->view.capture != CaptureState::acquiring)
+        return;
+    impl->stopSendingInput();
+}
+
+void Session::chooseMode(MouseMode mode)
+{
+    if (impl->view.state != SessionState::controlling || impl->reconnect) return;
+    impl->requestedMode = mode;
+    impl->sendInputProtocol({InputKind::chooseMode, std::to_underlying(mode)});
+}
+
+void Session::sendInput(InputEvent event)
+{
+    auto& state = *impl;
+    std::lock_guard lock(state.inputSendMutex);
+    if (!state.inputSendActive) return;
+    event.modeGeneration = state.inputGeneration;
+    if (state.input.send(event)) return;
+    state.inputSendActive = false;
+    QMetaObject::invokeMethod(&state, [&state, epoch = state.inputEpoch] {
+        if (state.inputEpoch != epoch) return;
+        state.view.inputMessage = L"键鼠数据无法发送，已释放接管。";
+        state.stopSendingInput();
+    }, Qt::QueuedConnection);
+}
+}

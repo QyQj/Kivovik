@@ -1,0 +1,199 @@
+module;
+#include <QJsonObject>
+#include <QSettings>
+#include <QSslSocket>
+#include <QUuid>
+
+module kivovik.session:state;
+
+import kivovik.session;
+import kivovik.congestion;
+import kivovik.stream_transport;
+import :identity;
+import :reconnect_plan;
+import :listener;
+import :file_channel;
+import :stream_log;
+import std;
+
+namespace kivovik {
+
+using Clock = std::chrono::steady_clock;
+inline constexpr qsizetype maxMessageBytes = 4096;
+inline constexpr qsizetype cursorHeaderBytes = 9;
+inline constexpr auto desktopPermission = "allowDesktopControl";
+inline constexpr auto connectionTimeout = std::chrono::seconds(8);
+inline constexpr auto approvalTimeout = std::chrono::seconds(90);
+inline constexpr auto keepAliveInterval = std::chrono::seconds(1);
+inline constexpr auto controlTimeout = std::chrono::seconds(5);
+inline constexpr int streamSessionVersion = 21;
+inline constexpr qsizetype mediaKeyBytes = 32;
+enum class Phase { hello, reveal, approval, authorization, offer, input };
+
+namespace session_detail {
+struct Context : QObject {
+    QSettings store;
+    Identity identity;
+    QByteArray localFingerprint;
+    std::wstring localName = machineName();
+    std::string localId;
+    Listener listener;
+    files::Channel transfer;
+    QSslSocket* transport = nullptr;
+    std::optional<UdpTimingLog> udpTimings;
+    std::optional<stream::UdpGsoSender> videoSender;
+    std::optional<stream::UdpReceiver> videoReceiver;
+    std::optional<congestion::EjyCc> congestionControl;
+    congestion::Config congestionConfig;
+    congestion::RateDecision previousCongestionDecision;
+    std::optional<stream::LossRecoverPayload> recoveryRequest;
+    struct LtrMark { std::uint32_t frameId{}; std::uint64_t token{}; };
+    std::array<LtrMark, 2> ltrMarks;
+    std::uint32_t confirmedFrameId{};
+    double avgFrameWireBytes{};
+    bool drsAtLowestTier = false;
+    std::uint64_t previousSettled = 0, previousLost = 0;
+    std::uint64_t previousRxBytes = 0;
+    Clock::time_point lastFeedback{};
+    std::chrono::milliseconds mediaRtt{};
+    quint16 peerVideoPort = 0;
+    Clock::time_point videoSetupDeadline{};
+    bool videoReady = false;
+    bool videoPaused = false;
+    bool waitingForKey = true;
+    bool requireIdr = true;
+    Clock::time_point decoderRefreshAt{};
+    unsigned wireBps = 0;
+    double sentBps = 0;
+    std::optional<bool> requestedVideoEncryption;
+    InputLink input;
+    Playback playback;
+    std::mutex playbackMutex;
+    std::atomic<bool> hostInputCaptured{};
+    std::atomic<MouseMode> hostInputMode{MouseMode::desktop};
+    std::atomic<std::uint32_t> hostInputGeneration{};
+    std::mutex inputSendMutex;
+    std::atomic<bool> inputSendActive{};
+    std::atomic<std::uint32_t> inputGeneration{};
+    std::uint64_t inputEpoch = 0;
+    AuthorizationPolicy authorizationPolicy;
+    SessionStatus view;
+    Phase phase = Phase::hello;
+    bool incoming = false;
+    bool localApproval = false;
+    bool remoteApproval = false;
+    bool remoteCaptured = false;
+    bool keysNeedRelease = false;
+    Endpoint target;
+    std::optional<ReconnectPlan> reconnect;
+    bool peerCanReconnect = false;
+    std::string stoppedTrace;
+    std::string expectedDevice;
+    QByteArray remoteFingerprint;
+    QByteArray remoteId;
+    QByteArray localSecret;
+    QByteArray remoteCommitment;
+    Clock::time_point deadline{};
+    Clock::time_point lastControlRead{};
+    Clock::time_point lastControlWrite{};
+    Clock::time_point lastPointerSample{};
+    Clock::time_point lastCursorSample{};
+    std::uintptr_t lastCursorHandle = 0;
+    bool desktopStarted = false;
+    bool timerPeriodActive = false;
+    std::optional<VideoSettings> initialVideo;
+    std::optional<std::uint32_t> automaticCodecDecoders;
+    qint64 frameNumber = 0;
+    Clock::time_point lastFrame{};
+    QJsonObject hostSample;
+    std::uint64_t videoEpoch = 0;
+    std::function<void()> frameReady;
+    std::optional<VideoSettings> requestedVideo;
+    Clock::time_point chromaConfirmationDeadline{};
+    std::optional<std::wstring> chromaPresentation;
+    bool revertingChroma = false;
+    Clock::time_point videoSampleStart{};
+    std::uint64_t receivedVideoBytes = 0;
+    Clock::time_point lastVideoPing{};
+    qint64 outstandingVideoPing = 0;
+    std::uint32_t decoderFormats = codecBit(VideoCodec::h264);
+    std::uint32_t peerDecoderFormats = codecBit(VideoCodec::h264);
+    HardwareDecoderCapabilities hardwareDecoders;
+    bool peerDecoder444 = false;
+    MouseMode requestedMode = MouseMode::automatic;
+    int stableModeSamples = 0;
+    MouseMode pendingMode = MouseMode::desktop;
+    Context(std::wstring profile, Playback::Submit submit, AuthorizationPolicy policy);
+    ~Context() override;
+
+    QString peerGroup(QByteArray id) const { return "peers/" + QString::fromLatin1(id) + "/"; }
+    QString peerGroup() const { return peerGroup(remoteId); }
+
+    bool desktopStreamActive() const
+    {
+        return view.state == SessionState::hosting && desktopStarted && videoReady && !videoPaused && videoSender;
+    }
+
+    bool fileControl(const QString& type, const QJsonObject& message);
+    void updateFiles(Clock::time_point now);
+    bool persist();
+    void finish(std::wstring message, bool graceful = false);
+    void closeConnection(std::wstring message, bool graceful);
+    void endByUser(std::wstring message);
+    void dial();
+    void startRecovery();
+    void transportLost(std::wstring message);
+    void updateRecovery(Clock::time_point now);
+    void awaitRecoveryFrame(Clock::time_point now);
+    void setup(QSslSocket* socket, bool accepting);
+    void accept(qintptr descriptor);
+    void encrypted();
+
+    void sendControl(QJsonObject message);
+    void readControl();
+    bool handleControl(const QJsonObject& message);
+    void deny(std::wstring message);
+    void confirmPairing(bool matches);
+    void checkApprovals();
+    void authorize(bool allow);
+    static QByteArray commitment(const QByteArray& fingerprint, const QByteArray& nonce);
+    static QByteArray decodeHex(const QJsonObject& object, const char* field, qsizetype size);
+    static QString hexField(const QByteArray& bytes);
+
+    quint16 openInput(const QByteArray& secret);
+    void sendInputProtocol(InputEvent event, bool releaseAck = false);
+    void publishMode(MouseMode mode, const std::optional<PointerState>& pointer);
+    void closeInput();
+    void releaseHeldInput();
+    void applyHostInput(InputEvent event, std::uint64_t epoch);
+    void releaseRemoteInput(InputReleaseReason reason);
+    void receiveOnHost(InputEvent event);
+    void receiveOnController(InputEvent event, bool releaseAck);
+    bool handleInputControl(const QJsonObject& message);
+    void stopSendingInput();
+    void samplePointer(Clock::time_point now);
+    void sampleCursor(Clock::time_point now);
+    bool readCursor();
+
+    void startActiveSession();
+    bool handleVideoControl(const QString& type, const QJsonObject& message);
+    static void setHostTimerResolution(bool hosting);
+    void finishVideoSettings(bool applied, std::wstring reason = {});
+    void completeChromaSwitch();
+
+    void configureCongestion(const VideoSettings& settings, Clock::time_point now);
+    void applyCongestionDecision();
+    congestion::Traffic videoTraffic() const;
+    stream::UdpTransportConfig videoConfig(const QByteArray& key) const;
+    stream::UdpPeer videoRemote(quint16 port) const;
+    void readMediaReport(const stream::SenderFeedback& feedback);
+    void onVideoLoss(stream::LossRecoverPayload loss);
+    std::optional<EncodedVideoFrame> receiveFrame(stream::TransportFrame record);
+    bool updateVideoTransport(Clock::time_point now);
+    void sampleVideo(Clock::time_point now);
+
+    void startTrace(const QUuid& id);
+    void update();
+};
+}
+}

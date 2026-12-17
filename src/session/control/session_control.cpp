@@ -1,0 +1,348 @@
+module;
+#include <QHostAddress>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSslConfiguration>
+#include <QSslSocket>
+#include <QTcpSocket>
+
+module kivovik.session;
+
+import :state;
+import :reconnect_plan;
+import :identity;
+import :stream_log;
+import std;
+
+namespace kivovik {
+
+QByteArray session_detail::Context::decodeHex(const QJsonObject& object, const char* field, qsizetype size)
+{
+    const auto text = object.value(QLatin1StringView(field)).toString().toLatin1();
+    if (text.size() != 2 * size) return {};
+    const auto decoded = QByteArray::fromHex(text);
+    return decoded.toHex() == text ? decoded : QByteArray{};
+}
+
+QString session_detail::Context::hexField(const QByteArray& bytes) { return QString::fromLatin1(bytes.toHex()); }
+
+void session_detail::Context::sendControl(QJsonObject message)
+{
+    auto line = QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n';
+    transport->write(line);
+    lastControlWrite = Clock::now();
+}
+
+void session_detail::Context::deny(std::wstring message)
+{
+    sendControl({{"type", "deny"}});
+    finish(std::move(message), true);
+}
+
+void session_detail::Context::setup(QSslSocket* socket, bool accepting)
+{
+    transport = socket;
+    incoming = accepting;
+    view.state = SessionState::connecting;
+    view.message = L"正在建立加密连接…";
+    deadline = Clock::now() + connectionTimeout;
+    auto options = QSslConfiguration::defaultConfiguration();
+    options.setProtocol(QSsl::TlsV1_2OrLater);
+    options.setLocalCertificate(identity.certificate);
+    options.setPrivateKey(identity.key);
+    options.setPeerVerifyMode(QSslSocket::VerifyPeer);
+    socket->setSslConfiguration(options);
+    socket->setReadBufferSize(2 * maxMessageBytes);
+    QObject::connect(socket, &QSslSocket::sslErrors, this, [socket](const QList<QSslError>& errors) {
+        // Self-issued peers are authenticated by the stored fingerprint or the two-screen code.
+        if (std::ranges::all_of(errors, [](const auto& error) {
+            switch (error.error()) {
+            case QSslError::SelfSignedCertificate:
+            case QSslError::CertificateUntrusted:
+            case QSslError::UnableToGetLocalIssuerCertificate:
+            case QSslError::UnableToVerifyFirstCertificate:
+            case QSslError::HostNameMismatch:
+                return true;
+            default:
+                return false;
+            }
+        })) socket->ignoreSslErrors(errors);
+    });
+    QObject::connect(socket, &QSslSocket::encrypted, this, [this] { encrypted(); });
+    QObject::connect(socket, &QSslSocket::readyRead, this, [this] { readControl(); });
+    QObject::connect(socket, &QSslSocket::errorOccurred, this, [this, socket](QAbstractSocket::SocketError error) {
+        if (transport != socket) return;
+        if (error == QAbstractSocket::SslHandshakeFailedError || error == QAbstractSocket::SslInvalidUserDataError
+            || error == QAbstractSocket::SslInternalError)
+            finish(socket->errorString().toStdWString());
+        else transportLost(socket->errorString().toStdWString());
+    });
+    QObject::connect(socket, &QSslSocket::disconnected, this, [this, socket] {
+        if (transport == socket) transportLost(L"对端已断开。");
+    });
+}
+
+void session_detail::Context::accept(qintptr descriptor)
+{
+    if (transport || reconnect || !view.listenEnabled) {
+        QTcpSocket busy;
+        if (busy.setSocketDescriptor(descriptor)) busy.abort();
+        return;
+    }
+    auto* socket = new QSslSocket(this);
+    if (!socket->setSocketDescriptor(descriptor)) {
+        socket->deleteLater();
+        return;
+    }
+    setup(socket, true);
+    socket->startServerEncryption();
+}
+
+void session_detail::Context::encrypted()
+{
+    transport->setSocketOption(QAbstractSocket::LowDelayOption, 1);
+    const auto peer = transport->peerCertificate();
+    if (peer.isNull() || !peer.isSelfSigned()) {
+        finish(L"对端没有提供可核验的设备证书。");
+        return;
+    }
+    remoteFingerprint = sha256(peer.toDer());
+    remoteId = remoteFingerprint.toHex();
+    if (remoteFingerprint == localFingerprint
+        || (!expectedDevice.empty() && expectedDevice != remoteId.toStdString())) {
+        finish(L"实际设备身份与连接目标不符。");
+        return;
+    }
+    localSecret = secureRandom(32);
+    if (localSecret.isEmpty()) {
+        finish(L"无法生成配对随机数。");
+        return;
+    }
+    lastControlRead = Clock::now();
+    QJsonObject hello{{"type", "hello"}, {"version", streamSessionVersion},
+                      {"name", QString::fromStdWString(localName)}, {"canReconnect", true},
+                      {"commit", hexField(commitment(localFingerprint, localSecret))}};
+    if (reconnect) hello.insert("resume", QString::fromStdString(reconnect->trace));
+    sendControl(std::move(hello));
+}
+
+QByteArray session_detail::Context::commitment(const QByteArray& fingerprint, const QByteArray& nonce)
+{
+    // 配对承诺和显示码的前缀均属于协议，改名时保持不变。
+    return sha256("EjyRDP pairing commitment v1" + fingerprint + nonce);
+}
+
+void session_detail::Context::readControl()
+{
+    while (transport && transport->bytesAvailable() > 0) {
+        const auto record = transport->peek(1);
+        if (record == "C") {
+            if (!readCursor()) return;
+        } else {
+            if (!transport->canReadLine() && transport->bytesAvailable() < maxMessageBytes) return;
+            const auto line = transport->readLine(maxMessageBytes + 1);
+            if (!line.endsWith('\n') || !transport->isEncrypted()) {
+                finish(L"收到无效的会话消息。");
+                return;
+            }
+            const auto document = QJsonDocument::fromJson(line);
+            if (!document.isObject() || !handleControl(document.object())) {
+                if (transport) finish(L"收到无效或顺序错误的会话消息。");
+                return;
+            }
+        }
+        lastControlRead = Clock::now();
+    }
+}
+
+bool session_detail::Context::handleControl(const QJsonObject& message)
+{
+    const auto type = message.value("type").toString();
+    if (type == "deny") {
+        finish(message.value("ended").toBool() ? L"对端已结束会话。" : L"对端取消了配对或拒绝了控制请求。");
+        return true;
+    }
+    if (type == "ping") {
+        if (phase != Phase::input) return false;
+        if (const auto probe = message.value("probe").toInteger(); incoming && probe > 0) {
+            QJsonObject pong{{"type", "pong"}, {"probe", probe}};
+            const auto now = Clock::now();
+            if (!hostSample.isEmpty()) pong.insert("stream", hostSample);
+            if (udpTimings) {
+                pong.insert("udpReceiveUs", udpTimings->us(now));
+                pong.insert("udpReplyUs", udpTimings->us(Clock::now()));
+            }
+            sendControl(std::move(pong));
+        }
+        return true;
+    }
+    if (type == "pong" && !incoming && phase == Phase::input) {
+        const auto probe = message.value("probe").toInteger();
+        if (probe > 0 && probe == outstandingVideoPing) {
+            const auto receivedAt = Clock::now();
+            view.videoRoundTrip = std::chrono::duration_cast<std::chrono::microseconds>(receivedAt - lastVideoPing);
+            const auto hostReceive = message.value("udpReceiveUs").toInteger(-1);
+            const auto hostReply = message.value("udpReplyUs").toInteger(-1);
+            if (udpTimings && hostReceive >= 0 && hostReply >= hostReceive)
+                udpTimings->add("clock", udpTimings->us(lastVideoPing), hostReceive, hostReply, udpTimings->us(receivedAt));
+            outstandingVideoPing = 0;
+            const auto sample = message.value("stream").toObject();
+            const auto state = sample.value("state").toString();
+            if (desktopStarted && (state == "packet_pacing" || state == "capturing"
+                || state == "no_encoded_frame" || state == "encoder_pending" || state == "scheduled")) {
+                view.hostPhase = state.toStdString();
+                view.hostSampleReceived = receivedAt;
+                const int target = sample.value("targetBitrate").toInt();
+                const int limit = sample.value("bitrateLimit").toInt();
+                view.hostTargetBps = std::clamp(target, 0, int(maxVideoBitrate));
+                view.hostLimitBps = std::clamp(limit, 0, int(maxVideoBitrate));
+                const auto age = sample.value("frameAgeMs").toInt(-1);
+                view.hostActive = !sample.value("appLimited").toBool(true) && age >= 0 && age < 300
+                    && sample.value("frame").toInteger() > 0;
+                if (videoReceiver) {
+                    const auto hostRttMs = sample.value("srttMs").toInteger(sample.value("mediaRttMs").toInteger(-1));
+                    if (hostRttMs > 0 && hostRttMs <= 5000)
+                        videoReceiver->updateRtt(std::chrono::milliseconds(hostRttMs));
+                }
+                recordStreamEvent(false, view.traceId, {{"event", "peer_sample"}, {"state", state},
+                    {"frame", sample.value("frame").toInteger()}, {"frameAgeMs", sample.value("frameAgeMs").toInt()},
+                    {"captureAgeMs", sample.value("captureAgeMs").toInt()}, {"emptyCaptures", sample.value("emptyCaptures").toInt()},
+                    {"loopGapMs", sample.value("loopGapMs").toInt()},
+                    {"targetBitrate", sample.value("targetBitrate").toInteger()}, {"controlRttMs", view.videoRoundTrip->count() / 1000}});
+            }
+        }
+        return true;
+    }
+    if (type == "streamStall" && incoming && desktopStarted && view.state == SessionState::hosting) {
+        const auto number = message.value("frame").toInteger(-1);
+        if (number <= 0 || number > frameNumber) return false;
+        QJsonObject event{{"event", "peer_stall"}, {"frame", number}};
+        for (const auto key : {"bytes", "width", "height", "keyFrame", "hardwareEncode", "hardwareDecode", "sendGapMs", "captureWorkMs", "sendQueueWaitMs",
+             "emptyCaptures", "imagesWithoutOutput", "sourceGapMs", "outputGapBeyondSourceMs", "skippedOutputFrames",
+             "pacingSkipped", "pacingBacklogMs", "presentationWaitMs", "socketQueueBytes", "encodeMs", "arrivalGapMs", "assembleMs", "receiverQueueMs", "guiPickupMs", "decoderQueueMs",
+             "decodeWorkMs", "uiWaitMs", "outputGapMs", "swapWaitMs", "controlRttMs", "fpsLimit", "encrypted"})
+            if (message.contains(key)) event.insert(key, message.value(key).toInteger(-1));
+        const auto stage = message.value("stage").toString();
+        for (const auto known : {"ui_dispatch", "decode", "gui_pickup", "presentation_queue", "receiver_queue", "decoder_queue", "receive_payload", "encode", "capture",
+             "packet_pacing", "delivery_gap", "source_update_gap", "host_output_gap", "encoder_pending", "receive_gap", "output_gap", "window_swap"})
+            if (stage == known) event.insert("stage", stage);
+        recordStreamEvent(true, view.traceId, std::move(event));
+        return true;
+    }
+    if (type == "hello" && phase == Phase::hello) {
+        const auto name = message.value("name").toString().trimmed();
+        remoteCommitment = decodeHex(message, "commit", 32);
+        if (message.value("version").toInt() != streamSessionVersion) {
+            finish(L"两端版本不一致，请在两台电脑上使用相同版本的 Kivovik。");
+            return true;
+        }
+        if (remoteCommitment.isEmpty() || name.isEmpty() || name.size() > 63 || localSecret.isEmpty())
+            return false;
+        peerCanReconnect = message.value("canReconnect").toBool();
+        if (incoming && message.contains("resume")) {
+            const auto resume = message.value("resume").toString().toStdString();
+            if (resume.empty() || resume == stoppedTrace || !store.value(peerGroup() + desktopPermission).toBool()
+                || !store.contains(peerGroup() + "name")) {
+                deny(L"上次会话已结束或控制权已撤销。");
+                return true;
+            }
+        }
+        if (reconnect && (!peerCanReconnect || !store.contains(peerGroup() + "name"))) {
+            deny(L"重连需要双方支持并保留配对。");
+            return true;
+        }
+        view.peerName = name.toStdWString();
+        phase = Phase::reveal;
+        sendControl({{"type", "reveal"}, {"secret", hexField(localSecret)}});
+        return true;
+    }
+    if (type == "reveal" && phase == Phase::reveal) {
+        const auto secret = decodeHex(message, "secret", 32);
+        if (secret.isEmpty() || commitment(remoteFingerprint, secret) != remoteCommitment)
+            return false;
+        const auto transcript = incoming ? remoteFingerprint + localFingerprint + secret + localSecret
+                                         : localFingerprint + remoteFingerprint + localSecret + secret;
+        view.pairingCode = sha256("EjyRDP pairing display v1" + transcript).toHex().left(8).toUpper().toStdString();
+        phase = Phase::approval;
+        deadline = Clock::now() + approvalTimeout;
+        view.state = SessionState::pairing;
+        view.message = incoming ? L"请核对配对码。允许远控后，对端可控制键鼠、浏览本机固定磁盘并传输文件。"
+                                : L"请在两台电脑上核对本次配对码。";
+        if (store.contains(peerGroup() + "name")) confirmPairing(true);
+        return true;
+    }
+    if (type == "approved" && phase == Phase::approval && !remoteApproval) {
+        remoteApproval = true;
+        checkApprovals();
+        return true;
+    }
+    if (type == "offer" && !incoming && phase == Phase::offer) {
+        phase = Phase::input;
+        transport->setReadBufferSize(maxCursorDimension * maxCursorDimension * 4 + cursorHeaderBytes + maxMessageBytes);
+        startActiveSession();
+        if (reconnect && transport) awaitRecoveryFrame(Clock::now());
+        return true;
+    }
+    if (type == "input" && phase == Phase::input) return handleInputControl(message);
+    if (phase == Phase::input && type.startsWith("file")) return fileControl(type, message);
+    return handleVideoControl(type, message);
+}
+
+void session_detail::Context::confirmPairing(bool matches)
+{
+    if (phase != Phase::approval || localApproval) return;
+    if (!matches) {
+        deny(L"已取消配对。");
+        return;
+    }
+    localApproval = true;
+    view.state = SessionState::negotiating;
+    view.pairingCode.clear();
+    view.message = L"等待对端确认身份…";
+    sendControl({{"type", "approved"}});
+    checkApprovals();
+}
+
+void session_detail::Context::checkApprovals()
+{
+    if (!localApproval || !remoteApproval) return;
+    store.setValue(peerGroup() + "name", QString::fromStdWString(view.peerName));
+    if (!persist()) {
+        deny(L"无法保存配对设备。");
+        return;
+    }
+    deadline = Clock::now() + approvalTimeout;
+    if (!incoming) {
+        phase = Phase::offer;
+        view.message = L"正在协商远程会话…";
+        return;
+    }
+    phase = Phase::authorization;
+    view.state = SessionState::authorizing;
+    view.message = L"对端请求查看主显示器、控制键鼠并传输文件。";
+    const auto grant = store.value(peerGroup() + desktopPermission);
+    if (grant.toBool() || (authorizationPolicy == AuthorizationPolicy::automatic && !grant.isValid()))
+        authorize(true);
+    else if (authorizationPolicy == AuthorizationPolicy::automatic)
+        deny(L"本机已撤销该设备的控制权。");
+}
+
+void session_detail::Context::authorize(bool allow)
+{
+    if (!incoming || phase != Phase::authorization) return;
+    if (!allow || !view.listenEnabled) {
+        deny(L"已拒绝控制请求。");
+        return;
+    }
+    store.setValue(peerGroup() + desktopPermission, true);
+    if (!persist()) {
+        store.remove(peerGroup() + desktopPermission);
+        deny(L"无法保存本机授予的权限。");
+        return;
+    }
+    sendControl({{"type", "offer"}});
+    phase = Phase::input;
+    lastControlRead = Clock::now();
+    startActiveSession();
+}
+}

@@ -1,0 +1,132 @@
+module;
+#include <QHostAddress>
+#include <QJsonObject>
+#include <QSslSocket>
+
+module kivovik.session;
+
+import :state;
+import :identity;
+import :file_channel;
+import :file_progress;
+import :file_paths;
+import :listener;
+import std;
+
+namespace kivovik {
+std::vector<FileEntry> listLocalFiles(const std::wstring& directory)
+{
+    const files::Progress progress(FileOperation::list);
+    return files::list(files::Directory(QString::fromStdWString(directory)), progress);
+}
+
+bool Session::startFiles(FileRequest request)
+{
+    auto& s = *impl;
+    if (s.view.state != SessionState::controlling || s.reconnect || s.transfer.busy()
+        || request.operation > FileOperation::download || request.limitMbps < 1 || request.limitMbps > 1000
+        || request.names.size() > 50000
+        || (request.operation != FileOperation::list && (request.names.empty() || request.remoteDirectory.empty()))) return false;
+    const auto id = secureRandom(16);
+    if (id.isEmpty()) return false;
+    s.transfer.prepare(std::move(request), id);
+    s.sendControl({{"type", "fileOpen"}, {"id", s.hexField(id)}, {"op", int(s.transfer.request.operation)},
+                   {"limit", int(s.transfer.request.limitMbps)}});
+    return true;
+}
+
+void Session::pauseFiles(bool paused)
+{
+    auto& s = *impl;
+    if (!s.transfer.busy() || s.view.state != SessionState::controlling) return;
+    s.transfer.progress->paused = paused;
+    s.sendControl({{"type", "filePause"}, {"id", s.hexField(s.transfer.id)}, {"paused", paused}});
+}
+
+void Session::cancelFiles()
+{
+    auto& s = *impl;
+    if (!s.transfer.busy()) return;
+    s.transfer.cancel();
+    s.sendControl({{"type", "fileCancel"}, {"id", s.hexField(s.transfer.id)}});
+}
+
+FileProgress Session::fileProgress() const
+{
+    return impl->transfer.progress ? impl->transfer.progress->snapshot() : FileProgress{};
+}
+
+bool session_detail::Context::fileControl(const QString& type, const QJsonObject& message)
+{
+    const auto id = decodeHex(message, "id", 16);
+    if (id.isEmpty()) return false;
+    if (type == "fileOpen" && incoming) {
+        const int op = message.value("op").toInt(-1);
+        const int limit = message.value("limit").toInt(-1);
+        if (op < 0 || op > int(FileOperation::download) || limit < 1 || limit > 1000) return false;
+        const auto operation = FileOperation(op);
+        if (transfer.busy()) {
+            sendControl({{"type", "fileReject"}, {"id", hexField(id)}});
+            return true;
+        }
+        transfer.prepare({.operation = operation, .limitMbps = unsigned(limit)}, id);
+        transfer.token = secureRandom(32);
+        transfer.listener.acceptConnection = [this](qintptr descriptor) {
+            transfer.listener.close();
+            transfer.run(transport, 0, descriptor);
+        };
+        if (transfer.token.isEmpty() || !transfer.listener.listen(transport->localAddress(), 0)) {
+            transfer.progress->finish(FileState::failed, L"无法建立文件监听。");
+            return true;
+        }
+        sendControl({{"type", "filePort"}, {"id", hexField(id)}, {"port", transfer.listener.serverPort()},
+                     {"token", hexField(transfer.token)}});
+        return true;
+    }
+    if (transfer.id != id || !transfer.busy()) return true;
+    if (type == "fileCancel") transfer.cancel();
+    else if (type == "filePause" && incoming) transfer.progress->paused = message.value("paused").toBool();
+    else if (type == "fileReject" && !incoming) {
+        transfer.listener.close();
+        transfer.progress->reject(message.value("reason").toString("对端正在处理其他文件任务。").left(256).toStdWString());
+    } else if (type == "filePort" && !incoming && transfer.token.isEmpty()) {
+        const auto port = message.value("port").toInt();
+        transfer.token = decodeHex(message, "token", 32);
+        if (port < 1 || port > 65535 || transfer.token.isEmpty()) return false;
+        transfer.run(transport, quint16(port));
+    } else return false;
+    return true;
+}
+
+void session_detail::Context::updateFiles(Clock::time_point now)
+{
+    using namespace std::chrono_literals;
+    if (!transfer.progress || transfer.reported || now < transfer.nextSample) return;
+    transfer.nextSample = now + 250ms;
+    if (transfer.deadline != Clock::time_point{} && now >= transfer.deadline) {
+        transfer.listener.close();
+        transfer.progress->finish(FileState::failed, L"文件连接超时。");
+    }
+    const auto status = transfer.progress->snapshot();
+    if (!status.busy()) {
+        transfer.reported = true;
+        if (incoming && status.state == FileState::failed)
+            sendControl({{"type", "fileReject"}, {"id", hexField(transfer.id)},
+                         {"reason", QString::fromStdWString(status.error).left(256)}});
+        return;
+    }
+    auto& budget = transfer.progress->networkKbps;
+    const bool networkBusy = (view.videoPacketLossPercent && *view.videoPacketLossPercent > 1)
+        || (view.videoRoundTrip && *view.videoRoundTrip > 90ms)
+        || (incoming && (hostSample.value("queueDelayUs").toInteger() > 25'000
+                        || hostSample.value("pendingSendMs").toDouble() > 25))
+        || (!incoming && view.hostActive && view.hostTargetBps < view.hostLimitBps * 0.75);
+    if (networkBusy) budget = std::max(256u, budget.load() / 2);
+    else if (!videoPaused && (incoming ? hostSample.value("sentWireBps").toInteger() > 0 : view.hostActive)) {
+        const auto reserve = incoming
+            ? std::max(0.0, hostSample.value("sustainablePacingBps").toDouble() - hostSample.value("sentWireBps").toDouble())
+            : std::max(0.0, double(view.hostTargetBps) - double(view.receivedVideoBitsPerSecond.value_or(0)));
+        budget = std::min(budget.load() + 512, std::clamp(unsigned(reserve / 4000), 512u, 16000u));
+    } else budget = std::min(1'000'000u, budget.load() + 4000);
+}
+}

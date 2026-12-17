@@ -1,0 +1,155 @@
+module;
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLoggingCategory>
+#include <QScopeGuard>
+#include <QThreadPool>
+
+export module kivovik.session:stream_log;
+import std;
+
+namespace kivovik {
+export QString streamLogFolder()
+{
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/logs");
+}
+
+namespace {
+constexpr qint64 maxLogBytes = 1024 * 1024;
+constexpr int maxHistoryFiles = 19;
+
+bool rotateStreamLog(const QString& path)
+{
+    const auto archive = [&](int number) { return path + '.' + QString::number(number); };
+    int slot = 1;
+    while (slot < maxHistoryFiles && QFile::exists(archive(slot))) ++slot;
+    if (QFile::exists(archive(slot)) && !QFile::remove(archive(slot))) return false;
+    for (; slot > 1; --slot)
+        if (!QFile::rename(archive(slot - 1), archive(slot))) return false;
+    return QFile::rename(path, archive(1));
+}
+
+class StreamLogWriter {
+public:
+    StreamLogWriter() { thread.setMaxThreadCount(1); }
+
+    template<class MakeLine>
+    void append(bool host, bool udp, MakeLine makeLine)
+    {
+        // A slow disk must neither block streaming nor accumulate an unbounded backlog.
+        if (pending.fetch_add(1) >= 128) {
+            --pending;
+            ++dropped;
+            return;
+        }
+        thread.start([this, host, udp, makeLine = std::move(makeLine)] {
+            const auto completed = qScopeGuard([this] { --pending; });
+            const auto directory = streamLogFolder();
+            if (!QDir().mkpath(directory)) {
+                qWarning() << "Cannot create stream log folder" << directory;
+                return;
+            }
+            const auto path = directory + (host ? QStringLiteral("/host") : QStringLiteral("/controller"))
+                + (udp ? QStringLiteral("-udp.jsonl") : QStringLiteral(".jsonl"));
+            QFile file(path);
+            auto line = makeLine();
+            const auto lost = dropped.load();
+            if (lost > 0)
+                line.prepend(QJsonDocument(QJsonObject{{"event", "log_overflow"}, {"lines", lost}}).toJson(QJsonDocument::Compact) + '\n');
+            const auto size = file.size();
+            if (size > 0 && size + line.size() > maxLogBytes && !rotateStreamLog(path)) {
+                qWarning() << "Cannot rotate stream log" << path;
+                return;
+            }
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Append)) {
+                qWarning() << "Cannot open stream log" << path << file.errorString();
+                return;
+            }
+            if (file.write(line) != line.size() || !file.flush()) qWarning() << "Cannot write stream log" << path;
+            else dropped -= lost;
+        });
+    }
+
+private:
+    std::atomic<int> pending = 0;
+    std::atomic<int> dropped = 0;
+    QThreadPool thread;
+};
+}
+
+export void recordStreamEvent(bool host, const std::string& id, QJsonObject event)
+{
+    static StreamLogWriter writer;
+    event.insert("time", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    event.insert("session", QString::fromStdString(id));
+    writer.append(host, false, [event = std::move(event)] {
+        return QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n';
+    });
+}
+
+// Local times are relative to trace start. The last take field echoes a peer packet timestamp.
+export class UdpTimingLog {
+    using Clock = std::chrono::steady_clock;
+    struct Row {
+        const char* event;
+        int count;
+        std::array<qint64, 15> fields;
+    };
+    bool host;
+    QString session;
+    Clock::time_point origin, lastFlush, lastTick;
+    qint64 batch = 0;
+    std::vector<Row> rows;
+
+public:
+    UdpTimingLog(bool incoming, const std::string& id, Clock::time_point start)
+        : host(incoming), session(QString::fromStdString(id)), origin(start), lastFlush(start), lastTick(start) {}
+    ~UdpTimingLog() { flush(); }
+    UdpTimingLog(const UdpTimingLog&) = delete;
+    UdpTimingLog& operator=(const UdpTimingLog&) = delete;
+
+    qint64 us(Clock::time_point t) const
+    {
+        return std::chrono::duration_cast<std::chrono::microseconds>(t - origin).count();
+    }
+
+    template<class... Values>
+    void add(const char* event, Values... values)
+    {
+        rows.push_back({event, sizeof...(values), {static_cast<qint64>(values)...}});
+        if (rows.size() >= 2048) flush();
+    }
+
+    void tick(Clock::time_point now)
+    {
+        if (now - lastTick >= std::chrono::milliseconds(10)) add("loop_gap", us(lastTick), us(now));
+        lastTick = now;
+        if (now - lastFlush >= std::chrono::seconds(1)) {
+            flush();
+            lastFlush = now;
+        }
+    }
+
+private:
+    void flush()
+    {
+        if (rows.empty()) return;
+        static StreamLogWriter writer;
+        writer.append(host, true, [data = std::exchange(rows, {}), id = session, serial = ++batch] {
+            QJsonArray records;
+            for (const auto& row : data) {
+                QJsonArray item{QString::fromLatin1(row.event)};
+                for (int i = 0; i < row.count; ++i) item.append(row.fields[i]);
+                records.append(item);
+            }
+            QJsonObject event{{"event", "udp_timing"}, {"format", 1}, {"session", id}, {"batch", serial}, {"rows", records}};
+            return QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n';
+        });
+    }
+};
+}
