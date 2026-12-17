@@ -1,0 +1,192 @@
+module;
+#include <d3d11.h>
+#include <wrl/client.h>
+#include <QCoreApplication>
+
+module kivovik.tests;
+
+import std;
+import kivovik.session;
+
+namespace kivovik::tests {
+using namespace std::chrono_literals;
+
+void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refreshSettings)
+{
+    if (stalledHardware) qputenv("KIVOVIK_TEST_STALLED_HARDWARE", "1");
+    SessionService host(L"startup-host");
+    Session controller(L"startup-controller");
+    const auto port = freePort();
+    host.call([&](Session& s) { require(s.setListening(true, port, ListenScope::loopback), "Listen on loopback"); });
+    auto settings = refreshSettings.value_or(VideoSettings{.bitrate = 2'000'000, .localCursor = true});
+    if (!refreshSettings && QCoreApplication::arguments().contains("--software-only"))
+        settings.preference = EncoderPreference::software;
+    const auto hardware = availableHardwareVideoDecoders();
+    controller.setDecoderCapabilities(availableVideoDecoders(), hardware);
+    controller.connect({"127.0.0.1", port}, host.deviceId(), settings, !refreshSettings.has_value());
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<EncodedVideoFrame> frames;
+    std::chrono::steady_clock::time_point refreshSent;
+    bool paired = false;
+    while (std::chrono::steady_clock::now() - start < 8s) {
+        QCoreApplication::processEvents();
+        controller.update();
+        if (!paired && controller.status().state == SessionState::pairing && host.snapshot().status.state == SessionState::pairing) {
+            controller.confirmPairing(true);
+            host.call([](Session& s) { s.confirmPairing(true); });
+            paired = true;
+        }
+        if (auto frame = controller.takeDesktopFrame(); frame && !frame->bytes.empty()) {
+            if (stalledHardware) require(frame->encoder == VideoEncoder::software, "Use software after a hardware timeout");
+            if (refreshSettings) {
+                const auto& active = controller.status().videoSettings;
+                require(frame->codec == settings.codec && active.codec == settings.codec && active.roiEnabled == settings.roiEnabled && active.capture == settings.capture
+                    && active.frameRate == settings.frameRate && frame->frameRate == settings.frameRate
+                    && frame->encoder == (settings.preference == EncoderPreference::hardware ? VideoEncoder::hardware : VideoEncoder::software),
+                    "Use the requested backend for the in-place refresh");
+                if (frames.empty()) {
+                    refreshSent = std::chrono::steady_clock::now();
+                    controller.invalidateVideoDecoder();
+                } else {
+                    require(!frame->streamStart, "Recover in the same stream");
+                    // A prediction can already be queued when the controller requests a refresh.
+                    if (!frame->keyFrame) continue;
+                    const auto recoveryMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - refreshSent).count();
+                    require(VideoDecoder{}.decode(*frame).has_value(), "Decode the loopback recovery frame independently");
+                    const char* backend = settings.codec == VideoCodec::av1
+                        ? (frame->encoder == VideoEncoder::hardware ? "Hardware AV1" : "libaom")
+                        : settings.codec == VideoCodec::hevc
+                        ? (frame->encoder == VideoEncoder::hardware ? "Hardware HEVC" : "libx265")
+                        : settings.roiEnabled ? "Native AMF with ROI"
+                        : (frame->encoder == VideoEncoder::hardware ? "Hardware H.264" : "libx264");
+                    std::cout << backend << " recovered frame " << frame->timing.number
+                              << " after frame " << frames.front().timing.number << " in " << recoveryMs << " ms" << '\n';
+                    frames.push_back(std::move(*frame));
+                    break;
+                }
+            }
+            if (frames.empty()) {
+                require(frame->streamStart && frame->keyFrame, "Start with an independent full desktop");
+                if (!refreshSettings) {
+                    const auto& state = controller.status();
+                    require(state.initialVideoNegotiated && state.videoSettingsMessage.empty() && state.videoCapabilities,
+                            "Negotiate the default without a spurious manual fallback warning");
+                    const auto& caps = *state.videoCapabilities;
+                    const auto expected = defaultVideoCodec(caps, settings.preference);
+                    require(frame->codec == expected && state.videoSettings.codec == expected
+                        && (settings.preference != EncoderPreference::software || frame->encoder == VideoEncoder::software),
+                        "Use the common hardware priority or software H.264 from frame one");
+                    std::cout << "Hardware masks: encode=" << caps.hardwareCodecs << " decode=" << hardware.codecs
+                              << " selected=" << (expected == VideoCodec::av1 ? "AV1"
+                                    : expected == VideoCodec::hevc ? "HEVC" : "H.264") << '\n';
+                }
+                std::cout << frame->width << 'x' << frame->height << " first frame received in "
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()
+                          << " ms, encoder=" << (frame->encoder == VideoEncoder::hardware ? "hardware" : "software") << '\n';
+            }
+            frames.push_back(std::move(*frame));
+            if (frames.size() == 3) break;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    require(frames.size() == (refreshSettings ? 2 : 3), "Receive the expected desktop frames before the startup deadline");
+    Microsoft::WRL::ComPtr<ID3D11Device> displayDevice;
+    const bool hardwareDecode = refreshSettings ? settings.preference == EncoderPreference::hardware
+        : settings.preference != EncoderPreference::software && (hardware.codecs & codecBit(frames.front().codec));
+    if (hardwareDecode) {
+        require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+            D3D11_SDK_VERSION, &displayDevice, nullptr, nullptr)), "Create the D3D11 display device for refresh");
+    }
+    VideoDecoder decoder(displayDevice.Get());
+    for (const auto& frame : frames) {
+        const auto image = decoder.decode(frame);
+        require(image && image->width == frame.width && image->height == frame.height,
+                "Decode each received frame at the negotiated desktop size");
+        require(hardwareDecode ? image->hardwareDecoded && image->d3d11RgbaTexture : bool(image->pixels),
+                "Keep output on the selected decode path across the refresh");
+    }
+    if (settings.codec != VideoCodec::h264 && hardwareDecode) {
+        auto next = settings;
+        const auto switchTo = [&](VideoCodec codec, EncoderPreference preference, int fps, bool retry = false) {
+            next.codec = codec;
+            next.preference = preference;
+            next.frameRate = fps;
+            controller.requestVideoSettings(next, retry);
+            require(controller.status().videoSettingsPending, "Send the requested video settings");
+            const auto deadline = std::chrono::steady_clock::now() + 6s;
+            const auto expected = preference == EncoderPreference::software ? VideoEncoder::software : VideoEncoder::hardware;
+            bool decoded = false;
+            while (std::chrono::steady_clock::now() < deadline) {
+                QCoreApplication::processEvents();
+                controller.update();
+                if (auto frame = controller.takeDesktopFrame(); frame && frame->streamStart && frame->codec == codec
+                    && frame->frameRate == fps && frame->encoder == expected) {
+                    const auto image = decoder.decode(*frame);
+                    require(frame->keyFrame && image && image->hardwareDecoded && image->d3d11RgbaTexture,
+                        "Start each new stream with a usable key frame on the existing D3D11 display device");
+                    decoded = true;
+                }
+                if (decoded && !controller.status().videoSettingsPending && controller.status().videoSettings == next) return;
+                std::this_thread::sleep_for(1ms);
+            }
+            throw std::runtime_error(std::format("Video switch failed: codec {}, mode {}, {} FPS, retry {}",
+                int(codec), int(preference), fps, retry));
+        };
+        if (settings.codec == VideoCodec::av1) switchTo(VideoCodec::hevc, EncoderPreference::automatic, 60);
+        switchTo(VideoCodec::h264, EncoderPreference::automatic, 90);
+        switchTo(settings.codec, EncoderPreference::automatic, 120);
+        switchTo(settings.codec, EncoderPreference::software, 60);
+        switchTo(settings.codec, EncoderPreference::automatic, 60);
+        switchTo(settings.codec, EncoderPreference::automatic, 60, true);
+        std::cout << (settings.codec == VideoCodec::av1 ? "Loopback AV1/HEVC/AVC" : "Loopback HEVC/AVC")
+                  << ", 60/90/120 FPS, software/AMF and hardware retry passed.\n";
+    }
+    if (settings.roiEnabled) {
+        auto next = settings;
+        const auto apply = [&] {
+            controller.requestVideoSettings(next);
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (std::chrono::steady_clock::now() < deadline) {
+                QCoreApplication::processEvents();
+                controller.update();
+                if (const auto frame = controller.takeDesktopFrame(); frame && !frame->bytes.empty()) {
+                    require(!frame->streamStart && frame->encoder == VideoEncoder::hardware,
+                            "Retain the AMD hardware stream during a hot setting change");
+                    require(decoder.decode(*frame).has_value(), "Decode across a hot setting change");
+                    if (controller.status().videoSettings == next && frame->localCursor == next.localCursor) return;
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            throw std::runtime_error("The AMD hot setting change did not produce a confirmed frame");
+        };
+        next.roiEnabled = false;
+        apply();
+        next.preference = EncoderPreference::automatic;
+        apply();
+        next.capture = CaptureBackend::wgc;
+        apply();
+        next.localCursor = false;
+        apply();
+        next.localCursor = true;
+        apply();
+        next.capture = CaptureBackend::dxgi;
+        apply();
+        next.localCursor = false;
+        apply();
+        next.localCursor = true;
+        apply();
+        next.preference = EncoderPreference::hardware;
+        apply();
+        next.bitrate = 1'500'000;
+        apply();
+        next.roiEnabled = true;
+        apply();
+        next.bitrate = settings.bitrate;
+        apply();
+        std::cout << "AMD ROI, cursor, preference, WGC, DXGI and bitrate switches kept the same stream.\n";
+    }
+    controller.disconnect();
+}
+}
