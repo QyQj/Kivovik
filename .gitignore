@@ -1,0 +1,24 @@
+# Build output and local CMake configuration
+/build/
+/out/
+/cmake-build-*/
+/.vs/
+CMakePresets.json
+CMakeUserPresets.json
+
+# Local development tools and internal documentation
+/.agents/
+/.codegraph/
+/.codex/
+/.serena/
+/AGENTS.md
+/skills-lock.json
+/docs/*
+!/docs/third-party.md
+
+# Local settings and diagnostics
+*.ini
+/logs/
+*.log
+*.jsonl
+*.dmp
