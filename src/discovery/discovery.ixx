@@ -1,0 +1,41 @@
+export module kivovik.discovery;
+
+import std;
+
+export namespace kivovik {
+inline constexpr std::uint16_t sessionPort = 47980;
+inline constexpr int protocolVersion = 17;
+
+struct Endpoint {
+    std::string ipv4;
+    std::uint16_t port = sessionPort;
+};
+
+struct NearbyDevice {
+    std::wstring serviceName;
+    std::wstring displayName;
+};
+
+struct ResolvedDevice {
+    Endpoint endpoint;
+    std::string deviceId;
+};
+
+class Discovery {
+public:
+    Discovery(std::wstring computerName, std::string deviceId);
+    ~Discovery();
+
+    bool browse();
+    bool publish(std::uint16_t port);
+    void unpublish();
+    std::vector<NearbyDevice> nearby() const;
+    bool resolve(std::wstring serviceName);
+    std::optional<std::expected<ResolvedDevice, std::string>> takeResolved();
+    std::string takeError();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+}
