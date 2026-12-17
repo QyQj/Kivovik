@@ -1,0 +1,685 @@
+module;
+#include <d3d11_4.h>
+#include <wrl/client.h>
+#include <QDateTime>
+#include <QPointer>
+#include <QQuickWindow>
+#include <QSGRendererInterface>
+#include <QThread>
+#include <QTimer>
+
+module kivovik.desktop_presentation;
+
+import :worker;
+import kivovik.session;
+import kivovik.desktop_images;
+import kivovik.video_preferences;
+import kivovik.presentation_queue;
+import std;
+
+namespace kivovik {
+
+using Microsoft::WRL::ComPtr;
+
+struct DesktopPresentation::Impl : QObject {
+    Impl(DesktopImages& images, SessionService& session, const SessionStatus& status,
+                        std::function<void(DesktopEvent)> notify);
+    ~Impl() override;
+
+    void observeWindow(QQuickWindow* window);
+    bool setMinimized(bool minimized);
+    bool minimized() const { return remoteMinimized; }
+    bool ready() const { return displayReady; }
+    QQuickWindow* window() const { return remoteDisplay; }
+    bool hasFrame() const { return !desktopImages.size().isEmpty(); }
+    bool usesLocalCursor() const { return displayedLocalCursor; }
+    QString source() const;
+    const QString& message() const { return frameMessage; }
+    const QString& diagnostics() const { return diagnosticText; }
+    const QString& stats() const { return videoStats; }
+
+    void resetVideo();
+    void decodeDesktop(EncodedVideoFrame frame);
+    void sampleDesktopStats();
+    void refreshDesktopStats();
+
+private:
+    using VideoClock = std::chrono::steady_clock;
+
+    DesktopImages& desktopImages;
+    SessionService& session;
+    const SessionStatus& view;
+    std::function<void(DesktopEvent)> notify;
+    Microsoft::WRL::ComPtr<ID3D11Device> displayDevice;
+    bool displayReady = false;
+    quint64 frameNumber = 0;
+    QString frameMessage;
+    QString videoStats;
+    VideoCodec displayedCodec = VideoCodec::h264;
+    bool displayedChroma444 = false;
+    VideoEncoder displayedEncoder = VideoEncoder::software;
+    QThread videoThread;
+    VideoWorker* videoWorker;
+    quint64 videoEpoch = 0;
+    bool videoBusy = false;
+    bool remoteMinimized = false;
+    bool waitingForKeyFrame = true;
+    VideoClock::time_point lastFpsSample{};
+    VideoClock::time_point lastDesktopFrame{};
+    VideoClock::time_point lastDiagnosticSample{};
+    VideoClock::time_point watchingSince{};
+    VideoClock::time_point lastWaitingReport{};
+    VideoClock::time_point lastIdrRequest{};
+    std::int64_t lastReceivedNumber = 0;
+    QPointer<QQuickWindow> remoteDisplay;
+    QString recentStall;
+    QString diagnosticText;
+    struct WindowSubmission {
+        PresentationTiming timing;
+        VideoClock::time_point submitted;
+        quint64 epoch;
+        std::optional<bool> confirmChroma;
+    };
+    struct QueuedPresent {
+        DecodedVideoFrame image;
+        PresentationTiming timing;
+        VideoCodec codec;
+        VideoEncoder encoder;
+        bool streamStart;
+        bool localCursor;
+        bool chroma444;
+        std::uint32_t encodeTimeUs;
+        int fps;
+        VideoClock::time_point readyAt;
+    };
+    std::mutex swapMutex;
+    std::optional<WindowSubmission> pendingSwap;
+    std::optional<WindowSubmission> syncingSwap;
+    PresentationQueue presentationQueue;
+    QTimer presentationTimer;
+    std::optional<QueuedPresent> queuedPresent;
+    VideoClock::duration longestGap{};
+    VideoClock::duration displayedGap{};
+    int decodedThisSecond = 0;
+    std::optional<int> displayedFps;
+    QSize displayedSourceSize;
+    std::uint32_t displayedEncodeTimeUs = 0;
+    std::uint32_t displayedDecodeTimeUs = 0;
+    bool displayedHardwareDecode = false;
+    bool displayedGpuTexture = false;
+    bool displayedLocalCursor = false;
+
+    bool controlling() const { return view.state == SessionState::controlling; }
+    void requestNextFrame();
+    void requestDecoderRefresh(std::string_view reason);
+    void setDisplayDevice(Microsoft::WRL::ComPtr<ID3D11Device> device, bool ready);
+    void updateDiagnosticText(const QString& value);
+    void reportFrame(const PresentationTiming& timing, std::string_view event);
+    void discardPresentations();
+    void pumpPresentation();
+    void startDecode();
+    void commitPresentation(QueuedPresent next, VideoClock::time_point now);
+    void presentDesktop(DecodedVideoFrame image, VideoCodec codec, VideoEncoder encoder,
+                        bool streamStart, bool localCursor, bool chroma444, std::uint32_t encodeTimeUs);
+    void clearDesktop(const QString& message = {});
+};
+
+namespace {
+QString stageName(std::string_view stage)
+{
+    if (stage == "window_swap") return QStringLiteral("Qt 窗口换帧");
+    if (stage == "ui_dispatch") return QStringLiteral("解码完成后等待界面");
+    if (stage == "decode") return QStringLiteral("控制端解码");
+    if (stage == "decoder_queue") return QStringLiteral("等待解码线程执行");
+    if (stage == "presentation_queue") return QStringLiteral("等待按顺序显示");
+    if (stage == "receiver_queue") return QStringLiteral("已收帧在会话队列中等待");
+    if (stage == "gui_pickup") return QStringLiteral("等待界面取走已收帧");
+    if (stage == "receive_payload") return QStringLiteral("等待视频帧数据收齐");
+    if (stage == "source_update_gap") return QStringLiteral("等待 Windows 提供新桌面画面");
+    if (stage == "encoder_pending") return QStringLiteral("采到新画面后等待编码输出");
+    if (stage == "encode") return QStringLiteral("被控端编码");
+    if (stage == "capture" || stage == "capturing") return QStringLiteral("被控端采集与编码");
+    if (stage == "packet_pacing") return QStringLiteral("被控端等待分包发送");
+    if (stage == "delivery_gap") return QStringLiteral("发送到收齐期间的间隔增大");
+    if (stage == "host_output_gap" || stage == "no_encoded_frame") return QStringLiteral("被控端等待新帧");
+    if (stage == "scheduled") return QStringLiteral("等待下次采集");
+    if (stage == "receive_gap") return QStringLiteral("收帧间隔增大（缺少发送端数据）");
+    return QStringLiteral("阶段待定");
+}
+}
+
+DesktopPresentation::Impl::Impl(DesktopImages& images, SessionService& session, const SessionStatus& status,
+                                         std::function<void(DesktopEvent)> notify)
+    : desktopImages(images), session(session), view(status), notify(std::move(notify)), videoWorker(new VideoWorker)
+{
+    presentationTimer.setSingleShot(true);
+    presentationTimer.setTimerType(Qt::PreciseTimer);
+    connect(&presentationTimer, &QTimer::timeout, this, [this] { pumpPresentation(); });
+    videoWorker->moveToThread(&videoThread);
+    QObject::connect(&videoThread, &QThread::finished, videoWorker, &QObject::deleteLater);
+    videoThread.start();
+}
+
+DesktopPresentation::Impl::~Impl()
+{
+    videoThread.quit();
+    videoThread.wait();
+}
+
+void DesktopPresentation::Impl::observeWindow(QQuickWindow* window)
+{
+    remoteDisplay = window;
+    connect(window, &QQuickWindow::beforeSynchronizing, this, [this] {
+        std::lock_guard lock(swapMutex);
+        if (!syncingSwap) syncingSwap = std::move(pendingSwap);
+        pendingSwap.reset();
+    }, Qt::DirectConnection);
+    connect(window, &QQuickWindow::frameSwapped, this, [this] {
+        std::optional<WindowSubmission> swapped;
+        {
+            std::lock_guard lock(swapMutex);
+            swapped = std::exchange(syncingSwap, {});
+        }
+        if (!swapped) return;
+        if (swapped->confirmChroma) {
+            QMetaObject::invokeMethod(this, [this, epoch = swapped->epoch, chroma444 = *swapped->confirmChroma] {
+                if (controlling() && epoch == videoEpoch)
+                    session.post([chroma444](Session& current) { current.confirmVideoChroma(chroma444); });
+            }, Qt::QueuedConnection);
+        }
+        session.controllerProgress().swappedFrame.store(swapped->timing.frame.number, std::memory_order_relaxed);
+        const auto swapWaitMs = streamElapsedMs(swapped->submitted, VideoClock::now());
+        if (swapWaitMs >= streamStallMs || (swapWaitMs >= streamStallMs / 2
+            && swapped->timing.outputGapMs >= streamStallMs && swapped->timing.gapEvent() == "source_wait")) {
+            swapped->timing.swapWaitMs = swapWaitMs;
+            QMetaObject::invokeMethod(this, [this, value = *swapped] {
+                if (controlling() && !remoteMinimized && value.epoch == videoEpoch && value.submitted >= watchingSince)
+                    reportFrame(value.timing, "stall");
+            }, Qt::QueuedConnection);
+        }
+    }, Qt::DirectConnection);
+    if (window->rendererInterface()->graphicsApi() != QSGRendererInterface::Direct3D11) {
+        setDisplayDevice({}, true);
+        return;
+    }
+    connect(window, &QQuickWindow::sceneGraphInitialized, this, [this, window] {
+        ComPtr<ID3D11Device> device = sceneDevice(window);
+        if (device) {
+            ComPtr<ID3D11Multithread> threads;
+            if ((device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) || FAILED(device.As(&threads)))
+                device.Reset();
+            else
+                threads->SetMultithreadProtected(TRUE);
+        }
+        QMetaObject::invokeMethod(this, [this, device] { setDisplayDevice(device, true); }, Qt::QueuedConnection);
+    }, Qt::DirectConnection);
+    connect(window, &QQuickWindow::sceneGraphInvalidated, this, [this] {
+        QMetaObject::invokeMethod(this, [this] { setDisplayDevice({}, false); }, Qt::QueuedConnection);
+    }, Qt::DirectConnection);
+}
+
+bool DesktopPresentation::Impl::setMinimized(bool minimized)
+{
+    if (remoteMinimized == minimized) return false;
+    remoteMinimized = minimized;
+    if (controlling()) {
+        session.post([minimized](Session& current) { current.setVideoPaused(minimized); });
+        reportFrame({}, minimized ? "minimized" : "restored");
+    }
+    ++videoEpoch;
+    videoBusy = false;
+    waitingForKeyFrame = true;
+    discardPresentations();
+    watchingSince = VideoClock::now();
+    requestNextFrame();
+    if (!minimized) {
+        lastDesktopFrame = {};
+        longestGap = displayedGap = {};
+        lastFpsSample = VideoClock::now();
+        decodedThisSecond = 0;
+    }
+    return true;
+}
+
+QString DesktopPresentation::Impl::source() const
+{
+    if (desktopImages.size().isEmpty()) return {};
+    return QStringLiteral("image://desktop/") + QString::number(frameNumber);
+}
+
+void DesktopPresentation::Impl::requestNextFrame()
+{
+    session.requestDesktopFrame(controlling() && displayReady && !remoteMinimized
+        && !(videoBusy && waitingForKeyFrame) && !presentationQueue.full());
+}
+
+void DesktopPresentation::Impl::requestDecoderRefresh(std::string_view reason)
+{
+    if (!controlling() || !displayReady || remoteMinimized) return;
+    lastIdrRequest = VideoClock::now();
+    session.post([id = view.traceId, reason = std::string(reason)](Session& current) {
+        if (current.status().traceId == id) current.invalidateVideoDecoder(reason);
+    });
+}
+
+void DesktopPresentation::Impl::resetVideo()
+{
+    ++videoEpoch;
+    lastIdrRequest = {};
+    requestDecoderRefresh("display_ready");
+    lastDesktopFrame = {};
+    lastDiagnosticSample = {};
+    watchingSince = VideoClock::now();
+    lastWaitingReport = {};
+    lastReceivedNumber = 0;
+    auto& progress = session.controllerProgress();
+    progress.guiTick = watchingSince;
+    progress.dispatchedFrame = progress.decodingFrame = progress.decodedFrame = 0;
+    progress.submittedFrame = progress.swappedFrame = 0;
+    recentStall.clear();
+    updateDiagnosticText({});
+    videoBusy = false;
+    waitingForKeyFrame = true;
+    lastFpsSample = VideoClock::now();
+    decodedThisSecond = 0;
+    QMetaObject::invokeMethod(videoWorker, [worker = videoWorker] { worker->reset(); }, Qt::QueuedConnection);
+    clearDesktop();
+    requestNextFrame();
+}
+
+void DesktopPresentation::Impl::setDisplayDevice(ComPtr<ID3D11Device> device, bool ready)
+{
+    if (displayReady == ready && displayDevice.Get() == device.Get()) return;
+    const bool replaced = displayReady && ready;
+    displayDevice = std::move(device);
+    displayReady = ready;
+    if (controlling()) {
+        PresentationTiming change;
+        change.frame.number = lastReceivedNumber;
+        reportFrame(change, !ready ? "display_unavailable" : replaced ? "display_replaced" : "display_ready");
+        resetVideo();
+    }
+}
+
+void DesktopPresentation::Impl::updateDiagnosticText(const QString& value)
+{
+    if (diagnosticText == value) return;
+    diagnosticText = value;
+    notify(DesktopEvent::diagnostics);
+}
+
+void DesktopPresentation::Impl::reportFrame(const PresentationTiming& timing, std::string_view event)
+{
+    const auto id = view.traceId;
+    if (id.empty()) return;
+    if (event == "stall") {
+        recentStall = QStringLiteral("最近卡顿 %1（第 %2 帧） · %3 ms\n耗时阶段 %4")
+            .arg(QTime::currentTime().toString("HH:mm:ss")).arg(timing.frame.number)
+            .arg(std::max({timing.outputGapMs, timing.swapWaitMs, timing.decodeWorkMs, timing.uiWaitMs})).arg(stageName(timing.longestStage()));
+        if (const int sourceGap = timing.confirmedSourceGapMs())
+            recentStall += QStringLiteral("\n出图间隔 %1 ms · 源画面间隔 %2 ms").arg(timing.outputGapMs).arg(sourceGap);
+        updateDiagnosticText(recentStall);
+    }
+    session.post([id, timing, event](Session& current) {
+        if (current.status().traceId == id) current.reportPresentation(timing, event);
+    });
+}
+
+void DesktopPresentation::Impl::decodeDesktop(EncodedVideoFrame frame)
+{
+    if (remoteMinimized) return;
+    if (frame.streamStart || frame.bytes.empty()) {
+        ++videoEpoch;
+        videoBusy = false;
+        discardPresentations();
+    }
+    lastReceivedNumber = frame.timing.number;
+    frame.timing.queuedForPresentationAt = VideoClock::now();
+    presentationQueue.push(std::move(frame));
+    pumpPresentation();
+}
+
+void DesktopPresentation::Impl::discardPresentations()
+{
+    presentationTimer.stop();
+    presentationQueue.clear();
+    {
+        std::lock_guard lock(swapMutex);
+        pendingSwap.reset();
+        syncingSwap.reset();
+    }
+    queuedPresent.reset();
+}
+
+void DesktopPresentation::Impl::pumpPresentation()
+{
+    if (!controlling() || remoteMinimized || !displayReady) return;
+    if (queuedPresent) {
+        const auto now = VideoClock::now();
+        const auto& timing = queuedPresent->timing.frame;
+        const auto due = presentationQueue.deadline(now, queuedPresent->fps,
+            timing.host ? timing.host->sourceGapMs : 0, timing.receivedAt);
+        if (remoteDisplay && remoteDisplay->isExposed() && due > now) {
+            presentationTimer.start(std::chrono::ceil<std::chrono::milliseconds>(due - now));
+        } else {
+            presentationTimer.stop();
+            auto next = std::move(*queuedPresent);
+            queuedPresent.reset();
+            commitPresentation(std::move(next), now);
+        }
+    }
+    if (!videoBusy && !queuedPresent && !presentationQueue.empty()) startDecode();
+    requestNextFrame();
+}
+
+void DesktopPresentation::Impl::startDecode()
+{
+    while (waitingForKeyFrame && !presentationQueue.empty() && !presentationQueue.front().keyFrame
+           && !presentationQueue.front().bytes.empty()) {
+        const auto now = VideoClock::now();
+        if (now - lastIdrRequest >= std::chrono::milliseconds(500)) requestDecoderRefresh("await_keyframe");
+        const auto frame = presentationQueue.pop();
+        if (now - lastDiagnosticSample >= std::chrono::seconds(1)) {
+            reportFrame({.frame = frame.timing, .bytes = static_cast<int>(frame.bytes.size()),
+                .width = frame.width, .height = frame.height}, "await_keyframe");
+            lastDiagnosticSample = now;
+        }
+    }
+    if (presentationQueue.empty()) return;
+    const auto backlog = presentationQueue.backlog(VideoClock::now());
+    auto reference = presentationQueue.takeReference(backlog);
+    auto frame = presentationQueue.pop();
+    const bool unavailable = frame.bytes.empty();
+    PresentationTiming timing{.frame = frame.timing, .bytes = static_cast<int>(frame.bytes.size()),
+        .width = frame.width, .height = frame.height, .keyFrame = frame.keyFrame,
+        .hardwareEncode = frame.encoder == VideoEncoder::hardware, .encodeMs = static_cast<int>(frame.encodeTimeUs / 1000)};
+    timing.pacingSkipped = reference ? 1 : 0;
+    timing.pacingBacklogMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(backlog).count());
+    waitingForKeyFrame = unavailable;
+    videoBusy = true;
+    session.controllerProgress().dispatchedFrame.store(timing.frame.number, std::memory_order_relaxed);
+    const auto dispatched = VideoClock::now();
+    timing.receiverQueueMs = streamElapsedMs(frame.timing.receivedAt, frame.timing.dequeuedAt);
+    timing.guiPickupMs = streamElapsedMs(frame.timing.dequeuedAt, frame.timing.queuedForPresentationAt);
+    timing.presentationWaitMs = streamElapsedMs(frame.timing.queuedForPresentationAt, dispatched);
+    QMetaObject::invokeMethod(videoWorker, [this, epoch = videoEpoch, frame = std::move(frame), timing, dispatched,
+                                            device = displayDevice, reference = std::move(reference)]() mutable {
+        session.controllerProgress().decodingFrame.store(timing.frame.number, std::memory_order_relaxed);
+        const auto decodeStart = VideoClock::now();
+        timing.decoderQueueMs = streamElapsedMs(dispatched, decodeStart);
+        std::expected<std::optional<DecodedVideoFrame>, std::string> result;
+        const bool streamStart = frame.streamStart;
+        try {
+            result = videoWorker->decode(frame, device.Get(), reference);
+        } catch (const std::exception& error) {
+            result = std::unexpected(error.what());
+        }
+        const bool unavailable = frame.bytes.empty();
+        const auto deviceRemoved = frame.chroma444 && frame.codec == VideoCodec::h264 && device
+            ? device->GetDeviceRemovedReason() : S_OK;
+        if (FAILED(deviceRemoved))
+            qWarning("H.264 4:4:4 D3D11 device removed (0x%08X)", static_cast<unsigned>(deviceRemoved));
+        if (FAILED(deviceRemoved) || (!result && (!usesVideoPipeline(frame.codec) || frame.chroma444)))
+            videoWorker->reset();
+        session.controllerProgress().decodedFrame.store(timing.frame.number, std::memory_order_relaxed);
+        const auto decoded = VideoClock::now();
+        timing.decodeWorkMs = streamElapsedMs(decodeStart, decoded);
+        QMetaObject::invokeMethod(this, [this, epoch, result = std::move(result), unavailable, timing, decoded,
+                                         codec = frame.codec, encoder = frame.encoder, chroma444 = frame.chroma444,
+                                         streamStart, localCursor = frame.localCursor,
+                                         encodeTimeUs = frame.encodeTimeUs, fps = frame.frameRate, deviceRemoved]() mutable {
+            if (epoch != videoEpoch || !controlling()) return;
+            videoBusy = false;
+            waitingForKeyFrame = unavailable;
+            const auto now = VideoClock::now();
+            timing.uiWaitMs = streamElapsedMs(decoded, now);
+            if (FAILED(deviceRemoved)) {
+                const auto message = QStringLiteral("Direct3D 11 设备失效（0x%1），正在等待显示设备恢复。")
+                    .arg(static_cast<quint32>(deviceRemoved), 8, 16, QLatin1Char('0'));
+                timing.error = result ? message.toStdString() : result.error();
+                reportFrame(timing, "decode_error");
+                setDisplayDevice({}, false);
+                clearDesktop(message);
+                if (remoteDisplay) remoteDisplay->update();
+                return;
+            }
+            if (!result) {
+                requestDecoderRefresh("decode_error");
+                timing.error = result.error();
+                reportFrame(timing, "decode_error");
+                waitingForKeyFrame = true;
+                const auto reason = QString::fromStdString(timing.error);
+                session.post([chroma444, reason](Session& current) { current.confirmVideoChroma(chroma444, reason.toStdWString()); });
+                frameMessage = QStringLiteral("等待完整关键帧。") + reason;
+                notify(DesktopEvent::frame);
+            } else if (*result && !remoteMinimized) {
+                queuedPresent.emplace(QueuedPresent{std::move(**result), timing, codec, encoder, streamStart,
+                    localCursor, chroma444, encodeTimeUs, fps, now});
+            } else if (unavailable || now - lastDiagnosticSample >= std::chrono::seconds(1)) {
+                reportFrame(timing, unavailable ? "capture_unavailable" : (remoteMinimized ? "minimized" : "no_decoder_output"));
+                lastDiagnosticSample = now;
+            }
+            if (unavailable) {
+                clearDesktop(QStringLiteral("远端画面暂不可用。可打开画质设置选择其他分辨率或编码。"));
+                notify(DesktopEvent::releaseInput);
+            }
+            pumpPresentation();
+        }, Qt::QueuedConnection);
+    }, Qt::QueuedConnection);
+}
+
+void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoClock::time_point now)
+{
+    auto& timing = next.timing;
+    timing.presentationWaitMs += streamElapsedMs(next.readyAt, now);
+    presentationQueue.committed(now, next.fps, timing.frame.host ? timing.frame.host->sourceGapMs : 0);
+    timing.hardwareDecode = next.image.hardwareDecoded;
+    timing.outputGapMs = streamElapsedMs(lastDesktopFrame, now);
+    const auto previousFrame = session.controllerProgress().submittedFrame.load(std::memory_order_relaxed);
+    if (lastDesktopFrame != VideoClock::time_point{} && previousFrame > 0 && timing.frame.number > previousFrame)
+        timing.skippedOutputFrames = timing.frame.number - previousFrame - 1;
+    if (remoteDisplay && remoteDisplay->isExposed()) {
+        std::lock_guard lock(swapMutex);
+        const auto confirmChroma = next.streamStart || view.videoSettingsPending
+            ? std::optional{next.chroma444}
+            : (pendingSwap ? pendingSwap->confirmChroma : std::nullopt);
+        pendingSwap.emplace(WindowSubmission{timing, now, videoEpoch, confirmChroma});
+    }
+    if (timing.outputGapMs >= streamStallMs || timing.decodeWorkMs >= streamStallMs
+        || timing.uiWaitMs >= streamStallMs) {
+        reportFrame(timing, timing.gapEvent());
+        lastDiagnosticSample = now;
+    } else if (timing.pacingSkipped) {
+        reportFrame(timing, "pacing_skip");
+    } else if (std::max({timing.receiverQueueMs, timing.guiPickupMs, timing.decoderQueueMs,
+                         timing.decodeWorkMs, timing.uiWaitMs, timing.presentationWaitMs}) >= streamStallMs / 2) {
+        reportFrame(timing, "frame_delay");
+    } else if (next.streamStart || now - lastDiagnosticSample >= std::chrono::seconds(1)) {
+        reportFrame(timing, next.streamStart ? "stream_start" : "output_sample");
+        lastDiagnosticSample = now;
+    }
+    session.controllerProgress().submittedFrame.store(timing.frame.number, std::memory_order_relaxed);
+    presentDesktop(std::move(next.image), next.codec, next.encoder, next.streamStart,
+        next.localCursor, next.chroma444, next.encodeTimeUs);
+    if (view.recovery == RecoveryStage::restoring) {
+        session.post([id = view.traceId, received = timing.frame.receivedAt](Session& current) {
+            current.confirmRecoveryFrame(id, received);
+        });
+    }
+}
+
+void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCodec codec, VideoEncoder encoder,
+                    bool streamStart, bool localCursor, bool chroma444, std::uint32_t encodeTimeUs)
+{
+    const QSize encodedSize(image.width, image.height);
+    const QSize sourceSize(image.sourceWidth ? image.sourceWidth : image.width,
+        image.sourceHeight ? image.sourceHeight : image.height);
+    const bool sizeChanged = desktopImages.size() != encodedSize;
+    const bool sourceChanged = displayedSourceSize != sourceSize;
+    const bool drsSwitch = usesVideoPipeline(codec) && displayedCodec == codec && !chroma444 && sizeChanged && !sourceChanged;
+    const bool streamChanged = (streamStart && !drsSwitch) || displayedCodec != codec
+        || displayedEncoder != encoder || displayedChroma444 != chroma444;
+    const bool gpuTexture = image.d3d11RgbaTexture != nullptr;
+    const bool decoderChanged = displayedHardwareDecode != image.hardwareDecoded || displayedGpuTexture != gpuTexture;
+    displayedHardwareDecode = image.hardwareDecoded;
+    displayedGpuTexture = gpuTexture;
+    displayedLocalCursor = localCursor;
+    displayedCodec = codec;
+    displayedChroma444 = chroma444;
+    displayedEncoder = encoder;
+    displayedSourceSize = sourceSize;
+    displayedDecodeTimeUs = image.decodeTimeUs;
+    desktopImages.setFrame(std::make_shared<DecodedVideoFrame>(std::move(image)));
+    frameMessage.clear();
+    ++frameNumber;
+    displayedEncodeTimeUs = encodeTimeUs;
+    const auto now = VideoClock::now();
+    if (streamChanged || sourceChanged) {
+        displayedFps.reset();
+        decodedThisSecond = 0;
+        lastFpsSample = now;
+        longestGap = displayedGap = {};
+    } else if (lastDesktopFrame != VideoClock::time_point{}) {
+        longestGap = std::max(longestGap, now - lastDesktopFrame);
+    }
+    lastDesktopFrame = now;
+    if (streamChanged || sourceChanged || sizeChanged || decoderChanged) refreshDesktopStats();
+    ++decodedThisSecond;
+    notify(DesktopEvent::frame);
+    notify(DesktopEvent::status);
+}
+
+void DesktopPresentation::Impl::sampleDesktopStats()
+{
+    const auto now = VideoClock::now();
+    if (controlling()) session.controllerProgress().guiTick.store(now, std::memory_order_relaxed);
+    if (controlling() && !remoteMinimized) {
+        const auto age = streamElapsedMs(lastDesktopFrame == VideoClock::time_point{} ? watchingSince : lastDesktopFrame, now);
+        QString waiting;
+        PresentationTiming watch;
+        watch.frame.number = lastReceivedNumber;
+        std::string_view waitingEvent;
+        if (age >= 250) {
+            const bool hostBlocked = !view.hostPhase.empty() && view.hostSampleReceived > lastDesktopFrame
+                && now - view.hostSampleReceived < std::chrono::seconds(2)
+                && (view.hostPhase == "capturing" || view.hostPhase == "encoder_pending"
+                    || view.hostPhase == "packet_pacing");
+            if (!hasFrame() || videoBusy || view.expectedFrameBytes || hostBlocked) {
+                waiting = QStringLiteral("已等画面 %1 ms").arg(age);
+                watch.outputGapMs = age;
+                waitingEvent = videoBusy ? "waiting_decode" : "waiting_frame";
+                if (videoBusy) waiting += QStringLiteral("\n已交给解码线程");
+                else if (view.expectedFrameBytes)
+                    waiting += QStringLiteral("\n已收 %1 / %2 字节").arg(view.partialFrameBytes).arg(view.expectedFrameBytes);
+                if (!view.hostPhase.empty() && now - view.hostSampleReceived < std::chrono::seconds(2))
+                    waiting += QStringLiteral("\n对端最近报告 %1").arg(stageName(view.hostPhase));
+            }
+        }
+        if (remoteDisplay && remoteDisplay->isExposed()) {
+            std::lock_guard lock(swapMutex);
+            const auto& pending = syncingSwap ? syncingSwap : pendingSwap;
+            if (pending && streamElapsedMs(pending->submitted, now) >= 250) {
+                watch = pending->timing;
+                watch.swapWaitMs = streamElapsedMs(pending->submitted, now);
+                waitingEvent = "waiting_swap";
+                waiting = QStringLiteral("Qt 窗口已等换帧 %1 ms").arg(watch.swapWaitMs);
+            }
+        }
+        if (!waitingEvent.empty() && now - lastWaitingReport >= std::chrono::seconds(1)) {
+            reportFrame(watch, waitingEvent);
+            lastWaitingReport = now;
+        }
+        if (!waiting.isEmpty() && !recentStall.isEmpty()) waiting += QLatin1Char('\n');
+        updateDiagnosticText(waiting + recentStall);
+    }
+    if (remoteMinimized || desktopImages.size().isEmpty()) return;
+    const auto elapsed = std::chrono::duration<double>(now - lastFpsSample).count();
+    if (elapsed < 1.0) return;
+    displayedFps = qRound(decodedThisSecond / elapsed);
+    displayedGap = std::exchange(longestGap, {});
+    if (lastDesktopFrame != VideoClock::time_point{})
+        displayedGap = std::max(displayedGap, now - lastDesktopFrame);
+    if (decodedThisSecond == 0) {
+        displayedEncodeTimeUs = 0;
+        displayedDecodeTimeUs = 0;
+    }
+    decodedThisSecond = 0;
+    lastFpsSample = now;
+    refreshDesktopStats();
+}
+
+void DesktopPresentation::Impl::refreshDesktopStats()
+{
+    const auto missing = QStringLiteral("—");
+    const auto milliseconds = [](double microseconds) {
+        return QStringLiteral("%1 ms").arg(microseconds / 1000.0, 0, 'f', 1);
+    };
+    const auto encodeMode = displayedEncoder == VideoEncoder::hardware ? QStringLiteral("硬编") : QStringLiteral("软编");
+    const auto decodeMode = displayedHardwareDecode ? QStringLiteral("硬解") : QStringLiteral("软解");
+    const auto fps = displayedFps ? QString::number(*displayedFps) : missing;
+    const auto bitrate = view.receivedVideoBitsPerSecond
+        ? QString::number(*view.receivedVideoBitsPerSecond / 1'000'000.0, 'f', 2) : missing;
+    const auto budget = view.hostTargetBps
+        ? QString::number(view.hostTargetBps / 1'000'000.0, 'f', 2) : missing;
+    const auto packetLoss = view.videoPacketLossPercent
+        ? QStringLiteral("%1%").arg(*view.videoPacketLossPercent, 0, 'f', 2) : missing;
+    const auto roundTrip = view.videoRoundTrip ? milliseconds(view.videoRoundTrip->count()) : missing;
+    const auto encode = displayedEncodeTimeUs ? milliseconds(displayedEncodeTimeUs) : missing;
+    const auto decode = displayedDecodeTimeUs ? milliseconds(displayedDecodeTimeUs) : missing;
+    const auto size = desktopImages.size();
+    auto resolution = QStringLiteral("%1×%2").arg(displayedSourceSize.width()).arg(displayedSourceSize.height());
+    if (size != displayedSourceSize)
+        resolution += QStringLiteral("（DRS %1×%2）").arg(size.width()).arg(size.height());
+    const auto decodeLabel = displayedGpuTexture ? QStringLiteral("解码提交") : QStringLiteral("解码");
+    const auto transport = view.videoEncrypted ? QStringLiteral("加密 UDP") : QStringLiteral("明文 UDP");
+    const auto gap = displayedGap.count() ? milliseconds(std::chrono::duration<double, std::micro>(displayedGap).count()) : missing;
+    auto stats = QStringLiteral("格式 %1 · %2 / %3\n分辨率 %4\n帧率 / 上限 %5 / %6 fps\n视频 %7\n"
+                                "实收 / 码率上限 %8 / %9 Mbps\n实时预算 %10 Mbps\nUDP 丢包率 %11\n控制 RTT %12\n最长出图间隔 %13\n编码 %14 · %15 %16")
+        .arg(codecName(displayedCodec) + (displayedChroma444 ? QStringLiteral(" 4:4:4") : QStringLiteral(" 4:2:0")), encodeMode, decodeMode)
+        .arg(resolution).arg(fps, 3)
+        .arg(view.videoSettings.frameRate).arg(transport).arg(bitrate, 6).arg(view.videoSettings.bitrate / 1'000'000)
+        .arg(budget, 6).arg(packetLoss, roundTrip, gap).arg(encode, 8).arg(decodeLabel, decode);
+    if (stats != videoStats) {
+        videoStats = std::move(stats);
+        notify(DesktopEvent::stats);
+    }
+}
+
+void DesktopPresentation::Impl::clearDesktop(const QString& message)
+{
+    discardPresentations();
+    displayedLocalCursor = false;
+    displayedSourceSize = {};
+    if (!desktopImages.size().isEmpty() || frameMessage != message) {
+        desktopImages.setFrame({});
+        frameMessage = message;
+        notify(DesktopEvent::frame);
+    }
+    if (!videoStats.isEmpty()) {
+        videoStats.clear();
+        notify(DesktopEvent::stats);
+    }
+}
+
+DesktopPresentation::DesktopPresentation(DesktopImages& images, SessionService& session, const SessionStatus& status,
+                                         std::function<void(DesktopEvent)> notify)
+    : impl(std::make_unique<Impl>(images, session, status, std::move(notify))) {}
+
+DesktopPresentation::~DesktopPresentation() = default;
+
+void DesktopPresentation::observeWindow(QQuickWindow* window) { impl->observeWindow(window); }
+bool DesktopPresentation::setMinimized(bool minimized) { return impl->setMinimized(minimized); }
+bool DesktopPresentation::minimized() const { return impl->minimized(); }
+bool DesktopPresentation::ready() const { return impl->ready(); }
+QQuickWindow* DesktopPresentation::window() const { return impl->window(); }
+bool DesktopPresentation::hasFrame() const { return impl->hasFrame(); }
+bool DesktopPresentation::usesLocalCursor() const { return impl->usesLocalCursor(); }
+QString DesktopPresentation::source() const { return impl->source(); }
+const QString& DesktopPresentation::message() const { return impl->message(); }
+const QString& DesktopPresentation::diagnostics() const { return impl->diagnostics(); }
+const QString& DesktopPresentation::stats() const { return impl->stats(); }
+void DesktopPresentation::resetVideo() { impl->resetVideo(); }
+void DesktopPresentation::decodeDesktop(EncodedVideoFrame frame) { impl->decodeDesktop(std::move(frame)); }
+void DesktopPresentation::sampleDesktopStats() { impl->sampleDesktopStats(); }
+void DesktopPresentation::refreshDesktopStats() { impl->refreshDesktopStats(); }
+}
