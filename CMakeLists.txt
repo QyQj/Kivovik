@@ -112,3 +112,11 @@ qt_add_qml_module(Kivovik
         qml/remote/StreamDebugPanel.qml
 )
 set_property(TARGET Kivovik PROPERTY CXX_SCAN_FOR_MODULES ON)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(kivovik_phase_one_tests)
+    add_subdirectory(tests)
+    target_link_libraries(kivovik_phase_one_tests PRIVATE kivovik_core Qt6::Network ws2_32)
+    add_test(NAME kivovik.phase_one COMMAND kivovik_phase_one_tests)
+endif()
