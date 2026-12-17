@@ -1,0 +1,405 @@
+module;
+#include <windows.h>
+#include <QObject>
+#include <QTimer>
+#include <QWinEventNotifier>
+
+module kivovik.session:service_loop;
+
+import kivovik.session;
+import :stream_log;
+import :capture_worker;
+import std;
+
+namespace kivovik {
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+constexpr Clock::time_point captureDeadline(Clock::time_point scheduled, Clock::time_point pickedAt, Clock::duration period)
+{
+    // Keep the nominal cadence across a short queue wait, but never replay missed frames.
+    if (pickedAt <= scheduled + period) return std::max(scheduled + period, pickedAt + period / 2);
+    const auto correction = std::min(period / 4, Clock::duration{2ms});
+    return pickedAt + period - correction;
+}
+
+constexpr Clock::time_point afterPipelinePickup(Clock::time_point next, Clock::time_point picked, Clock::duration period)
+{
+    // A ticket can wait for a changing image almost until the next tick.
+    // Apply the same half-period spacing as captureDeadline without delaying the completed frame.
+    return std::max(next, picked + period / 2);
+}
+
+static_assert(afterPipelinePickup(Clock::time_point{110ms}, Clock::time_point{109ms}, 10ms) == Clock::time_point{114ms});
+static_assert(afterPipelinePickup(Clock::time_point{110ms}, Clock::time_point{102ms}, 10ms) == Clock::time_point{110ms});
+static_assert(captureDeadline(Clock::time_point{100ms}, Clock::time_point{101ms}, 10ms) == Clock::time_point{110ms});
+static_assert(captureDeadline(Clock::time_point{100ms}, Clock::time_point{104ms}, 10ms) == Clock::time_point{110ms});
+static_assert(captureDeadline(Clock::time_point{100ms}, Clock::time_point{107ms}, 10ms) == Clock::time_point{112ms});
+static_assert(captureDeadline(Clock::time_point{100ms}, Clock::time_point{135ms}, 10ms) == Clock::time_point{143ms});
+}
+
+class SessionLoop : public QObject {
+public:
+    explicit SessionLoop(CaptureWorker& worker) : captureWorker(worker)
+    {
+        tick.setTimerType(Qt::PreciseTimer);
+        connect(&tick, &QTimer::timeout, this, [this] { update(); });
+    }
+
+    void start(std::wstring profile, Playback::Submit submit)
+    {
+        session.emplace(std::move(profile), std::move(submit));
+        session->setDecoderCapabilities(availableVideoDecoders(), availableHardwareVideoDecoders());
+        if (auto handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE)) {
+            highRateTick.emplace(handle);
+            highRateTick->setEnabled(false);
+            connect(&*highRateTick, &QWinEventNotifier::activated, this, [this] { update(); });
+        }
+        tick.start(2);
+    }
+
+    void stop()
+    {
+        tick.stop();
+        if (highRateTick) {
+            auto handle = highRateTick->handle();
+            highRateTick.reset();
+            CloseHandle(handle);
+        }
+        ++captureEpoch;
+        pipelineStats.reset();
+        if (session) session->disconnect();
+        session.reset();
+    }
+
+    void observe(std::function<void()> notify)
+    {
+        notifyUpdate = std::move(notify);
+        session->onDesktopFrame([this] { publish(); });
+        publish(true);
+    }
+
+    bool requestFrame(bool receive)
+    {
+        std::lock_guard lock(updateMutex);
+        frameRequested = receive && latest.status.state == SessionState::controlling && !latest.frame;
+        return frameRequested;
+    }
+
+    SessionSnapshot takeUpdate()
+    {
+        std::lock_guard lock(updateMutex);
+        notificationQueued = false;
+        return {latest.status, std::exchange(latest.frame, {}), latest.captureError, latest.videoEncoder};
+    }
+
+    void publish(bool initial = false)
+    {
+        if (!notifyUpdate) return;
+        const auto& status = session->status();
+        std::optional<EncodedVideoFrame> frame;
+        if (status.state == SessionState::controlling) {
+            bool receive;
+            {
+                std::lock_guard lock(updateMutex);
+                receive = frameRequested;
+            }
+            if (receive) frame = session->takeDesktopFrame();
+        }
+        {
+            std::lock_guard lock(updateMutex);
+            if (!initial && !frame && status == latest.status && captureError == latest.captureError
+                && videoEncoder == latest.videoEncoder) return;
+            latest.status = status;
+            latest.captureError = captureError;
+            latest.videoEncoder = videoEncoder;
+            if (status.state != SessionState::controlling) {
+                latest.frame.reset();
+                frameRequested = false;
+            } else if (frame) {
+                frameRequested = false;
+                latest.frame = std::move(frame);
+            }
+            if (std::exchange(notificationQueued, true)) return;
+        }
+        notifyUpdate();
+    }
+
+    std::optional<Session> session;
+    std::string captureError;
+    std::optional<VideoEncoder> videoEncoder;
+
+private:
+    std::function<void()> notifyUpdate;
+    std::mutex updateMutex;
+    SessionSnapshot latest;
+    bool notificationQueued = false;
+    bool frameRequested = false;
+    CaptureWorker& captureWorker;
+    QTimer tick{this};
+    std::optional<QWinEventNotifier> highRateTick;
+    struct PendingFrame {
+        EncodedVideoFrame frame;
+        std::optional<VideoSettings> requested;
+        std::string error;
+    };
+
+    std::optional<PendingFrame> pendingFrame;
+    std::optional<CapturePipelineStats> pipelineStats;
+    Clock::time_point nextCapture{};
+    Clock::time_point settingsDeadline{};
+    std::uint64_t captureEpoch = 0;
+    bool hosting = false;
+    bool tracingController = false;
+    bool capturing = false;
+    bool pipelineOutputReady = false;
+    bool refreshAfterRejectedSettings = false;
+    bool undeliveredStreamStart = false;
+    std::chrono::milliseconds captureTime{1};
+    Clock::time_point captureStarted{};
+    Clock::time_point sendBlockedSince{};
+    Clock::duration sendQueueWait{};
+    Clock::time_point lastTraceSample{};
+    Clock::time_point previousTick{};
+    int longestTickMs = 0;
+    int emptyCaptures = 0;
+    int imagesWithoutOutput = 0;
+
+    void sendPendingFrame(Clock::time_point now)
+    {
+        if (!pendingFrame || !session->needsDesktopFrame()) return;
+        auto [frame, requested, error] = std::move(*pendingFrame);
+        pendingFrame.reset();
+        if (requested) {
+            if (frame.bytes.empty() && error.empty()) {
+                nextCapture = now + 100ms;
+                return;
+            }
+            const bool modeMatches = requested->preference == EncoderPreference::automatic
+                || ((requested->preference == EncoderPreference::hardware) == (frame.encoder == VideoEncoder::hardware));
+            const auto currentDisplay = session->status().videoSettings.display;
+            const bool resolutionMatches = requested->display == currentDisplay || requested->display == DisplayResolution{}
+                || requested->display == DisplayResolution{frame.width, frame.height};
+            const bool applied = !frame.bytes.empty()
+                && frame.frameRate == requested->frameRate && frame.codec == requested->codec
+                && frame.chroma444 == requested->chroma444 && modeMatches && resolutionMatches;
+            session->resolveVideoSettings(applied, error);
+            settingsDeadline = {};
+            if (!applied) {
+                refreshAfterRejectedSettings = !frame.bytes.empty();
+                undeliveredStreamStart |= frame.streamStart;
+                return;
+            }
+        }
+
+        captureError = std::move(error);
+        if (frame.bytes.empty()) {
+            nextCapture = now + (captureError.empty() ? 250ms : 500ms);
+            if (!captureError.empty() && !frame.rejectedBytes) return;
+            videoEncoder.reset();
+        } else {
+            videoEncoder = frame.encoder;
+        }
+        if (frame.keyFrame) frame.streamStart |= std::exchange(undeliveredStreamStart, false);
+        auto& timing = *frame.timing.host;
+        timing.sendQueueWaitMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(sendQueueWait).count());
+        timing.emptyCaptures = std::exchange(emptyCaptures, 0);
+        timing.imagesWithoutOutput = std::exchange(imagesWithoutOutput, 0);
+        sendQueueWait = {};
+        session->sendDesktopFrame(frame);
+    }
+
+    void update()
+    {
+        const auto entered = Clock::now();
+        session->update();
+        const auto updated = Clock::now();
+        publish();
+        const bool isHosting = session->status().state == SessionState::hosting;
+        const auto now = Clock::now();
+        const bool controlling = session->status().state == SessionState::controlling;
+        if (tracingController != controlling) {
+            tracingController = controlling;
+            auto* worker = &captureWorker;
+            auto id = controlling ? session->status().traceId : std::string{};
+            QMetaObject::invokeMethod(worker, [worker, id = std::move(id)] { worker->watchController(id); }, Qt::QueuedConnection);
+        }
+        if (controlling) captureWorker.sessionTick.store(now, std::memory_order_relaxed);
+        if (isHosting != hosting) {
+            hosting = isHosting;
+            LARGE_INTEGER first{};
+            first.QuadPart = -10'000; // One millisecond, relative to now.
+            if (hosting && highRateTick && SetWaitableTimer(highRateTick->handle(), &first, 1, nullptr, nullptr, FALSE)) {
+                tick.stop();
+                highRateTick->setEnabled(true);
+            } else {
+                if (highRateTick) {
+                    highRateTick->setEnabled(false);
+                    CancelWaitableTimer(highRateTick->handle());
+                }
+                tick.start(hosting ? 1 : 2);
+            }
+            ++captureEpoch;
+            capturing = false;
+            captureError.clear();
+            videoEncoder.reset();
+            nextCapture = now;
+            pipelineOutputReady = false;
+            captureTime = 1ms;
+            settingsDeadline = {};
+            refreshAfterRejectedSettings = undeliveredStreamStart = false;
+            pendingFrame.reset();
+            pipelineStats.reset();
+            sendBlockedSince = {};
+            sendQueueWait = {};
+            emptyCaptures = imagesWithoutOutput = 0;
+            lastTraceSample = {};
+            auto* worker = &captureWorker;
+            QMetaObject::invokeMethod(worker, [worker] { worker->reset(); }, Qt::QueuedConnection);
+        }
+        if (!session->status().traceId.empty()) {
+            const int gap = streamElapsedMs(previousTick, now);
+            if (controlling && gap >= streamStallMs / 2) {
+                recordStreamEvent(false, session->status().traceId, {{"event", "session_gap"},
+                    {"gapMs", gap}, {"beforeUpdateMs", streamElapsedMs(previousTick, entered)},
+                    {"updateMs", streamElapsedMs(entered, updated)}, {"publishMs", streamElapsedMs(updated, now)},
+                    {"submittedFrame", captureWorker.controller.submittedFrame.load()}});
+            }
+            longestTickMs = std::max(longestTickMs, gap);
+            previousTick = now;
+        } else {
+            previousTick = {};
+            longestTickMs = 0;
+        }
+        sendPendingFrame(now);
+        const bool captureReady = hosting && session->readyForDesktopCapture(captureTime);
+        const bool waitingForSend = hosting && !session->status().traceId.empty() && !captureReady;
+        if (waitingForSend && sendBlockedSince == Clock::time_point{}) sendBlockedSince = now;
+        if (!waitingForSend && sendBlockedSince != Clock::time_point{})
+            sendQueueWait += now - std::exchange(sendBlockedSince, {});
+        if (!session->status().traceId.empty() && now - lastTraceSample >= 1s) {
+            const auto state = (waitingForSend || pendingFrame) ? "packet_pacing" : capturing ? "capturing"
+                : imagesWithoutOutput ? "encoder_pending" : emptyCaptures ? "no_encoded_frame" : "scheduled";
+            session->sampleStream(state, capturing ? streamElapsedMs(captureStarted, now) : 0, emptyCaptures,
+                std::exchange(longestTickMs, 0), pipelineStats);
+            lastTraceSample = now;
+        }
+        if (!hosting || capturing || pendingFrame || (now < nextCapture && !pipelineOutputReady)) return;
+
+        if (session->needsInitialCapabilities()) {
+            capturing = true;
+            captureStarted = now;
+            QMetaObject::invokeMethod(&captureWorker, [this, epoch = captureEpoch] {
+                const auto start = Clock::now();
+                std::string error;
+                auto caps = captureWorker.capabilities(error);
+                const int elapsed = streamElapsedMs(start, Clock::now());
+                QMetaObject::invokeMethod(this, [this, epoch, caps = std::move(caps), elapsed, error = std::move(error)]() mutable {
+                    if (epoch != captureEpoch) return;
+                    capturing = false;
+                    session->publishVideoCapabilities(std::move(caps));
+                    recordStreamEvent(true, session->status().traceId, {{"event", "startup_capabilities"}, {"elapsedMs", elapsed},
+                        {"error", QString::fromStdString(error)}});
+                }, Qt::QueuedConnection);
+            }, Qt::QueuedConnection);
+            return;
+        }
+        if (!captureReady && !(pipelineOutputReady && session->needsDesktopFrame())) return;
+        auto requested = session->requestedVideoSettings();
+        const bool retryHardware = requested && *requested == session->status().videoSettings
+            && settingsDeadline == Clock::time_point{};
+        if (requested && settingsDeadline != Clock::time_point{} && now >= settingsDeadline) {
+            session->resolveVideoSettings(false);
+            requested.reset();
+        }
+        if (!requested) settingsDeadline = {};
+        const auto settings = requested.value_or(session->status().videoSettings);
+        const bool outputOnly = pipelineOutputReady && !requested && (!captureReady || now < nextCapture);
+        if (!outputOnly && (!captureReady || now < nextCapture)) return;
+        auto rate = outputOnly ? VideoCaptureRate{.outputOnly = true} : session->prepareCaptureRate(settings);
+        if (requested && settingsDeadline == Clock::time_point{}) settingsDeadline = now + 5s;
+        rate.retryHardware = retryHardware;
+        const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(rate.budget.captureInterval);
+        const auto scheduledCapture = nextCapture;
+        if (!outputOnly) {
+            nextCapture = captureDeadline(scheduledCapture, now, period);
+            if (std::exchange(refreshAfterRejectedSettings, false)) rate.recovery = VideoRecovery{};
+            rate.outputReady = [this, epoch = captureEpoch] {
+                QMetaObject::invokeMethod(this, [this, epoch] {
+                    if (epoch != captureEpoch) return;
+                    pipelineOutputReady = true;
+                    update();
+                }, Qt::QueuedConnection);
+            };
+        }
+        pipelineOutputReady = false;
+        capturing = true;
+        captureStarted = now;
+        QMetaObject::invokeMethod(&captureWorker, [this, epoch = captureEpoch, requested, settings, rate, period, scheduledCapture] {
+            std::optional<EncodedVideoFrame> frame;
+            std::string error;
+            std::optional<CapturePickup> pickup;
+            const auto workStart = Clock::now();
+            try {
+                frame = captureWorker.capture(settings, rate, pickup, error);
+            } catch (const std::exception& failure) {
+                error = failure.what();
+                frame.emplace();
+            }
+            if (frame) {
+                if (!frame->timing.host) frame->timing.host.emplace();
+                auto& timing = *frame->timing.host;
+                timing.captureWorkMs = streamElapsedMs(workStart, Clock::now());
+                if (pickup && !frame->streamStart && captureWorker.capturedNewImage()) timing.sourceGapMs = pickup->sourceGapMs;
+            }
+            auto setup = captureWorker.takeSetupTiming();
+            const bool hasImage = captureWorker.capturedNewImage();
+            const auto stats = captureWorker.pipelineStats();
+            QMetaObject::invokeMethod(this, [this, epoch, requested, hasImage, stats, pickup, period,
+                                            scheduledCapture, settings, rate, setup = std::move(setup),
+                                            frame = std::move(frame), error = std::move(error)]() mutable {
+                if (epoch != captureEpoch) return;
+                capturing = false;
+                pipelineStats = stats;
+                if (!setup.pipelineError.empty())
+                    recordStreamEvent(true, session->status().traceId, {{"event", "pipeline_error"},
+                        {"error", QString::fromStdString(setup.pipelineError)}, {"retryMs", setup.pipelineRetryMs}});
+                if (setup.wgcMs >= 0 || setup.dxgiMs >= 0 || setup.hardwareEncoderMs >= 0 || setup.softwareEncoderMs >= 0)
+                    recordStreamEvent(true, session->status().traceId, {{"event", "capture_setup"}, {"wgcMs", setup.wgcMs}, {"dxgiMs", setup.dxgiMs},
+                        {"hardwareEncoderMs", setup.hardwareEncoderMs}, {"softwareEncoderMs", setup.softwareEncoderMs},
+                        {"hardwareError", QString::fromStdString(setup.hardwareError)}, {"bitrate", qint64(rate.bitrate)},
+                        {"fps", settings.frameRate}, {"localCursor", settings.localCursor}});
+                if (rate.outputOnly && frame && frame->pipelineTiming && frame->appliedBudget
+                    && !frame->pipelineTiming->reused && !frame->streamStart) {
+                    nextCapture = afterPipelinePickup(nextCapture, frame->pipelineTiming->picked,
+                        frame->appliedBudget->captureInterval);
+                }
+                if (pickup) {
+                    session->recordCapturePickup(*pickup, settings.capture);
+                    if (frame && !frame->bytes.empty()) {
+                        nextCapture = captureDeadline(scheduledCapture, pickup->pickedAt, period);
+                        captureTime = std::clamp(std::chrono::ceil<std::chrono::milliseconds>(Clock::now() - pickup->pickedAt),
+                            1ms, std::chrono::ceil<std::chrono::milliseconds>(period));
+                    }
+                }
+                if (!error.empty()) recordStreamEvent(true, session->status().traceId,
+                    {{"event", "capture_error"}, {"message", QString::fromStdString(error)}});
+                if (!frame) {
+                    if (!error.empty()) nextCapture = Clock::now() + 250ms;
+                    if (!rate.outputOnly) ++emptyCaptures;
+                    if (hasImage) ++imagesWithoutOutput;
+                } else {
+                    pendingFrame.emplace(PendingFrame{std::move(*frame), requested, std::move(error)});
+                    sendPendingFrame(Clock::now());
+                }
+
+                if (!pendingFrame && (pipelineOutputReady ||
+                    ((frame || rate.outputOnly) && Clock::now() >= nextCapture && session->readyForDesktopCapture(captureTime))))
+                    update();
+            }, Qt::QueuedConnection);
+        }, Qt::QueuedConnection);
+    }
+};
+}

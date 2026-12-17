@@ -60,4 +60,6 @@ target_link_libraries(kivovik_core PRIVATE Qt6::Network kcp advapi32 avrt bcrypt
 
 add_subdirectory(src/discovery)
 add_subdirectory(src/input)
+add_subdirectory(src/file_transfer)
+add_subdirectory(src/session)
 add_subdirectory(src/video)
