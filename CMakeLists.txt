@@ -58,8 +58,57 @@ target_sources(kivovik_core
 )
 target_link_libraries(kivovik_core PRIVATE Qt6::Network kcp advapi32 avrt bcrypt crypt32 d3d11 d3dcompiler dnsapi dxgi gdi32 ncrypt ole32 oleaut32 runtimeobject user32 winmm ws2_32)
 
+set(KIVOVIK_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/Kivovik.ico")
+configure_file(src/app/version.rc.in Kivovik.rc @ONLY)
+set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/Kivovik.rc" PROPERTY OBJECT_DEPENDS "${KIVOVIK_ICON}")
+qt_add_executable(Kivovik WIN32
+    "${CMAKE_CURRENT_BINARY_DIR}/Kivovik.rc"
+)
+if(Qt6_VERSION VERSION_GREATER_EQUAL 6.11.1)
+    set_property(TARGET Kivovik PROPERTY QT_WINDOWS_APP_PROJECT_EXECUTION_LEVEL requireAdministrator)
+else()
+    target_link_options(Kivovik PRIVATE "/MANIFESTUAC:level='requireAdministrator'")
+endif()
+target_link_libraries(Kivovik PRIVATE kivovik_core Qt6::Quick Qt6::QuickControls2 user32 comctl32 shell32 d3d11)
+
 add_subdirectory(src/discovery)
 add_subdirectory(src/input)
 add_subdirectory(src/file_transfer)
 add_subdirectory(src/session)
 add_subdirectory(src/video)
+add_subdirectory(src/app)
+
+qt_add_resources(Kivovik "app_icon"
+    PREFIX "/"
+    FILES assets/Kivovik.svg
+)
+qt_add_qml_module(Kivovik
+    URI Kivovik
+    QML_FILES
+        qml/Main.qml
+        qml/ConnectionPage.qml
+        qml/ConnectionSection.qml
+        qml/ConnectionSessionCard.qml
+        qml/PairedDeviceRow.qml
+        qml/remote/RemoteWindow.qml
+        qml/remote/RecoveryOverlay.qml
+        qml/remote/FullScreenBar.qml
+        qml/remote/FileWindow.qml
+        qml/remote/FilePane.qml
+        qml/remote/SharedPathView.qml
+        qml/remote/TransferRow.qml
+        qml/remote/ControlMenu.qml
+        qml/remote/SettingMenuItem.qml
+        qml/remote/SelectionMenu.qml
+        qml/remote/MenuSectionLabel.qml
+        qml/remote/NumericSettingMenu.qml
+        qml/remote/QualityMenu.qml
+        qml/remote/EncoderMenu.qml
+        qml/remote/PeripheralsMenu.qml
+        qml/remote/ControlCenterMenu.qml
+        qml/remote/CaptionButton.qml
+        qml/remote/RemoteDesktopSurface.qml
+        qml/remote/RemoteTitleBar.qml
+        qml/remote/StreamDebugPanel.qml
+)
+set_property(TARGET Kivovik PROPERTY CXX_SCAN_FOR_MODULES ON)

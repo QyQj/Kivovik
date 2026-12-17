@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Kivovik · 回映</title>
+  <defs>
+    <linearGradient id="inside" gradientUnits="userSpaceOnUse" x1="141" y1="76" x2="64" y2="153">
+      <stop stop-color="#0088b7"/>
+      <stop offset=".52" stop-color="#005177"/>
+      <stop offset="1" stop-color="#002558"/>
+    </linearGradient>
+    <linearGradient id="return" gradientUnits="userSpaceOnUse" x1="115" y1="180" x2="192" y2="103">
+      <stop stop-color="#0074d8"/>
+      <stop offset=".52" stop-color="#064e9a"/>
+      <stop offset="1" stop-color="#002254"/>
+    </linearGradient>
+    <linearGradient id="ice" gradientUnits="userSpaceOnUse" x1="32" y1="12" x2="143" y2="162">
+      <stop stop-color="#98ffdc"/>
+      <stop offset=".36" stop-color="#16eee3"/>
+      <stop offset=".7" stop-color="#00d4f5"/>
+      <stop offset="1" stop-color="#008ff3"/>
+    </linearGradient>
+    <linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="95" y1="68" x2="185" y2="249">
+      <stop stop-color="#00aaff"/>
+      <stop offset=".44" stop-color="#007bff"/>
+      <stop offset=".8" stop-color="#0647f8"/>
+      <stop offset="1" stop-color="#2020ec"/>
+    </linearGradient>
+    <linearGradient id="leftFold" gradientUnits="userSpaceOnUse" x1="51" y1="124" x2="98" y2="188">
+      <stop stop-color="#0045ae" stop-opacity="0"/>
+      <stop offset=".62" stop-color="#005ab4" stop-opacity=".15"/>
+      <stop offset="1" stop-color="#002778" stop-opacity=".95"/>
+    </linearGradient>
+    <linearGradient id="rightFold" gradientUnits="userSpaceOnUse" x1="199" y1="124" x2="158" y2="68">
+      <stop stop-color="#0035c8" stop-opacity="0"/>
+      <stop offset=".52" stop-color="#0027b0" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#001969" stop-opacity=".96"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#inside)" fill-rule="evenodd" d="M68 9H188A59 59 0 0 1 247 68V188A59 59 0 0 1 188 247H68A59 59 0 0 1 9 188V68A59 59 0 0 1 68 9ZM108 92H148A16 16 0 0 1 164 108V148A16 16 0 0 1 148 164H108A16 16 0 0 1 92 148V108A16 16 0 0 1 108 92Z"/>
+  <path fill="url(#return)" d="M125 92H148A16 16 0 0 1 164 108V148A16 16 0 0 1 148 164H131L32 236 189 232 229 192 224 20Z"/>
+  <path fill="url(#ice)" d="M224 20A60 60 0 0 0 188 8H68A60 60 0 0 0 8 68V188A60 60 0 0 0 32 236L98 188 66 156Q54 144 54 127V108A40 40 0 0 1 94 68H158Z"/>
+  <path fill="url(#leftFold)" d="M8 125V188A60 60 0 0 0 32 236L98 188 66 156Q54 144 54 127V120Z"/>
+  <path fill="url(#blue)" d="M32 236A60 60 0 0 0 68 248H188A60 60 0 0 0 248 188V68A60 60 0 0 0 224 20L158 68 190 100Q202 112 202 129V148A40 40 0 0 1 162 188H98Z"/>
+  <path fill="url(#rightFold)" d="M248 131V68A60 60 0 0 0 224 20L158 68 190 100Q202 112 202 129V136Z"/>
+</svg>

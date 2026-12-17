@@ -1,0 +1,672 @@
+#include <QDesktopServices>
+#include <QDir>
+#include <QUrl>
+#include <QQmlApplicationEngine>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QSettings>
+#include <QTimer>
+#include <QVariant>
+
+import std;
+import kivovik.app;
+import kivovik.settings;
+import kivovik.session;
+import kivovik.desktop_images;
+import kivovik.desktop_presentation;
+import kivovik.video_preferences;
+import kivovik.rate_guidance;
+import kivovik.remote_input;
+import kivovik.remote_title_bar;
+import kivovik.window_mode;
+
+using namespace kivovik;
+
+class AppBridge : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QObject* files READ files CONSTANT)
+    Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
+    Q_PROPERTY(QVariantList trustedDevices READ trustedDevices NOTIFY devicesChanged)
+    Q_PROPERTY(QString computerName READ computerName CONSTANT)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
+    Q_PROPERTY(QString discoveryText READ discoveryText NOTIFY devicesChanged)
+    Q_PROPERTY(QString peerName READ peerName NOTIFY statusChanged)
+    Q_PROPERTY(QString pairingCode READ pairingCode NOTIFY statusChanged)
+    Q_PROPERTY(bool listening READ listening NOTIFY statusChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
+    Q_PROPERTY(bool pairing READ pairing NOTIFY statusChanged)
+    Q_PROPERTY(bool authorizing READ authorizing NOTIFY statusChanged)
+    Q_PROPERTY(bool connected READ connected NOTIFY statusChanged)
+    Q_PROPERTY(bool controlling READ controlAvailable NOTIFY statusChanged)
+    Q_PROPERTY(QString recoveryStage READ recoveryStage NOTIFY statusChanged)
+    Q_PROPERTY(int reconnectAttempts READ reconnectAttempts NOTIFY statusChanged)
+    Q_PROPERTY(int recoverySeconds READ recoverySeconds NOTIFY statusChanged)
+    Q_PROPERTY(bool capturing READ capturing NOTIFY statusChanged)
+    Q_PROPERTY(bool inputEngaged READ inputEngaged NOTIFY statusChanged)
+    Q_PROPERTY(QString inputNotice READ inputNotice NOTIFY statusChanged)
+    Q_PROPERTY(bool gameMouse READ gameMouse NOTIFY statusChanged)
+    Q_PROPERTY(int gameMouseSpeedPercent READ gameMouseSpeedPercent WRITE setGameMouseSpeedPercent NOTIFY gameMouseSpeedChanged)
+    Q_PROPERTY(int shortcutMode READ shortcutMode WRITE setShortcutMode NOTIFY shortcutModeChanged)
+    Q_PROPERTY(int cursorRendering READ cursorRendering NOTIFY statusChanged)
+    Q_PROPERTY(QString initialAddress READ initialAddress CONSTANT)
+    Q_PROPERTY(QString desktopSource READ desktopSource NOTIFY desktopChanged)
+    Q_PROPERTY(QString desktopMessage READ desktopMessage NOTIFY desktopChanged)
+    Q_PROPERTY(QString streamDiagnostic READ streamDiagnostic NOTIFY streamDiagnosticChanged)
+    Q_PROPERTY(QString desktopStats READ desktopStats NOTIFY desktopStatsChanged)
+    Q_PROPERTY(QVariantMap videoOptions READ videoOptions NOTIFY videoOptionsChanged)
+    Q_PROPERTY(bool videoSettingsPending READ videoSettingsPending NOTIFY statusChanged)
+    Q_PROPERTY(QString videoSettingsNotice READ videoSettingsNotice NOTIFY statusChanged)
+
+public:
+    explicit AppBridge(DesktopImages& images)
+        : presentation(images, session, view, [this](DesktopEvent event) {
+            switch (event) {
+            case DesktopEvent::frame: emit desktopChanged(); break;
+            case DesktopEvent::stats: emit desktopStatsChanged(); break;
+            case DesktopEvent::diagnostics: emit streamDiagnosticChanged(); break;
+            case DesktopEvent::status: refreshStatus(); break;
+            case DesktopEvent::releaseInput: release(); break;
+            }
+        }),
+          input(session, view, presentation, localMessage, [this] { refreshStatus(); })
+    {
+        if (!discovery.browse()) discoveryMessage = QStringLiteral("无法浏览附近设备。仍可手动输入 IPv4。");
+        session.onUpdate([this] {
+            const auto posted = std::chrono::steady_clock::now();
+            QMetaObject::invokeMethod(this, [this, posted] {
+                const auto wait = streamElapsedMs(posted, std::chrono::steady_clock::now());
+                if (wait >= streamStallMs / 2 && controlling()) {
+                    session.post([id = view.traceId, wait](Session& current) {
+                        if (current.status().traceId == id)
+                            current.reportPresentation(PresentationTiming{.guiPickupMs = wait}, "gui_dispatch");
+                    });
+                }
+                sessionUpdated();
+            }, Qt::QueuedConnection);
+        });
+        QObject::connect(&tick, &QTimer::timeout, this, [this] { updateDevicesAndStats(); });
+        tick.start(300);
+        QCoreApplication::instance()->installNativeEventFilter(input.eventFilter());
+        if (!preferences.contains("host/allowControl")) {
+            preferences.setValue("host/allowControl", false);
+            syncPreferences();
+        }
+        shortcutSetting = std::clamp(preferences.value("input/shortcutMode", 0).toInt(), 0, 2);
+        input.setShortcutMode(shortcutSetting);
+        input.setLocalActions([this] { emit inputReleased(); }, [this] { emit toggleFullScreenRequested(); });
+        bool validSpeed = false;
+        const int speedPercent = preferences.value("input/gameMouseSpeedPercent", 100).toInt(&validSpeed);
+        if (validSpeed) input.setGameMouseSpeedPercent(speedPercent);
+        if (preferences.value("host/allowControl").toBool()) setListening(true);
+    }
+
+    ~AppBridge() override
+    {
+        QCoreApplication::instance()->removeNativeEventFilter(input.eventFilter());
+    }
+
+    QObject* files() const { return filePanel; }
+    QVariantList devices() const { return nearbyDevices; }
+    QVariantList trustedDevices() const { return trusted; }
+    QString computerName() const { return QString::fromStdWString(session.computerName()); }
+    QString statusText() const
+    {
+        if (recovering()) {
+            if (view.recovery == RecoveryStage::expired) return tr("重连超时，请在远程窗口重试或退出。");
+            if (view.recovery == RecoveryStage::restoring) return tr("正在恢复远端画面…");
+            return tr("正在等待连接恢复…");
+        }
+        if (!localMessage.isEmpty()) return localMessage;
+        if (view.state == SessionState::hosting) {
+            if (!view.inputMessage.empty()) return QString::fromStdWString(view.inputMessage);
+            if (!hostCaptureError.empty())
+                return QStringLiteral("远端画面暂不可用。") + QString::fromStdString(hostCaptureError);
+            if (hostVideoEncoder) {
+                const auto mode = *hostVideoEncoder == VideoEncoder::hardware
+                    ? QStringLiteral("硬件编码") : QStringLiteral("软件编码");
+                return QStringLiteral("%1 · %2 %3").arg(QString::fromStdWString(view.message),
+                                                        codecName(view.videoSettings.codec), mode);
+            }
+        }
+        return QString::fromStdWString(view.message);
+    }
+    QString discoveryText() const { return discoveryMessage; }
+    QString peerName() const { return QString::fromStdWString(view.peerName); }
+    QString pairingCode() const { return QString::fromStdString(view.pairingCode); }
+    bool listening() const { return view.listenEnabled; }
+    bool busy() const { return resolving || recovering() || view.state != SessionState::idle; }
+    bool pairing() const { return view.state == SessionState::pairing; }
+    bool authorizing() const { return view.state == SessionState::authorizing; }
+    bool recovering() const { return view.recovery != RecoveryStage::none; }
+    bool connected() const { return recovering() || controlling() || view.state == SessionState::hosting; }
+    bool controlAvailable() const { return controlling() && !recovering(); }
+    QString recoveryStage() const
+    {
+        switch (view.recovery) {
+        case RecoveryStage::grace: return QStringLiteral("grace");
+        case RecoveryStage::waiting: return QStringLiteral("waiting");
+        case RecoveryStage::reconnecting: return QStringLiteral("reconnecting");
+        case RecoveryStage::restoring: return QStringLiteral("restoring");
+        case RecoveryStage::expired: return QStringLiteral("expired");
+        default: return {};
+        }
+    }
+    int reconnectAttempts() const { return view.reconnectAttempts; }
+    int recoverySeconds() const { return view.recoverySeconds; }
+    bool controlling() const { return view.state == SessionState::controlling; }
+    bool capturing() const { return input.capturing(); }
+    bool inputEngaged() const { return input.engaged(); }
+    QString inputNotice() const
+    {
+        if (!localMessage.isEmpty()) return localMessage;
+        return QString::fromStdWString(view.inputMessage);
+    }
+    bool gameMouse() const { return input.gameMouse(); }
+    int gameMouseSpeedPercent() const { return input.gameMouseSpeedPercent(); }
+    void setGameMouseSpeedPercent(int percent)
+    {
+        const int before = input.gameMouseSpeedPercent();
+        input.setGameMouseSpeedPercent(percent);
+        if (input.gameMouseSpeedPercent() == before) return;
+        preferences.setValue("input/gameMouseSpeedPercent", input.gameMouseSpeedPercent());
+        syncPreferences();
+        emit gameMouseSpeedChanged();
+        refreshStatus();
+    }
+    int shortcutMode() const { return shortcutSetting; }
+    void setShortcutMode(int mode)
+    {
+        if (mode < 0 || mode > 2 || mode == shortcutSetting) return;
+        shortcutSetting = mode;
+        input.setShortcutMode(mode);
+        preferences.setValue("input/shortcutMode", mode);
+        syncPreferences();
+        emit shortcutModeChanged();
+    }
+    Q_INVOKABLE void toggleFullScreen(QQuickWindow* window) { windowMode.toggle(window); }
+    int cursorRendering() const { return view.videoSettings.localCursor ? 1 : 0; }
+    QString initialAddress() const { return savedAddress; }
+    QString desktopMessage() const { return presentation.message(); }
+    QString streamDiagnostic() const { return presentation.diagnostics(); }
+    Q_INVOKABLE void openStreamLogs()
+    {
+        const auto directory = QString::fromStdWString(streamLogDirectory());
+        if (!QDir().mkpath(directory) || !QDesktopServices::openUrl(QUrl::fromLocalFile(directory)))
+            qWarning() << "Cannot open stream log folder" << directory;
+    }
+    QString desktopStats() const { return presentation.stats(); }
+    QVariantMap videoOptions() const
+    {
+        auto options = videoOptionsFor(view);
+        options.insert("automaticCodec", !savedVideoCodec(preferences));
+        options.insert("customMbps", customBitrateMbps(preferences, view.videoSettings));
+        return options;
+    }
+    bool videoSettingsPending() const { return view.videoSettingsPending; }
+    QString videoSettingsNotice() const { return QString::fromStdWString(view.videoSettingsMessage); }
+    QString desktopSource() const { return presentation.source(); }
+
+    Q_INVOKABLE void setListening(bool enabled)
+    {
+        localMessage.clear();
+        bool changed = false;
+        view = session.call([&](Session& current) { changed = current.setListening(enabled); });
+        if (changed) {
+            preferences.setValue("host/allowControl", enabled);
+            syncPreferences();
+            if (enabled && !discovery.publish(sessionPort))
+                discoveryMessage = QStringLiteral("无法发布附近设备公告。仍可用 IPv4 地址连接。");
+            if (!enabled) {
+                discovery.unpublish();
+                discoveryMessage.clear();
+            }
+        }
+        refreshStatus();
+        emit devicesChanged();
+    }
+
+    Q_INVOKABLE void connectAddress(QString ipv4)
+    {
+        if (busy()) return;
+        localMessage.clear();
+        ipv4 = ipv4.trimmed();
+        view = session.call([address = ipv4.toStdString(), initial = readVideoPreferences(preferences)](Session& current) {
+            current.connect({address}, {}, initial.settings, initial.automaticCodec);
+        });
+        if (view.state != SessionState::idle) {
+            preferences.setValue("connection/address", ipv4);
+            syncPreferences();
+        }
+        refreshStatus();
+    }
+
+    Q_INVOKABLE void connectDevice(QString serviceName)
+    {
+        if (busy()) return;
+        resolving = discovery.resolve(serviceName.toStdWString());
+        if (resolving) tick.setInterval(15);
+        localMessage = resolving ? QStringLiteral("正在解析附近设备…") : QStringLiteral("无法解析该设备。");
+        refreshStatus();
+    }
+
+    Q_INVOKABLE void confirmPairing(bool matches)
+    {
+        runSession([matches](Session& current) { current.confirmPairing(matches); });
+    }
+    Q_INVOKABLE void authorize(bool allow)
+    {
+        runSession([allow](Session& current) { current.authorize(allow); });
+    }
+
+    Q_INVOKABLE void revoke(QString id)
+    {
+        view = session.call([device = id.toStdString()](Session& current) { current.revoke(device); });
+        if (!view.listenEnabled) discovery.unpublish();
+        refreshStatus();
+        refreshDevices();
+    }
+
+    Q_INVOKABLE void forget(QString id)
+    {
+        view = session.call([device = id.toStdString()](Session& current) { current.forget(device); });
+        if (!view.listenEnabled) discovery.unpublish();
+        refreshStatus();
+        refreshDevices();
+    }
+
+    Q_INVOKABLE void retryConnection()
+    {
+        session.post([](Session& current) { current.retryConnection(); });
+    }
+
+    Q_INVOKABLE void disconnectSession()
+    {
+        resolving = false;
+        tick.setInterval(300);
+        localMessage.clear();
+        input.reset();
+        session.post([](Session& current) { current.disconnect(); });
+        refreshStatus();
+    }
+
+    Q_INVOKABLE void enterSurface() { input.enterSurface(); }
+    Q_INVOKABLE void release() { input.release(); }
+
+    Q_INVOKABLE void observeDisplay(QQuickWindow* window, QQuickItem* area,
+                                   QQuickItem* dragRegion, QQuickItem* maximizeButton)
+    {
+        installRemoteTitleBar(window, dragRegion, maximizeButton);
+        input.setSurface(area);
+        presentation.observeWindow(window);
+    }
+
+    Q_INVOKABLE void setRemoteMinimized(bool minimized)
+    {
+        if (presentation.setMinimized(minimized) && minimized && controlling()) release();
+    }
+
+    Q_INVOKABLE void changeCursorRendering(bool local)
+    {
+        auto settings = view.videoSettings;
+        settings.localCursor = local;
+        requestVideoSettings(settings);
+    }
+
+    Q_INVOKABLE void changeVideoEncryption(bool enabled)
+    {
+        runSession([enabled](Session& current) { current.requestVideoEncryption(enabled); });
+    }
+
+    Q_INVOKABLE void changeCaptureBackend(int value)
+    {
+        if (value < 0 || value > std::to_underlying(CaptureBackend::dxgi)) return;
+        auto settings = view.videoSettings;
+        settings.capture = static_cast<CaptureBackend>(value);
+        requestVideoSettings(settings);
+    }
+
+    Q_INVOKABLE void changeVideoResolution(int width, int height)
+    {
+        auto settings = view.videoSettings;
+        settings.display = {width, height};
+        requestVideoSettings(settings);
+    }
+
+    Q_INVOKABLE void changeVideoBitrate(int megabitsPerSecond, bool custom)
+    {
+        if (megabitsPerSecond < 1 || megabitsPerSecond > 100 || view.videoSettingsPending || !controlling()) return;
+        rateGuidance.cancelSelection();
+        preferences.setValue("video/firstStream", true);
+        auto settings = view.videoSettings;
+        settings.bitrate = static_cast<std::uint32_t>(megabitsPerSecond) * 1'000'000;
+        if (settings.bitrate == view.videoSettings.bitrate) {
+            preferences.setValue("video/bitrate", settings.bitrate);
+            if (custom) preferences.setValue("video/customMbps", megabitsPerSecond);
+            syncPreferences();
+            emit videoOptionsChanged();
+            return;
+        }
+        syncPreferences();
+        requestVideoSettings(settings, custom ? VideoPreferenceChange::customBitrate : VideoPreferenceChange::settings);
+    }
+
+    Q_INVOKABLE void changeVideoRoi(bool roiEnabled)
+    {
+        auto settings = view.videoSettings;
+        settings.roiEnabled = roiEnabled;
+        if (!roiEnabled && !settings.chroma444) {
+            settings.preference = EncoderPreference::automatic;
+            settings = preferredEncoderSettings(settings);
+        }
+        if (roiEnabled) {
+            settings.codec = VideoCodec::h264;
+            settings.preference = EncoderPreference::hardware;
+            settings.chroma444 = false;
+        }
+        requestVideoSettings(settings);
+    }
+
+    Q_INVOKABLE void changeVideoFrameRate(int framesPerSecond)
+    {
+        auto settings = view.videoSettings;
+        settings.frameRate = framesPerSecond;
+        requestVideoSettings(settings);
+    }
+
+    Q_INVOKABLE void changeVideoChroma(bool chroma444)
+    {
+        auto settings = view.videoSettings;
+        settings.chroma444 = chroma444;
+        if (!chroma444) {
+            settings.preference = EncoderPreference::automatic;
+            settings = preferredEncoderSettings(settings);
+        }
+        if (chroma444) {
+            settings.codec = VideoCodec::h264;
+            settings.preference = EncoderPreference::hardware;
+        }
+        requestVideoSettings(settings);
+    }
+
+    Q_INVOKABLE void changeVideoCodec(int codec)
+    {
+        if (!controlling() || view.videoSettingsPending || !view.videoCapabilities || view.videoSettings.chroma444
+            || codec < -1 || codec > std::to_underlying(VideoCodec::av1)) return;
+        auto settings = view.videoSettings;
+        const auto change = codec == -1 ? VideoPreferenceChange::automaticCodec : VideoPreferenceChange::codec;
+        if (codec == -1) {
+            settings = selectEncoderMode(settings, *view.videoCapabilities, {});
+        } else {
+            settings.codec = static_cast<VideoCodec>(codec);
+            if (settings.codec != VideoCodec::h264 && settings.roiEnabled) {
+                settings.roiEnabled = false;
+                settings.preference = EncoderPreference::automatic;
+            }
+        }
+        if (settings == view.videoSettings) {
+            saveVideoPreferences(settings, change);
+            emit videoOptionsChanged();
+            return;
+        }
+        requestVideoSettings(settings, change);
+    }
+
+    Q_INVOKABLE void changeVideoEncoder(int preference)
+    {
+        if (preference < 0 || preference > std::to_underlying(EncoderPreference::software)) return;
+        auto settings = view.videoSettings;
+        settings.preference = static_cast<EncoderPreference>(preference);
+        if (settings.preference != EncoderPreference::hardware) settings.roiEnabled = false;
+        settings = preferredEncoderSettings(settings);
+        if (settings.preference == EncoderPreference::automatic && view.videoSettings == settings) {
+            runSession([settings](Session& current) { current.requestVideoSettings(settings, true); });
+            return;
+        }
+        requestVideoSettings(settings);
+    }
+
+    Q_INVOKABLE void pointer(double x, double y) { input.pointer(x, y); }
+    Q_INVOKABLE void button(int value, bool down) { input.button(value, down); }
+    Q_INVOKABLE void wheel(int vertical, int horizontal) { input.wheel(vertical, horizontal); }
+
+signals:
+    void statusChanged();
+    void shortcutModeChanged();
+    void inputReleased();
+    void toggleFullScreenRequested();
+    void devicesChanged();
+    void desktopChanged();
+    void desktopStatsChanged();
+    void streamDiagnosticChanged();
+    void videoOptionsChanged();
+    void gameMouseSpeedChanged();
+    void rateWarning(double targetMbps, int limitMbps);
+
+private:
+    int shortcutSetting = 0;
+    WindowMode windowMode;
+    RateGuidance rateGuidance;
+    bool trustedRefreshPending = false;
+    SessionService session;
+    SessionStatus view;
+    QObject* filePanel = createFilePanel(session, view, this);
+    std::string hostCaptureError;
+    std::optional<VideoEncoder> hostVideoEncoder;
+    std::optional<VideoCapabilities> previousVideoCapabilities;
+    VideoSettings previousVideoSettings;
+    bool previousVideoEncrypted = true;
+    std::optional<std::pair<VideoSettings, VideoPreferenceChange>> pendingPreferences;
+    bool applyInitialPreferences = false;
+    QSettings preferences = openClientPreferences(QCoreApplication::applicationDirPath());
+    const QString savedAddress = preferences.value("connection/address").toString();
+
+    SessionState videoState = SessionState::idle;
+    RecoveryStage lastRecovery = RecoveryStage::none;
+    Discovery discovery{session.computerName(), session.deviceId()};
+    QTimer tick;
+    bool resolving = false;
+    QVariantList nearbyDevices;
+    QVariantList trusted;
+    QString localMessage;
+    QString discoveryMessage;
+    QVariantList previousStatus;
+    DesktopPresentation presentation;
+    RemoteInput input;
+
+    void runSession(SessionService::Command command)
+    {
+        view = session.call(std::move(command));
+        refreshStatus();
+    }
+
+    VideoSettings preferredEncoderSettings(VideoSettings settings) const
+    {
+        if (!view.videoCapabilities) return settings;
+        return selectEncoderMode(settings, *view.videoCapabilities, savedVideoCodec(preferences));
+    }
+
+    void requestVideoSettings(VideoSettings settings, VideoPreferenceChange change = VideoPreferenceChange::settings)
+    {
+        if (view.videoSettingsPending) return;
+        if (settings.roiEnabled && !validVideoSettings(settings)) settings.roiEnabled = false;
+        const auto before = view.videoSettings;
+        view = session.call([settings](Session& current) { current.requestVideoSettings(settings); });
+        if (view.videoSettingsPending) pendingPreferences.emplace(before, change);
+        refreshStatus();
+    }
+
+    void syncPreferences()
+    {
+        preferences.sync();
+        if (preferences.status() != QSettings::NoError)
+            localMessage = QStringLiteral("无法将客户端设置写入程序目录的 Kivovik.ini。");
+    }
+
+    void saveVideoPreferences(const VideoSettings& before, VideoPreferenceChange change)
+    {
+        writeVideoPreferences(preferences, before, view.videoSettings, change);
+        syncPreferences();
+    }
+
+    void refreshStatus()
+    {
+        const auto state = view.state;
+        const auto role = view.recovery == RecoveryStage::grace ? videoState
+            : state == SessionState::controlling ? state : SessionState::idle;
+        const bool restoring = view.recovery == RecoveryStage::restoring && lastRecovery != view.recovery;
+        if (role != videoState || (recovering() && lastRecovery == RecoveryStage::none)) input.reset();
+        lastRecovery = view.recovery;
+        if (role != videoState || restoring) {
+            videoState = role;
+            rateGuidance = {};
+            presentation.resetVideo();
+            if (restoring && presentation.minimized())
+                session.post([](Session& current) { current.setVideoPaused(true); });
+        }
+        if (capturing() && gameMouse() && !input.canReadRawInput()) {
+            localMessage = QStringLiteral("Windows 未能读取鼠标的原始移动量。");
+            release();
+        }
+        input.updateState();
+
+        if (!view.videoSettingsPending && pendingPreferences) {
+            const auto [before, change] = *std::exchange(pendingPreferences, {});
+            if (controlling() && view.videoSettingsMessage.empty() && before != view.videoSettings)
+                saveVideoPreferences(before, change);
+        }
+        if (!controlling() || !view.videoCapabilities) applyInitialPreferences = false;
+        else if (!previousVideoCapabilities) applyInitialPreferences = !view.initialVideoNegotiated;
+        if (applyInitialPreferences && !view.videoSettingsPending) {
+            applyInitialPreferences = false;
+            const auto initial = readVideoPreferences(preferences);
+            const auto settings = selectVideoPreferences(initial.settings, *view.videoCapabilities, initial.automaticCodec);
+            if (settings != view.videoSettings)
+                view = session.call([settings](Session& current) { current.requestVideoSettings(settings); });
+        }
+
+        QVariantList current{statusText(), peerName(), pairingCode(), listening(), busy(), pairing(),
+                             authorizing(), connected(), controlAvailable(), capturing(), inputEngaged(),
+                             recoveryStage(), reconnectAttempts(), recoverySeconds(),
+                             gameMouse(), cursorRendering(), inputNotice(), videoSettingsPending(), videoSettingsNotice()};
+        if (previousVideoCapabilities != view.videoCapabilities || previousVideoSettings != view.videoSettings
+            || previousVideoEncrypted != view.videoEncrypted) {
+            previousVideoEncrypted = view.videoEncrypted;
+            previousVideoCapabilities = view.videoCapabilities;
+            previousVideoSettings = view.videoSettings;
+            if (presentation.hasFrame()) presentation.refreshDesktopStats();
+            emit videoOptionsChanged();
+        }
+        if (current != previousStatus) {
+            previousStatus = std::move(current);
+            emit statusChanged();
+        }
+        input.takeInputWhenReady();
+    }
+
+    void refreshDevices()
+    {
+        QVariantList nextNearby;
+        for (const auto& device : discovery.nearby())
+            nextNearby.append(QVariantMap{{"name", QString::fromStdWString(device.displayName)},
+                                          {"service", QString::fromStdWString(device.serviceName)}});
+        if (!trustedRefreshPending) {
+            trustedRefreshPending = true;
+            session.post([this](Session& current) {
+                auto registered = current.trustedDevices();
+                QMetaObject::invokeMethod(this, [this, registered = std::move(registered)] {
+                    trustedRefreshPending = false;
+                    QVariantList next;
+                    for (const auto& device : registered)
+                        next.append(QVariantMap{{"name", QString::fromStdWString(device.name)}, {"id", QString::fromStdString(device.id)},
+                                                {"allowed", device.allowsControl}});
+                    if (next != trusted) {
+                        trusted = std::move(next);
+                        emit devicesChanged();
+                    }
+                }, Qt::QueuedConnection);
+            });
+        }
+        const auto discoveryError = discovery.takeError();
+        if (!discoveryError.empty()) discoveryMessage = QString::fromStdString(discoveryError);
+        if (nextNearby != nearbyDevices || !discoveryError.empty()) {
+            nearbyDevices = std::move(nextNearby);
+            emit devicesChanged();
+        }
+    }
+
+    void sessionUpdated()
+    {
+        auto snapshot = session.takeUpdate();
+        const auto previousLoss = view.videoPacketLossPercent;
+        const auto previousTarget = view.hostTargetBps;
+        view = std::move(snapshot.status);
+        if ((previousLoss != view.videoPacketLossPercent || previousTarget != view.hostTargetBps)
+            && controlling() && presentation.hasFrame())
+            presentation.refreshDesktopStats();
+        hostCaptureError = std::move(snapshot.captureError);
+        hostVideoEncoder = snapshot.videoEncoder;
+        refreshStatus();
+        if (controlling() && presentation.ready() && snapshot.frame) presentation.decodeDesktop(std::move(*snapshot.frame));
+    }
+
+    void updateDevicesAndStats()
+    {
+        if (auto resolved = discovery.takeResolved(); resolved && resolving) {
+            resolving = false;
+            tick.setInterval(300);
+            localMessage.clear();
+            if (*resolved && view.state == SessionState::idle) {
+                auto& device = resolved->value();
+                view = session.call([&device, initial = readVideoPreferences(preferences)](Session& current) {
+                    current.connect(std::move(device.endpoint), std::move(device.deviceId),
+                                    initial.settings, initial.automaticCodec);
+                });
+            } else if (!*resolved) {
+                localMessage = QString::fromStdString(resolved->error());
+            }
+            refreshStatus();
+        }
+        if (!resolving) {
+            input.takeInputWhenReady();
+            presentation.sampleDesktopStats();
+            if (controlAvailable() && presentation.hasFrame() && view.videoCapabilities) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!rateGuidance.running()) {
+                    const bool fresh = !preferences.contains("video/bitrate") && !preferences.value("video/firstStream").toBool();
+                    rateGuidance.start(now, fresh);
+                    if (fresh) {
+                        preferences.setValue("video/firstStream", true);
+                        syncPreferences();
+                    }
+                }
+                if (rateGuidance.observe(view))
+                    emit rateWarning(view.hostTargetBps / 1e6, int(view.hostLimitBps / 1'000'000));
+                if (!view.videoSettingsPending) {
+                    if (const auto mbps = rateGuidance.choose(now)) {
+                        auto selected = view.videoSettings;
+                        selected.bitrate = *mbps * 1'000'000;
+                        requestVideoSettings(selected);
+                    }
+                }
+            }
+            refreshDevices();
+        }
+    }
+};
+
+int runInterface()
+{
+    DesktopImages images;
+    AppBridge bridge(images);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("desktop"), createDesktopImageProvider(images));
+    engine.setInitialProperties({
+        {"appBridge", QVariant::fromValue(static_cast<QObject*>(&bridge))},
+        {"systemTray", QVariant::fromValue(createSystemTray(&bridge))}
+    });
+    engine.loadFromModule(QStringLiteral("Kivovik"), QStringLiteral("Main"));
+    if (engine.rootObjects().isEmpty()) return 1;
+    return QCoreApplication::exec();
+}
+
+#include "app_bridge.moc"

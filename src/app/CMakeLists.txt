@@ -1,0 +1,36 @@
+# 这些模块由应用和回归测试共用。
+target_sources(kivovik_core
+    PUBLIC FILE_SET CXX_MODULES FILES
+        rate_guidance.ixx
+        video_preferences.ixx
+        display/presentation_queue.ixx
+        input/keyboard_route.ixx
+    PRIVATE
+        input/keyboard_route.cpp
+)
+
+target_sources(Kivovik
+    PRIVATE FILE_SET CXX_MODULES FILES
+        app.ixx
+        display/desktop_images.ixx
+        display/desktop_presentation.ixx
+        display/video_worker.cpp
+        files/file_window_device.ixx
+        files/shell_drop.ixx
+        input/remote_input.ixx
+        input/keyboard_capture.cpp
+        window/remote_title_bar.ixx
+        window/window_mode.ixx
+    PRIVATE
+        main.cpp
+        app_bridge.cpp
+        system_tray.cpp
+        display/desktop_image_provider.cpp
+        display/desktop_images.cpp
+        display/desktop_presentation.cpp
+        files/file_panel.cpp
+        files/file_window_device.cpp
+        files/shell_drop.cpp
+        input/remote_input.cpp
+        window/remote_title_bar.cpp
+)
