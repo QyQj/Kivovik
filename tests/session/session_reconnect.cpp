@@ -1,0 +1,140 @@
+module;
+#include <QHostAddress>
+#include <QTcpServer>
+#include <QTcpSocket>
+
+module kivovik.tests;
+
+import std;
+import kivovik.session;
+
+namespace kivovik::tests {
+using namespace std::chrono_literals;
+
+void checkSessionReconnect()
+{
+    Session controller(L"reconnect-controller");
+    std::atomic<bool> keyHeld = false;
+    Session host(L"reconnect-host", [&](InputEvent event) {
+        if (event.kind == InputKind::keyDown) keyHeld = true;
+        if (event.kind == InputKind::keyUp) keyHeld = false;
+        return true;
+    }, AuthorizationPolicy::explicitApproval);
+    const auto port = freePort();
+    require(host.setListening(true, port, ListenScope::loopback), "Listen on loopback for reconnect");
+
+    // Hold only the TLS replies. UDP media and the controller-to-host path remain live.
+    QTcpServer relay;
+    require(relay.listen(QHostAddress::LocalHost, 0), "Listen for the control relay");
+    const auto target = relay.serverPort();
+    QTcpSocket upstream;
+    bool hold = false;
+    QTcpSocket* downstream = nullptr;
+    QObject::connect(&relay, &QTcpServer::newConnection, &relay, [&] {
+        downstream = relay.nextPendingConnection();
+        relay.close();
+        upstream.connectToHost(QHostAddress::LocalHost, port);
+        QObject::connect(downstream, &QTcpSocket::readyRead, &upstream, [&] { upstream.write(downstream->readAll()); });
+        QObject::connect(&upstream, &QTcpSocket::readyRead, downstream, [&] {
+            if (!hold) downstream->write(upstream.readAll());
+        });
+        QObject::connect(downstream, &QTcpSocket::disconnected, &upstream, &QTcpSocket::abort);
+    });
+    connectAndAuthorize(controller, host, target, true);
+    waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Open video before control timeout");
+    host.publishVideoCapabilities({{640, 360}});
+    waitFor(controller, host, [&] { return controller.status().videoCapabilities.has_value(); }, "Get settings");
+    auto settings = controller.status().videoSettings;
+    settings.frameRate = 90;
+    settings.display = {640, 360};
+    settings.bitrate = 18'000'000;
+    controller.requestVideoSettings(settings);
+    waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; }, "Request settings");
+    host.resolveVideoSettings(true);
+    waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Apply settings");
+    const auto previous = controller.status().traceId;
+    controller.chooseMode(MouseMode::game);
+    capture(controller, host);
+    controller.sendInput({InputKind::keyDown, 0x1e});
+    waitFor(controller, host, [&] { return keyHeld.load(); }, "Hold a key before losing control");
+    hold = true;
+    waitFor(controller, host, [&] {
+        return controller.status().recovery == RecoveryStage::waiting && !keyHeld;
+    }, "Wait after three seconds and release held input");
+    require(controller.status().recoverySeconds >= 56 && !controller.startFiles({}),
+            "Preserve the original timeout budget and prevent file access while waiting");
+    hold = false;
+    downstream->write(upstream.readAll());
+    waitFor(controller, host, [&] {
+        return controller.status().recovery == RecoveryStage::restoring;
+    }, "Resume on the existing TLS connection");
+    require(controller.status().traceId == previous, "Short interruption keeps the same session");
+    controller.confirmRecoveryFrame(previous, {});
+    controller.acquireInput();
+    require(controller.status().recovery == RecoveryStage::restoring
+            && controller.status().capture == CaptureState::released, "An old frame cannot restore input");
+
+    SoftwareVideoEncoder encoder(640, 360);
+    auto first = encoder.encode(std::vector<std::uint32_t>(640 * 360, 0xff225577));
+    require(first && first->keyFrame, "Encode a complete recovery frame");
+    const auto receive = [&] {
+        host.sendDesktopFrame(*first);
+        std::optional<EncodedVideoFrame> frame;
+        waitFor(controller, host, [&] { frame = controller.takeDesktopFrame(); return frame.has_value(); },
+                "Receive video over UDP while recovering");
+        VideoDecoder decoder;
+        require(decoder.decode(*frame).has_value(), "Decode the recovery frame");
+        return frame->timing.receivedAt;
+    };
+    controller.confirmRecoveryFrame(previous, receive());
+    require(controller.status().recovery == RecoveryStage::none, "Resume after presenting a fresh frame");
+
+    hold = true;
+    waitFor(controller, host, [&] { return controller.status().recovery == RecoveryStage::waiting; },
+            "Detect a second control interruption");
+    controller.confirmRecoveryFrame(previous, receive());
+    require(controller.status().recovery == RecoveryStage::waiting, "Live UDP cannot mask a lost control connection");
+    waitFor(controller, host, [&] {
+        return controller.status().reconnectAttempts == 1 && host.status().state == SessionState::idle;
+    }, "Close stale TLS and attempt a redial after ten seconds");
+    waitFor(controller, host, [&] { return controller.status().reconnectAttempts == 2; },
+            "Retry after a refused connection");
+    host.setListening(false);
+    require(host.setListening(true, target, ListenScope::loopback), "Restore the original endpoint without the relay");
+    waitFor(controller, host, [&] {
+        return controller.status().recovery == RecoveryStage::restoring && host.needsDesktopFrame();
+    }, "Reconnect the pinned device without another approval");
+    host.publishVideoCapabilities({{640, 360}});
+    require(host.requestedVideoSettings() == settings, "Offer prior resolution, FPS and bitrate automatically");
+    host.resolveVideoSettings(true);
+    waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Restore settings");
+    const auto current = controller.status().traceId;
+    require(!current.empty() && current != previous, "Use a fresh trace on reconnect");
+    const auto received = receive();
+    controller.confirmRecoveryFrame(previous, received);
+    require(controller.status().recovery == RecoveryStage::restoring, "Ignore obsolete display callbacks");
+    controller.confirmRecoveryFrame(current, received);
+    capture(controller, host);
+    require(controller.status().mode == MouseMode::game, "Restore the requested mouse mode");
+    host.disconnect();
+    waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; },
+            "A deliberate host disconnect must stop recovery");
+    require(controller.status().recovery == RecoveryStage::none, "Do not retry after deliberate disconnect");
+
+    host.setListening(false);
+    {
+        Session interrupted(L"reconnect-host");
+        require(interrupted.setListening(true, target, ListenScope::loopback), "Restart the paired host");
+        controller.connect({"127.0.0.1", target});
+        waitFor(controller, interrupted, [&] { return interrupted.needsDesktopFrame(); },
+                "Connect directly by address before an abrupt socket loss");
+    }
+    waitFor(controller, host, [&] { return controller.status().recovery == RecoveryStage::grace; },
+            "Keep the last frame on unexpected socket closure");
+    controller.disconnect();
+    controller.retryConnection();
+    controller.update();
+    require(controller.status().state == SessionState::idle && controller.status().recovery == RecoveryStage::none,
+            "Cancellation clears the plan and ignores stale retry actions");
+}
+}
