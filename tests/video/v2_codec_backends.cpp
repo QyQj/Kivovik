@@ -43,7 +43,21 @@ void checkRegistry()
     selected.preference = EncoderPreference::software;
     require(registry.create(selected) != nullptr && mock.calls == 0, "v2 explicit software queried hardware");
     selected.preference = EncoderPreference::automatic;
-    selected.adapterVendorId = 0x10de;
+    for (const auto vendor : {0x10deu, 0x8086u}) {
+        selected.adapterVendorId = vendor;
+        for (auto codec : videoCodecs) {
+            selected.codec = codec;
+            const auto candidates = registry.hardwareCandidates(selected);
+            require(candidates.size() == 1 && candidates.front()->vendorId() == vendor
+                && candidates.front()->name() == (vendor == 0x10de ? "NVIDIA NVENC" : "Intel oneVPL"),
+                "Select the native GPU provider before any software fallback");
+            selected.preference = EncoderPreference::software;
+            require(registry.hardwareCandidates(selected).empty(), "Manual software must bypass native providers");
+            selected.preference = EncoderPreference::automatic;
+        }
+    }
+    selected.codec = VideoCodec::h264;
+    selected.adapterVendorId = 0xfffe;
     require(registry.create(selected) != nullptr && mock.calls == 0, "v2 unregistered vendor did not fall back");
     selected.adapterVendorId = 0xffff;
     const auto hardware = registry.create(selected);

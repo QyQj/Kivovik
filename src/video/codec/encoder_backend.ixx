@@ -113,7 +113,7 @@ public:
 
 private:
     std::unique_ptr<EncoderProvider> software_;
-    std::unique_ptr<EncoderProvider> amdAmf_;
+    std::array<std::unique_ptr<EncoderProvider>, 3> hardware_;
     std::vector<std::unique_ptr<EncoderProvider>> providers_;
 };
 }
@@ -121,6 +121,9 @@ private:
 namespace kivovik {
 std::unique_ptr<EncoderProvider> makeSoftwareProvider();
 std::unique_ptr<EncoderProvider> makeAmdAmfProvider();
+std::unique_ptr<EncoderProvider> makeNativeProvider(std::uint32_t vendor);
+std::unique_ptr<VideoEncoderBackend> makeNvencEncoder(const EncoderConfig& config);
+std::unique_ptr<VideoEncoderBackend> makeVplEncoder(const EncoderConfig& config);
 std::unique_ptr<VideoEncoderBackend> makeLibx264Encoder(const EncoderConfig& config);
 std::unique_ptr<VideoEncoderBackend> makeSoftwareFfmpegEncoder(const EncoderConfig& config);
 }

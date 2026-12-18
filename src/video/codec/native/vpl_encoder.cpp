@@ -1,0 +1,250 @@
+module;
+#include <windows.h>
+#include <d3d11.h>
+#include <wrl/client.h>
+#include <vpl/mfxvideo.h>
+#include <vpl/mfxmemory.h>
+#include <QScopeGuard>
+
+module kivovik.video;
+import :encoder_backend;
+import :frame_payload;
+import :gpu_chroma444;
+import :vpl_session;
+import std;
+
+namespace kivovik {
+namespace {
+using Microsoft::WRL::ComPtr;
+
+class VplEncoder final : public VideoEncoderBackend {
+public:
+    explicit VplEncoder(const EncoderConfig& config)
+        : config_(config), device_(static_cast<ID3D11Device*>(config.nativeD3d11Device))
+    {
+        auto cleanup = qScopeGuard([&] { close(); });
+        device_->GetImmediateContext(&context_);
+        configure();
+        initialize();
+        cleanup.dismiss();
+    }
+
+    ~VplEncoder() override { close(); }
+
+    EncoderBackendCaps caps() const noexcept override
+    {
+        return {.inputMemory = config_.nativeHevc444 ? EncoderInputMemory::GpuD3d11Rgb : EncoderInputMemory::GpuD3d11Nv12,
+            .supportsLiveBitrate = true};
+    }
+
+    std::optional<EncodeFrameResult> encode(const EncodeFrameInput& input, const EncodeFrameParams& params,
+        std::span<std::byte> destination) override
+    {
+        auto* texture = static_cast<ID3D11Texture2D*>(config_.nativeHevc444
+            ? input.gpuD3d11RgbTexture : input.gpuD3d11Nv12Texture);
+        if (!texture || destination.empty()) return {};
+        const auto start = std::chrono::steady_clock::now();
+        if (params.targetBitrateBps) updateRate(params.targetBitrateBps);
+        mfxFrameSurface1* surface = nullptr;
+        checkVpl(MFXMemory_GetSurfaceForEncode(session_.get(), &surface), "get input surface");
+        const auto release = qScopeGuard([&] { surface->FrameInterface->Release(surface); });
+        fillSurface(*surface, *texture);
+        surface->Data.TimeStamp = sequence_ * 90000 / video_.mfx.FrameInfo.FrameRateExtN;
+        mfxEncodeCtrl ctrl{};
+        const bool force = !sequence_ || params.refMode == ReferenceMode::ForceKeyFrame;
+        if (force) ctrl.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
+        auto& stream = bitstream_;
+        stream = {};
+        stream.Data = output_.data();
+        stream.MaxLength = static_cast<mfxU32>(output_.size());
+        mfxSyncPoint done = nullptr;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        for (;;) {
+            const auto status = MFXVideoENCODE_EncodeFrameAsync(session_.get(), &ctrl, surface, &stream, &done);
+            if (status == MFX_WRN_DEVICE_BUSY && !done && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            if (!done || status < 0) checkVpl(status, "submit low-delay picture");
+            if (!done) throw std::runtime_error("oneVPL did not return a sync point");
+            break;
+        }
+        checkVpl(MFXVideoCORE_SyncOperation(session_.get(), done, 1000), "complete picture");
+        if (!stream.DataLength || stream.DataLength > destination.size() || stream.DataOffset > output_.size()
+            || stream.DataLength > output_.size() - stream.DataOffset)
+            throw std::runtime_error("Invalid oneVPL access unit");
+        ++sequence_;
+        std::memcpy(destination.data(), stream.Data + stream.DataOffset, stream.DataLength);
+        const bool key = independentPicture(config_.codec, destination.first(stream.DataLength));
+        if (force && !key) throw std::runtime_error("oneVPL did not return an independent picture");
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        return EncodeFrameResult{.payloadBytes = stream.DataLength, .isKeyFrame = key, .isHardware = true,
+            .encodeTimeUs = static_cast<unsigned>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()),
+            .appliedBitrateBps = actualBps_};
+    }
+
+private:
+    void configure()
+    {
+        video_.AsyncDepth = 1;
+        video_.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+        auto& codec = video_.mfx;
+        codec.TargetUsage = MFX_TARGETUSAGE_BALANCED;
+        codec.RateControlMethod = MFX_RATECONTROL_CBR;
+        codec.BRCParamMultiplier = 2; // Cover the 100 Mbps limit with 16-bit kilobit fields.
+        codec.TargetKbps = codec.MaxKbps = rateUnits(config_.bitrateBps);
+        codec.GopPicSize = config_.pairedChroma ? 65534 : 65535;
+        codec.GopRefDist = 1;
+        codec.GopOptFlag = MFX_GOP_STRICT;
+        auto& info = codec.FrameInfo;
+        info.FrameRateExtN = config_.pictureRate();
+        info.FrameRateExtD = 1;
+        info.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+        info.FourCC = config_.nativeHevc444 ? MFX_FOURCC_AYUV : MFX_FOURCC_NV12;
+        info.ChromaFormat = config_.nativeHevc444 ? MFX_CHROMAFORMAT_YUV444 : MFX_CHROMAFORMAT_YUV420;
+        info.BitDepthLuma = info.BitDepthChroma = 8;
+        info.CropW = static_cast<mfxU16>(config_.width);
+        info.CropH = static_cast<mfxU16>(config_.height);
+        info.Width = (info.CropW + 15) & ~15;
+        info.Height = (info.CropH + 15) & ~15;
+        signal_.VideoFormat = 5;
+        signal_.ColourDescriptionPresent = 1;
+        signal_.ColourPrimaries = signal_.TransferCharacteristics = signal_.MatrixCoefficients = 1;
+        video_.ExtParam = extensions_.data();
+        extensions_[video_.NumExtParam++] = &signal_.Header;
+        if (config_.codec == VideoCodec::h264) {
+            codec.CodecId = MFX_CODEC_AVC;
+            codec.CodecProfile = MFX_PROFILE_AVC_HIGH;
+        } else if (config_.codec == VideoCodec::hevc) {
+            codec.CodecId = MFX_CODEC_HEVC;
+            codec.CodecProfile = config_.nativeHevc444 ? MFX_PROFILE_HEVC_REXT : MFX_PROFILE_HEVC_MAIN;
+            hevc_.PicWidthInLumaSamples = (info.CropW + 7) & ~7;
+            hevc_.PicHeightInLumaSamples = (info.CropH + 7) & ~7;
+            extensions_[video_.NumExtParam++] = &hevc_.Header;
+            if (config_.nativeHevc444) converter_.emplace(*device_.Get());
+        } else {
+            codec.CodecId = MFX_CODEC_AV1;
+            codec.CodecProfile = MFX_PROFILE_AV1_MAIN;
+            av1_.WriteIVFHeaders = MFX_CODINGOPTION_OFF;
+            resolution_.FrameWidth = info.CropW;
+            resolution_.FrameHeight = info.CropH;
+            extensions_[video_.NumExtParam++] = &av1_.Header;
+            extensions_[video_.NumExtParam++] = &resolution_.Header;
+        }
+    }
+
+    void initialize()
+    {
+        const auto status = MFXVideoENCODE_Init(session_.get(), &video_);
+        if (status != MFX_WRN_INCOMPATIBLE_VIDEO_PARAM) checkVpl(status, "initialize encoder");
+        initialized_ = true;
+        readSettings();
+        sequence_ = 0;
+    }
+
+    void readSettings()
+    {
+        mfxVideoParam actual{};
+        checkVpl(MFXVideoENCODE_GetVideoParam(session_.get(), &actual), "read encoder settings");
+        if (actual.mfx.FrameInfo.FourCC != video_.mfx.FrameInfo.FourCC || actual.mfx.GopRefDist > 1
+            || actual.mfx.FrameInfo.CropW != config_.width || actual.mfx.FrameInfo.CropH != config_.height
+            || actual.mfx.RateControlMethod != MFX_RATECONTROL_CBR)
+            throw std::runtime_error("Incompatible Intel low-delay configuration");
+        actualBps_ = actual.mfx.TargetKbps * 1000u * std::max<mfxU16>(actual.mfx.BRCParamMultiplier, 1);
+        if (!actualBps_) throw std::runtime_error("Intel did not report a target bitrate");
+    }
+
+    static mfxU16 rateUnits(unsigned bps)
+    {
+        if (bps < minEncoderBitrate || bps > maxVideoBitrate) throw std::runtime_error("Invalid oneVPL bitrate");
+        return static_cast<mfxU16>((bps + 1000) / 2000);
+    }
+
+    void updateRate(unsigned bps)
+    {
+        const auto target = rateUnits(bps);
+        if (target == video_.mfx.TargetKbps) return;
+        auto next = video_;
+        next.mfx.TargetKbps = next.mfx.MaxKbps = target;
+        mfxExtEncoderResetOption reset{{MFX_EXTBUFF_ENCODER_RESET_OPTION, sizeof(reset)}};
+        reset.StartNewSequence = MFX_CODINGOPTION_OFF;
+        auto buffers = extensions_;
+        buffers[next.NumExtParam++] = &reset.Header;
+        next.ExtParam = buffers.data();
+        const auto status = MFXVideoENCODE_Reset(session_.get(), &next);
+        video_.mfx.TargetKbps = video_.mfx.MaxKbps = target;
+        if (status == MFX_ERR_INCOMPATIBLE_VIDEO_PARAM || status == MFX_ERR_UNSUPPORTED
+            || status == MFX_ERR_INVALID_VIDEO_PARAM) {
+            // A larger buffer may require reallocation. Keep the device and emit a fresh IDR.
+            checkVpl(MFXVideoENCODE_Close(session_.get()), "close before resize");
+            initialized_ = false;
+            initialize();
+        } else {
+            if (status != MFX_WRN_INCOMPATIBLE_VIDEO_PARAM) checkVpl(status, "change bitrate");
+            readSettings();
+        }
+    }
+
+    void fillSurface(mfxFrameSurface1& surface, ID3D11Texture2D& source)
+    {
+        mfxHDL handle = nullptr;
+        mfxResourceType type{};
+        checkVpl(surface.FrameInterface->GetNativeHandle(&surface, &handle, &type), "get D3D11 texture");
+        if (!handle || type != MFX_RESOURCE_DX11_TEXTURE) throw std::runtime_error("Expected oneVPL video memory");
+        auto* texture = static_cast<ID3D11Texture2D*>(handle);
+        D3D11_TEXTURE2D_DESC from{}, to{};
+        source.GetDesc(&from);
+        texture->GetDesc(&to);
+        ComPtr<ID3D11Device> owner;
+        texture->GetDevice(&owner);
+        if (owner.Get() != device_.Get() || to.ArraySize != 1 || to.Width < from.Width || to.Height < from.Height
+            || from.Width != config_.width || from.Height != config_.height
+            || to.Format != (converter_ ? DXGI_FORMAT_AYUV : DXGI_FORMAT_NV12))
+            throw std::runtime_error("Incompatible Intel D3D11 input texture");
+        if (converter_) {
+            if (!packed_) {
+                to.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+                to.MiscFlags = 0;
+                if (FAILED(device_->CreateTexture2D(&to, nullptr, &packed_)))
+                    throw std::runtime_error("Cannot allocate AYUV shader target");
+            }
+            converter_->packAyuv(source, *packed_.Get());
+            context_->CopyResource(texture, packed_.Get());
+        } else {
+            if (from.Format != DXGI_FORMAT_NV12) throw std::runtime_error("Expected Intel NV12 input");
+            context_->CopySubresourceRegion(texture, 0, 0, 0, 0, &source, 0, nullptr);
+        }
+    }
+
+    void close()
+    {
+        if (initialized_) MFXVideoENCODE_Close(session_.get());
+    }
+
+    EncoderConfig config_;
+    ComPtr<ID3D11Device> device_;
+    ComPtr<ID3D11DeviceContext> context_;
+    ComPtr<ID3D11Texture2D> packed_;
+    std::optional<GpuChroma444> converter_;
+    VplSession session_{*device_.Get()};
+    bool initialized_ = false;
+    mfxVideoParam video_{};
+    mfxExtVideoSignalInfo signal_{{MFX_EXTBUFF_VIDEO_SIGNAL_INFO, sizeof(signal_)}};
+    mfxExtHEVCParam hevc_{{MFX_EXTBUFF_HEVC_PARAM, sizeof(hevc_)}};
+    mfxExtAV1BitstreamParam av1_{{MFX_EXTBUFF_AV1_BITSTREAM_PARAM, sizeof(av1_)}};
+    mfxExtAV1ResolutionParam resolution_{{MFX_EXTBUFF_AV1_RESOLUTION_PARAM, sizeof(resolution_)}};
+    std::array<mfxExtBuffer*, 4> extensions_{};
+    std::uint64_t sequence_ = 0;
+    unsigned actualBps_ = 0;
+    // The session slab and the second subframe have arbitrary offsets. oneVPL
+    // requires 32-byte alignment and owns this output until synchronization.
+    alignas(32) std::array<mfxU8, maxDesktopFrameBytes> output_;
+    mfxBitstream bitstream_{};
+};
+}
+
+std::unique_ptr<VideoEncoderBackend> makeVplEncoder(const EncoderConfig& config)
+{
+    return std::make_unique<VplEncoder>(config);
+}
+}

@@ -6,7 +6,9 @@ import std;
 namespace kivovik {
 static_assert(VideoCodec{} == VideoCodec::h264 && EncoderPreference{} == EncoderPreference::automatic);
 
-EncoderRegistry::EncoderRegistry() : software_(makeSoftwareProvider()), amdAmf_(makeAmdAmfProvider()) {}
+EncoderRegistry::EncoderRegistry()
+    : software_(makeSoftwareProvider()),
+      hardware_{makeAmdAmfProvider(), makeNativeProvider(0x10de), makeNativeProvider(0x8086)} {}
 
 void EncoderRegistry::registerProvider(std::unique_ptr<EncoderProvider> provider)
 {
@@ -24,7 +26,10 @@ std::vector<EncoderProvider*> EncoderRegistry::hardwareCandidates(const EncoderC
     for (const auto& provider : providers_)
         if (matches(provider)) candidates.push_back(provider.get());
     // Injected providers own the matching device, including its native pointer type.
-    if (candidates.empty() && matches(amdAmf_)) candidates.push_back(amdAmf_.get());
+    if (candidates.empty()) {
+        for (const auto& provider : hardware_)
+            if (matches(provider)) candidates.push_back(provider.get());
+    }
     return candidates;
 }
 
@@ -32,7 +37,8 @@ std::unique_ptr<VideoEncoderBackend> EncoderRegistry::create(const EncoderConfig
 {
     for (auto* provider : hardwareCandidates(config))
         if (auto encoder = provider->create(config)) return encoder;
-    if (config.preference == EncoderPreference::hardware || !software_->supports(config.codec)) return {};
+    if (config.preference == EncoderPreference::hardware || config.pairedChroma || config.nativeHevc444
+        || !software_->supports(config.codec)) return {};
     return software_->create(config);
 }
 }

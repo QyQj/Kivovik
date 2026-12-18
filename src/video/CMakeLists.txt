@@ -22,6 +22,7 @@ target_sources(kivovik_core
 
         codec/encoding_session.cpp
         codec/native/paired_encoder.cpp
+        codec/native/vpl_session.cpp
         codec/frame_payload.cpp
         codec/h264_au_tracker.cpp
         codec/amf/amf_output.cpp
@@ -31,6 +32,7 @@ target_sources(kivovik_core
         codec/amf/codec_amf.cpp
         codec/d3d11/codec_d3d11.cpp
         codec/d3d11/codec_d3d11_decoder.cpp
+        codec/d3d11/gpu_chroma444.cpp
         codec/d3d11/d3d11va_video_context_proxy.cpp
         codec/ffmpeg/codec_ffmpeg.cpp
         codec/ffmpeg/codec_ffmpeg_encoder.cpp
@@ -67,6 +69,9 @@ target_sources(kivovik_core
         codec/codec_hardware_encoder.cpp
         codec/encoder_registry.cpp
         codec/amf/amf_provider.cpp
+        codec/native/native_provider.cpp
+        codec/native/nvenc_encoder.cpp
+        codec/native/vpl_encoder.cpp
         codec/d3d11/d3d11va_decoder.cpp
         codec/software/codec_software_encoder.cpp
         codec/software/sw_decoder.cpp
