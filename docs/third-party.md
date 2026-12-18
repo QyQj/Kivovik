@@ -8,6 +8,8 @@
 | [FFmpeg 8.1](https://ffmpeg.org/doxygen/trunk/md_LICENSE.html) | 直接链接 libavcodec、libavutil、libswscale，运行时还需要 libswresample | 本项目使用的 GPL shared 构建启用了 `--enable-gpl` 和 `--enable-version3`，包括 libx264、libx265。该构建允许选择 GPL 第 3 版。动态链接不会消除 GPL 义务。 |
 | [KCP 1.7.1](https://github.com/skywind3000/kcp/blob/1.7.1/LICENSE) | 键盘与鼠标的可靠传输 | MIT。随分发物保留版权与许可声明。 |
 | [AMD AMF SDK 1.5.3](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/v1.5.3/LICENSE.txt) | AMD 硬件编码接口 | SDK 头文件使用 MIT 条款，保留相应版权与许可声明。运行时由显卡驱动提供，驱动有独立的分发条款。 |
+| [NVENC API 12.1](https://github.com/FFmpeg/nv-codec-headers/blob/n12.1.14.1/include/ffnvcodec/nvEncodeAPI.h) | NVIDIA 编码接口声明 | 使用头文件中的 NVIDIA 许可声明。程序从系统目录加载显卡驱动提供的 nvEncodeAPI64.dll。 |
+| [Intel libvpl 2.15.0](https://github.com/intel/libvpl/blob/v2.15.0/LICENSE) | Intel oneVPL 调度库和 API | MIT。静态链接调度库，运行时选择与采集设备匹配的 Intel 硬件实现。 |
 
 ## FFmpeg 的两个配置选项
 
@@ -16,6 +18,6 @@
 ## 发布 Windows 程序前
 
 1. **确认实际依赖。** 用所选 SDK 的 `ffmpeg -version` 查看配置，用 `ffmpeg -L` 查看许可。不要分发启用了 `--enable-nonfree` 的 FFmpeg 构建。更换 SDK 后重新检查所含编解码器和外部库。
-2. **保留许可与署名。** 随包提供 Kivovik 的 GPL 正文、第三方版权和许可文本。构建目录的 `licenses/` 包含 KCP、AMF 和 FFmpeg 的许可文件。另行核对 [Qt 的第三方组件](https://doc.qt.io/qt-6/licenses-used-in-qt.html)、FFmpeg 所含外部库以及运行库的声明。应用使用 Windows 系统字体，勿随包复制字体文件。
+2. **保留许可与署名。** 随包提供 Kivovik 的 GPL 正文、第三方版权和许可文本。构建目录的 `licenses/` 包含 KCP、AMF、NVENC、Intel VPL 和 FFmpeg 的许可文件。另行核对 [Qt 的第三方组件](https://doc.qt.io/qt-6/licenses-used-in-qt.html)、FFmpeg 所含外部库以及运行库的声明。应用使用 Windows 系统字体，勿随包复制字体文件。
 3. **提供对应源码。** 如果通过网络提供二进制下载，可在同一下载页为接收者提供等效、无需额外付费的对应源码下载。覆盖实际发布版本、所用的 GPL 依赖及其所需源码、补丁、构建和安装脚本。保留编译配置，确保可取得的源码与分发版本一致。详见 [GPL 第 3 版第 1、6 条](../LICENSE)。
 4. **区分软件许可和专利许可。** AMF 的标准声明未授予视频编码标准相关的专利许可。根据发布地区和用途，另行评估 H.264、HEVC 等技术的专利要求。参见 [FFmpeg 的法律说明](https://ffmpeg.org/legal.html)和 [AMF 的标准声明](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/v1.5.3/LICENSE.txt)。

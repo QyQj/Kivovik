@@ -43,9 +43,42 @@ FetchContent_MakeAvailable(amf_sdk)
 file(COPY "${amf_sdk_SOURCE_DIR}/amf/public/include/" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/amf_include/AMF")
 configure_file("${amf_sdk_SOURCE_DIR}/LICENSE.txt" "${CMAKE_CURRENT_BINARY_DIR}/licenses/AMF.txt" COPYONLY)
 
+FetchContent_Declare(nvcodec
+    GIT_REPOSITORY https://github.com/FFmpeg/nv-codec-headers.git
+    GIT_TAG n12.1.14.1
+    GIT_SHALLOW TRUE
+    UPDATE_DISCONNECTED TRUE
+)
+FetchContent_MakeAvailable(nvcodec)
+file(READ "${nvcodec_SOURCE_DIR}/include/ffnvcodec/nvEncodeAPI.h" nvenc_header LIMIT 2048)
+string(FIND "${nvenc_header}" "*/" nvenc_notice_end)
+math(EXPR nvenc_notice_end "${nvenc_notice_end} + 2")
+string(SUBSTRING "${nvenc_header}" 0 ${nvenc_notice_end} nvenc_notice)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/licenses/NVENC.txt" "${nvenc_notice}\n")
+
+# Link the dispatcher statically. The Intel media runtime comes from the display driver.
+FetchContent_Declare(intel_vpl
+    GIT_REPOSITORY https://github.com/intel/libvpl.git
+    GIT_TAG v2.15.0
+    GIT_SHALLOW TRUE
+    UPDATE_DISCONNECTED TRUE
+    EXCLUDE_FROM_ALL
+)
+block()
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_TESTS OFF)
+    set(CMAKE_AUTOMOC OFF)
+    set(CMAKE_AUTOUIC OFF)
+    set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+    FetchContent_MakeAvailable(intel_vpl)
+    target_compile_options(VPL PRIVATE /UWIN32_LEAN_AND_MEAN)
+    configure_file("${intel_vpl_SOURCE_DIR}/LICENSE" "${CMAKE_CURRENT_BINARY_DIR}/licenses/IntelVPL.txt" COPYONLY)
+endblock()
+
 add_library(kivovik_core STATIC)
 target_compile_definitions(kivovik_core PRIVATE KIVOVIK_VERSION="${PROJECT_VERSION}")
 target_include_directories(kivovik_core SYSTEM PRIVATE
+    "${nvcodec_SOURCE_DIR}/include"
     "${FFMPEG_ROOT}/include"
     "${CMAKE_CURRENT_BINARY_DIR}/amf_include"
     "${CMAKE_CURRENT_BINARY_DIR}/amf_include/AMF"
@@ -56,7 +89,7 @@ target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES src/settings.ixx
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
-target_link_libraries(kivovik_core PRIVATE Qt6::Network kcp advapi32 avrt bcrypt crypt32 d3d11 d3dcompiler dnsapi dxgi gdi32 ncrypt ole32 oleaut32 runtimeobject user32 winmm ws2_32)
+target_link_libraries(kivovik_core PRIVATE Qt6::Network VPL kcp advapi32 avrt bcrypt crypt32 d3d11 d3dcompiler dnsapi dxgi gdi32 ncrypt ole32 oleaut32 runtimeobject user32 winmm ws2_32)
 
 set(KIVOVIK_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/Kivovik.ico")
 configure_file(src/app/version.rc.in Kivovik.rc @ONLY)
