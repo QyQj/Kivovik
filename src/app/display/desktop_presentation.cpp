@@ -57,6 +57,7 @@ private:
     QString videoStats;
     VideoCodec displayedCodec = VideoCodec::h264;
     bool displayedChroma444 = false;
+    bool displayedNativeHevc444 = false;
     VideoEncoder displayedEncoder = VideoEncoder::software;
     QThread videoThread;
     VideoWorker* videoWorker;
@@ -78,7 +79,7 @@ private:
         PresentationTiming timing;
         VideoClock::time_point submitted;
         quint64 epoch;
-        std::optional<bool> confirmChroma;
+        std::optional<std::tuple<VideoCodec, bool, bool>> confirmChroma;
     };
     struct QueuedPresent {
         DecodedVideoFrame image;
@@ -88,6 +89,7 @@ private:
         bool streamStart;
         bool localCursor;
         bool chroma444;
+        bool nativeHevc444;
         std::uint32_t encodeTimeUs;
         int fps;
         VideoClock::time_point readyAt;
@@ -120,7 +122,7 @@ private:
     void startDecode();
     void commitPresentation(QueuedPresent next, VideoClock::time_point now);
     void presentDesktop(DecodedVideoFrame image, VideoCodec codec, VideoEncoder encoder,
-                        bool streamStart, bool localCursor, bool chroma444, std::uint32_t encodeTimeUs);
+                        bool streamStart, bool localCursor, bool chroma444, bool nativeHevc444, std::uint32_t encodeTimeUs);
     void clearDesktop(const QString& message = {});
 };
 
@@ -182,9 +184,12 @@ void DesktopPresentation::Impl::observeWindow(QQuickWindow* window)
         }
         if (!swapped) return;
         if (swapped->confirmChroma) {
-            QMetaObject::invokeMethod(this, [this, epoch = swapped->epoch, chroma444 = *swapped->confirmChroma] {
+            QMetaObject::invokeMethod(this, [this, epoch = swapped->epoch, format = *swapped->confirmChroma] {
                 if (controlling() && epoch == videoEpoch)
-                    session.post([chroma444](Session& current) { current.confirmVideoChroma(chroma444); });
+                    session.post([format](Session& current) {
+                    const auto [codec, chroma444, native] = format;
+                    current.confirmVideoChroma(codec, chroma444, native);
+                });
             }, Qt::QueuedConnection);
         }
         session.controllerProgress().swappedFrame.store(swapped->timing.frame.number, std::memory_order_relaxed);
@@ -415,10 +420,10 @@ void DesktopPresentation::Impl::startDecode()
             result = std::unexpected(error.what());
         }
         const bool unavailable = frame.bytes.empty();
-        const auto deviceRemoved = frame.chroma444 && frame.codec == VideoCodec::h264 && device
+        const auto deviceRemoved = frame.chroma444 && device
             ? device->GetDeviceRemovedReason() : S_OK;
         if (FAILED(deviceRemoved))
-            qWarning("H.264 4:4:4 D3D11 device removed (0x%08X)", static_cast<unsigned>(deviceRemoved));
+            qWarning("4:4:4 D3D11 device removed (0x%08X)", static_cast<unsigned>(deviceRemoved));
         if (FAILED(deviceRemoved) || (!result && (!usesVideoPipeline(frame.codec) || frame.chroma444)))
             videoWorker->reset();
         session.controllerProgress().decodedFrame.store(timing.frame.number, std::memory_order_relaxed);
@@ -426,7 +431,7 @@ void DesktopPresentation::Impl::startDecode()
         timing.decodeWorkMs = streamElapsedMs(decodeStart, decoded);
         QMetaObject::invokeMethod(this, [this, epoch, result = std::move(result), unavailable, timing, decoded,
                                          codec = frame.codec, encoder = frame.encoder, chroma444 = frame.chroma444,
-                                         streamStart, localCursor = frame.localCursor,
+                                         native = frame.nativeHevc444, streamStart, localCursor = frame.localCursor,
                                          encodeTimeUs = frame.encodeTimeUs, fps = frame.frameRate, deviceRemoved]() mutable {
             if (epoch != videoEpoch || !controlling()) return;
             videoBusy = false;
@@ -449,12 +454,14 @@ void DesktopPresentation::Impl::startDecode()
                 reportFrame(timing, "decode_error");
                 waitingForKeyFrame = true;
                 const auto reason = QString::fromStdString(timing.error);
-                session.post([chroma444, reason](Session& current) { current.confirmVideoChroma(chroma444, reason.toStdWString()); });
+                session.post([codec, chroma444, native, reason](Session& current) {
+                    current.confirmVideoChroma(codec, chroma444, native, reason.toStdWString());
+                });
                 frameMessage = QStringLiteral("等待完整关键帧。") + reason;
                 notify(DesktopEvent::frame);
             } else if (*result && !remoteMinimized) {
                 queuedPresent.emplace(QueuedPresent{std::move(**result), timing, codec, encoder, streamStart,
-                    localCursor, chroma444, encodeTimeUs, fps, now});
+                    localCursor, chroma444, native, encodeTimeUs, fps, now});
             } else if (unavailable || now - lastDiagnosticSample >= std::chrono::seconds(1)) {
                 reportFrame(timing, unavailable ? "capture_unavailable" : (remoteMinimized ? "minimized" : "no_decoder_output"));
                 lastDiagnosticSample = now;
@@ -481,7 +488,7 @@ void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoCloc
     if (remoteDisplay && remoteDisplay->isExposed()) {
         std::lock_guard lock(swapMutex);
         const auto confirmChroma = next.streamStart || view.videoSettingsPending
-            ? std::optional{next.chroma444}
+            ? std::optional{std::tuple{next.codec, next.chroma444, next.nativeHevc444}}
             : (pendingSwap ? pendingSwap->confirmChroma : std::nullopt);
         pendingSwap.emplace(WindowSubmission{timing, now, videoEpoch, confirmChroma});
     }
@@ -500,7 +507,7 @@ void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoCloc
     }
     session.controllerProgress().submittedFrame.store(timing.frame.number, std::memory_order_relaxed);
     presentDesktop(std::move(next.image), next.codec, next.encoder, next.streamStart,
-        next.localCursor, next.chroma444, next.encodeTimeUs);
+        next.localCursor, next.chroma444, next.nativeHevc444, next.encodeTimeUs);
     if (view.recovery == RecoveryStage::restoring) {
         session.post([id = view.traceId, received = timing.frame.receivedAt](Session& current) {
             current.confirmRecoveryFrame(id, received);
@@ -509,16 +516,16 @@ void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoCloc
 }
 
 void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCodec codec, VideoEncoder encoder,
-                    bool streamStart, bool localCursor, bool chroma444, std::uint32_t encodeTimeUs)
+                    bool streamStart, bool localCursor, bool chroma444, bool nativeHevc444, std::uint32_t encodeTimeUs)
 {
     const QSize encodedSize(image.width, image.height);
     const QSize sourceSize(image.sourceWidth ? image.sourceWidth : image.width,
         image.sourceHeight ? image.sourceHeight : image.height);
     const bool sizeChanged = desktopImages.size() != encodedSize;
     const bool sourceChanged = displayedSourceSize != sourceSize;
-    const bool drsSwitch = usesVideoPipeline(codec) && displayedCodec == codec && !chroma444 && sizeChanged && !sourceChanged;
+    const bool drsSwitch = usesVideoPipeline(codec) && displayedCodec == codec && sizeChanged && !sourceChanged;
     const bool streamChanged = (streamStart && !drsSwitch) || displayedCodec != codec
-        || displayedEncoder != encoder || displayedChroma444 != chroma444;
+        || displayedEncoder != encoder || displayedChroma444 != chroma444 || displayedNativeHevc444 != nativeHevc444;
     const bool gpuTexture = image.d3d11RgbaTexture != nullptr;
     const bool decoderChanged = displayedHardwareDecode != image.hardwareDecoded || displayedGpuTexture != gpuTexture;
     displayedHardwareDecode = image.hardwareDecoded;
@@ -526,6 +533,7 @@ void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCod
     displayedLocalCursor = localCursor;
     displayedCodec = codec;
     displayedChroma444 = chroma444;
+    displayedNativeHevc444 = nativeHevc444;
     displayedEncoder = encoder;
     displayedSourceSize = sourceSize;
     displayedDecodeTimeUs = image.decodeTimeUs;
@@ -615,6 +623,8 @@ void DesktopPresentation::Impl::refreshDesktopStats()
         return QStringLiteral("%1 ms").arg(microseconds / 1000.0, 0, 'f', 1);
     };
     const auto encodeMode = displayedEncoder == VideoEncoder::hardware ? QStringLiteral("硬编") : QStringLiteral("软编");
+    const auto chroma = !displayedChroma444 ? QStringLiteral(" 4:2:0")
+        : displayedNativeHevc444 ? QStringLiteral(" 4:4:4 原生") : QStringLiteral(" 4:4:4 双子帧");
     const auto decodeMode = displayedHardwareDecode ? QStringLiteral("硬解") : QStringLiteral("软解");
     const auto fps = displayedFps ? QString::number(*displayedFps) : missing;
     const auto bitrate = view.receivedVideoBitsPerSecond
@@ -635,7 +645,7 @@ void DesktopPresentation::Impl::refreshDesktopStats()
     const auto gap = displayedGap.count() ? milliseconds(std::chrono::duration<double, std::micro>(displayedGap).count()) : missing;
     auto stats = QStringLiteral("格式 %1 · %2 / %3\n分辨率 %4\n帧率 / 上限 %5 / %6 fps\n视频 %7\n"
                                 "实收 / 码率上限 %8 / %9 Mbps\n实时预算 %10 Mbps\nUDP 丢包率 %11\n控制 RTT %12\n最长出图间隔 %13\n编码 %14 · %15 %16")
-        .arg(codecName(displayedCodec) + (displayedChroma444 ? QStringLiteral(" 4:4:4") : QStringLiteral(" 4:2:0")), encodeMode, decodeMode)
+        .arg(codecName(displayedCodec) + chroma, encodeMode, decodeMode)
         .arg(resolution).arg(fps, 3)
         .arg(view.videoSettings.frameRate).arg(transport).arg(bitrate, 6).arg(view.videoSettings.bitrate / 1'000'000)
         .arg(budget, 6).arg(packetLoss, roundTrip, gap).arg(encode, 8).arg(decodeLabel, decode);

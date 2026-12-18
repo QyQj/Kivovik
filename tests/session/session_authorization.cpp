@@ -151,7 +151,7 @@ void checkChromaSession()
     require(received.chroma444 && received.streamStart && parts && (*parts)[0].size() == 1 && (*parts)[1].size() == 2
             && received.bytes == pair.bytes, "Transport a complete AVC444v2 pair after dropping a malformed record");
     require(controller.status().videoSettingsPending, "Wait until the controller presents a complete pair");
-    controller.confirmVideoChroma(true);
+    controller.confirmVideoChroma(received.codec, true);
     waitFor(controller, host, [&] { return !controller.status().videoSettingsPending; }, "Confirm the presented AVC444v2 mode");
     require(controller.status().videoSettings == settings, "Expose actual AVC444v2 settings after presentation");
     auto predicted = pair;
@@ -167,7 +167,7 @@ void checkChromaSession()
     request(original);
     host.sendDesktopFrame({514, 290, {std::byte{1}}, true, VideoEncoder::hardware, true});
     require(!receive().chroma444, "Resume 4:2:0 on a new stream");
-    controller.confirmVideoChroma(false);
+    controller.confirmVideoChroma(original.codec, false);
     waitFor(controller, host, [&] { return controller.status().videoSettings == original; }, "Confirm the return to 4:2:0");
 }
 }

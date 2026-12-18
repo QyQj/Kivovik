@@ -89,7 +89,7 @@ public:
             return {};
         }
         startingStream |= frame->streamStart;
-        if (!frame->bytes.empty() && !frame->chroma444) {
+        if (!frame->bytes.empty() && !frame->pairedChroma()) {
             frame->bytes.resize(frame->bytesWithoutFiller().size());
             if (frame->bytes.empty()) return {};
         }

@@ -10,7 +10,7 @@ export std::optional<DecodedVideoFrame> decodeForPresentation(VideoDecoder& deco
     const EncodedVideoFrame& target, const std::optional<EncodedVideoFrame>& reference)
 {
     if (reference) {
-        if (usesVideoPipeline(reference->codec) && !reference->chroma444)
+        if (usesVideoPipeline(reference->codec) && !reference->pairedChroma())
             decoder.decodePacket(*reference);
         else
             decoder.decode(*reference);
@@ -92,7 +92,7 @@ public:
         const auto& a = frames[0];
         const auto& b = frames[1];
         if (a.streamStart || a.keyFrame || a.ltrRecovery || a.bytes.empty() || b.bytes.empty()
-            || b.streamStart || a.codec != b.codec || a.chroma444 != b.chroma444
+            || b.streamStart || a.codec != b.codec || a.chroma444 != b.chroma444 || a.nativeHevc444 != b.nativeHevc444
             || a.width != b.width || a.height != b.height || a.frameRate != b.frameRate) {
             wasBehind = false;
             return {};

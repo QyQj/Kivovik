@@ -134,7 +134,7 @@ public:
     void requestVideoEncryption(bool enabled);
     std::optional<VideoSettings> requestedVideoSettings() const;
     void resolveVideoSettings(bool applied, std::string error = {});
-    void confirmVideoChroma(bool chroma444, std::wstring error = {});
+    void confirmVideoChroma(VideoCodec codec, bool chroma444, bool nativeHevc444 = false, std::wstring error = {});
     void onDesktopFrame(std::function<void()> ready);
     void setVideoPaused(bool paused);
     bool takeVideoRefresh();

@@ -112,6 +112,7 @@ struct Context : QObject {
     Clock::time_point chromaConfirmationDeadline{};
     std::optional<std::wstring> chromaPresentation;
     bool revertingChroma = false;
+    bool hostUsingUnconfirmedNative = false;
     Clock::time_point videoSampleStart{};
     std::uint64_t receivedVideoBytes = 0;
     Clock::time_point lastVideoPing{};
@@ -119,7 +120,8 @@ struct Context : QObject {
     std::uint32_t decoderFormats = codecBit(VideoCodec::h264);
     std::uint32_t peerDecoderFormats = codecBit(VideoCodec::h264);
     HardwareDecoderCapabilities hardwareDecoders;
-    bool peerDecoder444 = false;
+    std::uint32_t peerDecoder444 = 0;
+    bool peerNativeHevc444 = false;
     MouseMode requestedMode = MouseMode::automatic;
     int stableModeSamples = 0;
     MouseMode pendingMode = MouseMode::desktop;
@@ -179,6 +181,7 @@ struct Context : QObject {
     bool handleVideoControl(const QString& type, const QJsonObject& message);
     static void setHostTimerResolution(bool hosting);
     void finishVideoSettings(bool applied, std::wstring reason = {});
+    bool retryPairedHevc();
     void completeChromaSwitch();
 
     void configureCongestion(const VideoSettings& settings, Clock::time_point now);

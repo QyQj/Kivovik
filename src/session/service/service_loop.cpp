@@ -184,7 +184,8 @@ private:
                 || requested->display == DisplayResolution{frame.width, frame.height};
             const bool applied = !frame.bytes.empty()
                 && frame.frameRate == requested->frameRate && frame.codec == requested->codec
-                && frame.chroma444 == requested->chroma444 && modeMatches && resolutionMatches;
+                && frame.chroma444 == requested->chroma444 && frame.nativeHevc444 == requested->nativeHevc444
+                && modeMatches && resolutionMatches;
             session->resolveVideoSettings(applied, error);
             settingsDeadline = {};
             if (!applied) {

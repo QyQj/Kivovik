@@ -21,6 +21,14 @@ namespace kivovik {
 namespace {
 constexpr qsizetype maxDisplayResolutions = 128;
 
+constexpr auto extendedPairedCodecs = codecBit(VideoCodec::hevc) | codecBit(VideoCodec::av1);
+
+bool needsChromaConfirmation(const VideoSettings& current, const VideoSettings& requested)
+{
+    return current.chroma444 != requested.chroma444 || current.nativeHevc444 != requested.nativeHevc444
+        || (requested.chroma444 && current.codec != requested.codec);
+}
+
 std::optional<DisplayResolution> readResolution(const QJsonValue& value)
 {
     const auto pair = value.toArray();
@@ -406,11 +414,13 @@ std::optional<VideoSettings> Session::requestedVideoSettings() const
 }
 
 
-void Session::confirmVideoChroma(bool chroma444, std::wstring error)
+void Session::confirmVideoChroma(VideoCodec codec, bool chroma444, bool nativeHevc444, std::wstring error)
 {
     auto& session = *impl;
     if (session.view.state != SessionState::controlling || !session.requestedVideo
-        || session.view.videoSettings.chroma444 == chroma444 || session.requestedVideo->chroma444 != chroma444) return;
+        || !needsChromaConfirmation(session.view.videoSettings, *session.requestedVideo)
+        || session.requestedVideo->codec != codec || session.requestedVideo->chroma444 != chroma444
+        || session.requestedVideo->nativeHevc444 != nativeHevc444) return;
     session.chromaPresentation = std::move(error);
     session.completeChromaSwitch();
 }
