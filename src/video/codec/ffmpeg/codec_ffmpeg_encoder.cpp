@@ -42,7 +42,8 @@ const AVCodec* hardwareEncoder(ID3D11Device& device, VideoCodec codec)
     const auto vendor = adapterVendor(device);
     const char* prefix = codec == VideoCodec::h264 ? "h264" : codec == VideoCodec::hevc ? "hevc" : "av1";
     // The FFmpeg MF backend also accepts native D3D11 textures.
-    const char* backend = vendor == 0x1002 ? "amf" : vendor == 0x10de ? "nvenc" : "mf";
+    if (hardwarePath(vendor) == HardwarePath::nativeGpu) return nullptr;
+    const char* backend = vendor == 0x1002 ? "amf" : "mf";
     return avcodec_find_encoder_by_name(std::format("{}_{}", prefix, backend).c_str());
 }
 
@@ -133,12 +134,7 @@ public:
                     option("max_au_size", std::to_string(amfH264AccessUnitBits(video.bitrate, ctx.framerate.num)).c_str());
                     option("enforce_hrd", "1");
                 }
-            } else if (name.ends_with("_nvenc")) {
-                option("tune", "ull");
-                option("zerolatency", "1");
-                option("delay", "0");
-                option("rc", "cbr");
-            } else {
+            } else if (name.ends_with("_mf")) {
                 option("hw_encoding", "1");
                 option("rate_control", "cbr");
             }

@@ -12,6 +12,7 @@ module kivovik.video;
 import :primary_display;
 import :pipeline_recovery;
 import :encoding_session;
+import :frame_payload;
 import :graphics_capture;
 import :d3d11_encoder;
 import :desktop_cursor;
@@ -22,7 +23,10 @@ namespace kivovik {
 namespace {
 // The helper returns these capabilities in its Windows process exit code.
 constexpr int hardwareProbeOk = 0x100, probeCompatibilityHardware = 0x200;
-constexpr int probeDxgi = 0x10, probeChroma444 = 0x20, probeCursor = 0x40, probeAmfRoi = 0x80;
+constexpr int probeDxgi = 0x10, probeCursor = 0x40, probeAmfRoi = 0x80;
+constexpr int chromaShift = 10;
+constexpr auto probeChroma444 = allVideoCodecs << chromaShift;
+constexpr int probeNativeHevc444 = 0x20, probeNativeGpu = 0x2000;
 }
 
 struct DesktopVideo::Impl {
@@ -53,8 +57,7 @@ struct DesktopVideo::Impl {
     Clock::time_point softwareOpened{};
     unsigned softwareBitrate = 0;
     std::optional<CapturePipeline> pipeline;
-    bool compatibilityOnly = false;
-    bool compatibilityHardware = false;
+    HardwarePath path = HardwarePath::amf;
     std::shared_ptr<std::atomic<bool>> softwareFallback = std::make_shared<std::atomic<bool>>(false);
     PipelineRecovery pipelineRecovery;
     std::optional<VideoRecovery> pipelineRefreshPending;
@@ -177,7 +180,7 @@ struct DesktopVideo::Impl {
 
         const bool captureSettingsChanged = settings.capture != next.capture || settings.display != next.display
             || settings.localCursor != next.localCursor
-            || settings.chroma444 != next.chroma444;
+            || settings.chroma444 != next.chroma444 || settings.nativeHevc444 != next.nativeHevc444;
         const bool frameRateChanged = settings.frameRate != next.frameRate;
         const bool pipelineReopen = captureSettingsChanged || settings.codec != next.codec || settings.preference != next.preference
             || settings.roiEnabled != next.roiEnabled;
@@ -275,6 +278,7 @@ struct DesktopVideo::Impl {
                 }
             }
         }
+        if (settings.chroma444) throw std::runtime_error("4:4:4 requires a GPU encoder");
         if (!captured && encoder) return {};
         const auto nv12 = graphics->readNv12();
         return encodeSoftware(size, [&](SoftwareVideoEncoder& software, bool refresh) {
@@ -289,7 +293,8 @@ struct DesktopVideo::Impl {
             measureSetup(elapsed, [&] {
                 pipeline.emplace(CapturePipelineOptions{
                     .encoder = {.frameRate = settings.frameRate, .bitrateBps = settings.bitrate,
-                        .codec = settings.codec, .preference = settings.preference},
+                        .codec = settings.codec, .preference = settings.preference,
+                        .pairedChroma = settings.chroma444 && !settings.nativeHevc444, .nativeHevc444 = settings.nativeHevc444},
                     .desktopSource = settings.capture, .localCursor = settings.localCursor,
                     .allowDynamicResolution = true, .softwareFallback = softwareFallback, .enableRoi = settings.roiEnabled,
                     .externallyScheduled = true, .enableAutoDrs = true, .outputReady = std::move(rate.outputReady)});
@@ -311,6 +316,8 @@ struct DesktopVideo::Impl {
         EncodedVideoFrame frame{output->encodedSize.width, output->encodedSize.height,
             {bytes.begin(), bytes.end()}, result.isKeyFrame, result.isHardware ? VideoEncoder::hardware : VideoEncoder::software,
             output->streamStart, settings.codec};
+        frame.chroma444 = settings.chroma444;
+        frame.nativeHevc444 = settings.nativeHevc444;
         frame.sourceWidth = output->sourceSize.width;
         frame.sourceHeight = output->sourceSize.height;
         frame.drsAtLowestTier = output->drsAtLowestTier;
@@ -325,10 +332,12 @@ struct DesktopVideo::Impl {
         frame.pipelineTiming = output->timing;
         if (result.isKeyFrame || (frame.ltrRecovery && pipelineRefreshPending && !pipelineRefreshPending->requiresIdr()))
             pipelineRefreshPending.reset();
-        if (result.isHardware && settings.codec == VideoCodec::h264) {
-            frame.amfH264 = AmfH264FrameStats{.frameBudgetRate = frame.frameRate, .minQp = result.appliedMinQp,
+        if (result.isHardware && settings.codec == VideoCodec::h264 && path == HardwarePath::amf) {
+            frame.amfH264 = AmfH264FrameStats{.frameBudgetRate = frame.pairedChroma() ? 2 * frame.frameRate : frame.frameRate,
+                .minQp = result.appliedMinQp,
                 .averageQp = result.qpReported ? std::optional<int>(result.avgQp) : std::nullopt,
-                .targetBitrate = result.appliedBitrateBps, .outputBytes = bytes.size(),
+                .targetBitrate = result.appliedBitrateBps,
+                .outputBytes = bytes.size() - (frame.pairedChroma() ? chromaSubframeHeaderBytes : 0),
                 .maxQp = result.qpReported ? std::optional<int>(result.maxQp) : std::nullopt,
                 .maxAuBytes = result.maxAuBytes, .roiAttached = result.roiAttached,
                 .dirtyRatio = output->totalBlocks ? double(output->dirtyBlocks) / double(output->totalBlocks) : -1.0};
@@ -348,10 +357,8 @@ struct DesktopVideo::Impl {
             pipelineRecovery = {};
         }
         if (rate.outputOnly && !pipeline) return {};
-        const bool legacyHardware = settings.codec != VideoCodec::h264 && compatibilityHardware
-            && settings.preference != EncoderPreference::software;
-        if ((tryGraphics || pipelineRecovery.retrying()) && !compatibilityOnly && !legacyHardware
-            && usesVideoPipeline(settings.codec) && !settings.chroma444 && pipelineRecovery.ready(Clock::now())) {
+        if ((tryGraphics || pipelineRecovery.retrying())
+            && useCapturePipeline(settings, path) && pipelineRecovery.ready(Clock::now())) {
             if (!pipeline && (graphics || encoder)) {
                 // Release the compatibility duplicator before opening the same output again.
                 restartEncoder();
@@ -429,7 +436,7 @@ int DesktopVideo::probeHardware()
         settings.preference = EncoderPreference::hardware;
         desktop.setSettings(settings);
         // Obtain a live NV12 texture for the per-format encoder checks.
-        desktop.impl->compatibilityOnly = true;
+        desktop.impl->path = HardwarePath::compatibility;
         std::optional<CapturePickup> pickup;
         std::string error;
         for (;;) {
@@ -438,12 +445,13 @@ int DesktopVideo::probeHardware()
             if (frame && frame->keyFrame && !frame->bytesWithoutFiller().empty()) break;
         }
         const auto& graphics = *desktop.impl->graphics;
-        bool compatibilityHardware = false;
-        const auto caps = encoderCapabilities(&graphics.captureDeviceNative(), graphics.textures()[0], &compatibilityHardware);
+        HardwarePath path{};
+        const auto caps = encoderCapabilities(&graphics.captureDeviceNative(), graphics.textures()[0], &path);
         const auto dxgi = duplicationTarget(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY));
         return hardwareProbeOk | int(caps.hardwareCodecs) | (dxgi.output ? probeDxgi : 0)
-            | (caps.chroma444 ? probeChroma444 : 0) | (graphics.canHideCursor() ? probeCursor : 0)
-            | (caps.canUseAmfRoi ? probeAmfRoi : 0) | (compatibilityHardware ? probeCompatibilityHardware : 0);
+            | (int(caps.paired444Codecs) << chromaShift) | (caps.nativeHevc444 ? probeNativeHevc444 : 0) | (graphics.canHideCursor() ? probeCursor : 0)
+            | (caps.canUseAmfRoi ? probeAmfRoi : 0) | (path == HardwarePath::compatibility ? probeCompatibilityHardware : 0)
+            | (path == HardwarePath::nativeGpu ? probeNativeGpu : 0);
     } catch (const std::exception& error) {
         qWarning("Hardware startup: %s", error.what());
         return 1;
@@ -466,11 +474,13 @@ VideoCapabilities DesktopVideo::capabilities(std::string& error)
         const DWORD wait = WaitForSingleObject(process.get(), 1500);
         DWORD result = 0;
         if (wait == WAIT_OBJECT_0 && GetExitCodeProcess(process.get(), &result)
-            && (result & ~(allVideoCodecs | probeDxgi | probeChroma444 | probeCursor | probeAmfRoi | probeCompatibilityHardware)) == hardwareProbeOk) {
-            impl->compatibilityHardware = result & probeCompatibilityHardware;
+            && (result & ~(allVideoCodecs | probeDxgi | probeChroma444 | probeNativeHevc444 | probeCursor | probeAmfRoi | probeCompatibilityHardware | probeNativeGpu)) == hardwareProbeOk) {
+            impl->path = result & probeNativeGpu ? HardwarePath::nativeGpu
+                : result & probeCompatibilityHardware ? HardwarePath::compatibility : HardwarePath::amf;
             caps.hardwareCodecs = result & allVideoCodecs;
             caps.canUseDxgi = result & probeDxgi;
-            caps.chroma444 = result & probeChroma444;
+            caps.paired444Codecs = (result >> chromaShift) & caps.hardwareCodecs;
+            caps.nativeHevc444 = result & probeNativeHevc444;
             caps.canRenderLocalCursor = result & probeCursor;
             caps.canUseAmfRoi = result & probeAmfRoi;
             return caps;

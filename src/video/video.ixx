@@ -51,11 +51,17 @@ struct VideoCapabilities {
     bool canRenderLocalCursor = true;
     bool canSelectVideoEncryption = true;
     bool canSelectFrameRate = true;
-    bool chroma444 = false;
+    std::uint32_t paired444Codecs = 0;
 
     bool canUseDxgi = false;
     bool canUseAmfRoi = false;
     std::uint32_t hardwareDecoders = 0;
+    bool nativeHevc444 = false;
+
+    constexpr std::uint32_t chroma444Codecs() const
+    {
+        return paired444Codecs | (nativeHevc444 ? codecBit(VideoCodec::hevc) : 0u);
+    }
 
     bool operator==(const VideoCapabilities&) const = default;
 };
@@ -73,6 +79,11 @@ struct VideoSettings {
     bool roiEnabled = false;
 
     bool nativeHevc444 = false;
+
+    constexpr void selectChromaPath(const VideoCapabilities& caps)
+    {
+        nativeHevc444 = chroma444 && codec == VideoCodec::hevc && caps.nativeHevc444;
+    }
     bool operator==(const VideoSettings&) const = default;
 };
 
@@ -116,16 +127,17 @@ inline bool supportedVideoSettings(const VideoCapabilities& capabilities, VideoS
             || (settings.display != capabilities.display
                 && std::ranges::find(capabilities.resolutions, settings.display) == capabilities.resolutions.end())))
         return false;
-    if (settings.chroma444 && !capabilities.chroma444) return false;
     const auto bit = codecBit(settings.codec);
+    if (settings.chroma444 && !(settings.nativeHevc444 ? capabilities.nativeHevc444 : (capabilities.paired444Codecs & bit)))
+        return false;
     return (settings.preference != EncoderPreference::software && (capabilities.hardwareCodecs & bit))
         || (settings.preference != EncoderPreference::hardware && (capabilities.softwareCodecs & bit));
 }
 
-constexpr VideoCodec defaultVideoCodec(const VideoCapabilities& caps, EncoderPreference preference)
+constexpr VideoCodec defaultVideoCodec(const VideoCapabilities& caps, EncoderPreference preference, bool chroma444 = false)
 {
     if (preference == EncoderPreference::software) return VideoCodec::h264;
-    const auto common = caps.hardwareCodecs & caps.hardwareDecoders;
+    const auto common = caps.hardwareCodecs & (chroma444 ? caps.chroma444Codecs() : caps.hardwareDecoders);
     for (auto codec : {VideoCodec::av1, VideoCodec::hevc})
         if (common & codecBit(codec)) return codec;
     return VideoCodec::h264;
@@ -139,9 +151,14 @@ inline VideoSettings selectVideoPreferences(VideoSettings settings, const VideoC
     if (!caps.canUseDxgi) settings.capture = CaptureBackend::wgc;
     if (settings.display != caps.display && !std::ranges::contains(caps.resolutions, settings.display))
         settings.display = {};
-    if (automaticCodec && !settings.chroma444 && !settings.roiEnabled)
-        settings.codec = defaultVideoCodec(caps, settings.preference);
-    settings.chroma444 &= caps.chroma444;
+    if (automaticCodec && !settings.roiEnabled)
+        settings.codec = defaultVideoCodec(caps, settings.preference, settings.chroma444);
+    if (settings.chroma444 && !(caps.hardwareCodecs & caps.chroma444Codecs() & codecBit(settings.codec))) {
+        settings.chroma444 = false;
+        if (automaticCodec || settings.codec != VideoCodec::h264) settings.preference = EncoderPreference::automatic;
+        if (automaticCodec) settings.codec = defaultVideoCodec(caps, settings.preference);
+    }
+    settings.selectChromaPath(caps);
     settings.roiEnabled &= caps.canUseAmfRoi && (caps.hardwareCodecs & codecBit(VideoCodec::h264));
     if (!supportedVideoSettings(caps, settings) && settings.preference != EncoderPreference::software)
         settings.preference = EncoderPreference::automatic;
@@ -339,7 +356,8 @@ private:
 std::uint32_t availableVideoDecoders();
 struct HardwareDecoderCapabilities {
     std::uint32_t codecs = 0;
-    bool chroma444 = false;
+    std::uint32_t paired444Codecs = 0;
+    bool nativeHevc444 = false;
 };
 HardwareDecoderCapabilities availableHardwareVideoDecoders();
 

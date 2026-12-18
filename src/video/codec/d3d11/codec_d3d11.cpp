@@ -10,8 +10,25 @@ namespace kivovik {
 using EncoderSurface = std::shared_ptr<ID3D11Texture2D>;
 using EncoderSurfaces = std::array<EncoderSurface, 2>;
 
+enum class HardwarePath { amf, nativeGpu, compatibility };
+
+constexpr HardwarePath hardwarePath(std::uint32_t vendor)
+{
+    if (vendor == 0x1002) return HardwarePath::amf;
+    if (vendor == 0x10de || vendor == 0x8086) return HardwarePath::nativeGpu;
+    return HardwarePath::compatibility;
+}
+
 VideoCapabilities encoderCapabilities(ID3D11Device* device, const EncoderSurface& surface = {},
-                                      bool* compatibilityHardware = nullptr);
+                                      HardwarePath* path = nullptr);
+
+constexpr bool useCapturePipeline(const VideoSettings& settings, HardwarePath path)
+{
+    if (!usesVideoPipeline(settings.codec)) return false;
+    if (settings.nativeHevc444) return path == HardwarePath::nativeGpu;
+    if (settings.chroma444) return path != HardwarePath::compatibility;
+    return path != HardwarePath::compatibility || settings.preference == EncoderPreference::software;
+}
 
 bool canWriteNv12Planes(ID3D11Device& device);
 

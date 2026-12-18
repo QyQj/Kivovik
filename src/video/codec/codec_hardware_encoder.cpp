@@ -1,6 +1,7 @@
 module;
 #include <windows.h>
 #include <d3d11_4.h>
+#include <wrl/client.h>
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext_d3d11va.h>
@@ -32,15 +33,38 @@ bool checkSoftwareCodec(VideoCodec codec)
     }
 }
 
-bool checkHardwareCodec(VideoCodec codec, ID3D11Device& device, const EncoderSurface& surface, bool& compatibility)
+bool checkNativeHevc444(ID3D11Device& device)
+{
+    constexpr int width = 640, height = 360;
+    constexpr auto codec = VideoCodec::hevc;
+    HardwareVideoEncoder encoder(device, width, height, {.codec = codec, .preference = EncoderPreference::hardware,
+        .chroma444 = true, .nativeHevc444 = true});
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> bgra;
+    check(device.CreateTexture2D(&desc, nullptr, &bgra), "Allocate native HEVC test texture");
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
+    check(device.CreateRenderTargetView(bgra.Get(), nullptr, &target), "Create native HEVC test target");
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device.GetImmediateContext(&context);
+    constexpr float color[]{0.75f, 0.125f, 0.25f, 1.0f};
+    context->ClearRenderTargetView(target.Get(), color);
+    EncoderSurface source(bgra.Detach(), [](ID3D11Texture2D* v) { v->Release(); });
+    const auto frame = encoder.encode({source, {}});
+    return frame && frame->keyFrame && frame->nativeHevc444 && hevcHasFullChroma(frame->bytesWithoutFiller());
+}
+
+bool checkHardwareCodec(VideoCodec codec, ID3D11Device& device, const EncoderSurface& surface, std::uint32_t vendor)
 {
     if (!surface) return false;
     D3D11_TEXTURE2D_DESC desc{};
     surface->GetDesc(&desc);
     const int w = static_cast<int>(desc.Width), h = static_cast<int>(desc.Height);
-    const auto vendor = adapterVendor(device);
-    compatibility = vendor != 0x1002;
-    if (compatibility) {
+    if (hardwarePath(vendor) == HardwarePath::compatibility) {
         HardwareVideoEncoder encoder(device, w, h, {.codec = codec, .preference = EncoderPreference::hardware});
         const auto frame = encoder.encode({surface, {}});
         return frame && frame->keyFrame && VideoDecoder{}.decode(*frame).has_value();
@@ -57,10 +81,12 @@ bool checkHardwareCodec(VideoCodec codec, ID3D11Device& device, const EncoderSur
 }
 }
 
-VideoCapabilities encoderCapabilities(ID3D11Device* device, const EncoderSurface& surface, bool* compatibilityHardware)
+VideoCapabilities encoderCapabilities(ID3D11Device* device, const EncoderSurface& surface, HardwarePath* path)
 {
     VideoCapabilities caps;
     caps.softwareCodecs = 0;
+    const auto vendor = device ? adapterVendor(*device) : 0u;
+    if (path) *path = hardwarePath(vendor);
     for (auto codec : videoCodecs) {
         if (!device && softwareEncoder(codec) && (codec == VideoCodec::h264 || checkSoftwareCodec(codec)))
             caps.softwareCodecs |= codecBit(codec);
@@ -68,25 +94,52 @@ VideoCapabilities encoderCapabilities(ID3D11Device* device, const EncoderSurface
             caps.hardwareCodecs |= codecBit(codec); // The desktop startup check already encoded this format.
         } else if (device) {
             try {
-                if (compatibilityHardware && checkHardwareCodec(codec, *device, surface, *compatibilityHardware))
+                if (checkHardwareCodec(codec, *device, surface, vendor))
                     caps.hardwareCodecs |= codecBit(codec);
             } catch (const std::runtime_error& e) {
                 qInfo("Hardware codec %u unavailable: %s", unsigned(codec), e.what());
             }
         }
     }
-    caps.chroma444 = device && canWriteNv12Planes(*device);
-    caps.canUseAmfRoi = device && adapterVendor(*device) == 0x1002 && amfRoiAvailable(*device);
+    if (device && canWriteNv12Planes(*device)) caps.paired444Codecs = caps.hardwareCodecs;
+    if (device && (caps.hardwareCodecs & codecBit(VideoCodec::hevc)) && hardwarePath(vendor) == HardwarePath::nativeGpu) {
+        try {
+            caps.nativeHevc444 = checkNativeHevc444(*device);
+        } catch (const std::runtime_error& e) {
+            qInfo("Native HEVC 4:4:4 encoder unavailable: %s", e.what());
+        }
+    }
+    caps.canUseAmfRoi = device && vendor == 0x1002 && amfRoiAvailable(*device);
     return caps;
 }
 
 struct HardwareVideoEncoder::Impl {
+    const bool paired;
     std::optional<AmfH264Encoder> amf;
     std::optional<Encoder> ffmpeg;
+    std::unique_ptr<VideoEncoderBackend> backend;
+    std::unique_ptr<std::byte[]> accessUnit;
+    VideoSettings video;
+    const int width, height;
 
     Impl(ID3D11Device& device, int w, int h, VideoSettings settings)
+        : paired(settings.chroma444 && !settings.nativeHevc444), video(settings), width(w), height(h)
     {
-        if (settings.codec == VideoCodec::h264 && !settings.chroma444 && adapterVendor(device) == 0x1002) {
+        const auto vendor = adapterVendor(device);
+        const bool nativeDriver = hardwarePath(vendor) == HardwarePath::nativeGpu;
+        if (nativeDriver || (paired && settings.codec != VideoCodec::h264 && vendor == 0x1002)) {
+            backend = EncoderRegistry{}.create({.width = paired ? chroma444Dimension(w) : w,
+                .height = paired ? chroma444Dimension(h) : h,
+                .frameRate = settings.frameRate, .bitrateBps = settings.bitrate, .codec = settings.codec,
+                .preference = EncoderPreference::hardware, .adapterVendorId = vendor, .nativeD3d11Device = &device,
+                .pairedChroma = paired, .nativeHevc444 = settings.nativeHevc444});
+            if (!backend && nativeDriver) throw std::runtime_error("Native GPU encoder unavailable");
+            if (backend) {
+                accessUnit = std::make_unique_for_overwrite<std::byte[]>(maxDesktopFrameBytes);
+                return;
+            }
+        }
+        if (settings.codec == VideoCodec::h264 && vendor == 0x1002) {
             try {
                 amf.emplace(device, w, h, settings);
                 return;
@@ -97,9 +150,25 @@ struct HardwareVideoEncoder::Impl {
         ffmpeg.emplace(w, h, settings, &device);
     }
 
-    std::optional<EncodedVideoFrame> encodeTexture(const EncoderSurface& surface, bool refresh = false,
-                                                   std::optional<std::span<const VideoRectangle>> roi = {})
+    std::optional<EncodedVideoFrame> encodeTexture(const EncoderSurface& surface, const VideoCaptureRate& rate,
+        bool refresh = false, std::optional<std::span<const VideoRectangle>> roi = {})
     {
+        if (amf) return amf->encode(*surface, roi, refresh, rate);
+        if (backend) {
+            EncodeFrameInput input;
+            if (video.nativeHevc444) input.gpuD3d11RgbTexture = surface.get();
+            else input.gpuD3d11Nv12Texture = surface.get();
+            const auto result = backend->encode(input,
+                {.targetBitrateBps = video.bitrate, .refMode = refresh ? ReferenceMode::ForceKeyFrame : ReferenceMode::NormalP},
+                {accessUnit.get(), maxDesktopFrameBytes});
+            if (!result || !result->payloadBytes || result->needsInput)
+                throw std::runtime_error("Missing native hardware picture");
+            EncodedVideoFrame frame{width, height, {}, result->isKeyFrame, VideoEncoder::hardware, false,
+                video.codec, result->encodeTimeUs, false, video.frameRate};
+            frame.chroma444 = frame.nativeHevc444 = video.nativeHevc444;
+            frame.bytes.assign(accessUnit.get(), accessUnit.get() + result->payloadBytes);
+            return frame;
+        }
         Frame input(allocated(av_frame_alloc()));
         input->width = ffmpeg->context->width;
         input->height = ffmpeg->context->height;
@@ -126,11 +195,16 @@ HardwareVideoEncoder::~HardwareVideoEncoder() = default;
 
 bool HardwareVideoEncoder::supportsIndependentRefresh() const
 {
-    return impl->amf || impl->ffmpeg->supportsIndependentRefresh();
+    return impl->amf || impl->backend || impl->ffmpeg->supportsIndependentRefresh();
 }
 
 bool HardwareVideoEncoder::tryUpdateBitrate(unsigned bitrate)
 {
+    if (impl->backend) {
+        if (bitrate < minEncoderBitrate || bitrate > maxVideoBitrate) return false;
+        impl->video.bitrate = bitrate;
+        return true;
+    }
     if (!impl->amf) return false;
     try {
         impl->amf->updateBitrate(bitrate);
@@ -144,22 +218,32 @@ bool HardwareVideoEncoder::tryUpdateBitrate(unsigned bitrate)
 std::optional<EncodedVideoFrame> HardwareVideoEncoder::encode(const EncoderSurfaces& surfaces,
     std::optional<std::span<const VideoRectangle>> roi, bool refresh, VideoCaptureRate rate)
 {
-    if (!surfaces[0]) return {};
-    if (impl->amf) return impl->amf->encode(*surfaces[0], roi, refresh, rate);
-    auto frame = impl->encodeTexture(surfaces[0], refresh, roi);
-    if (!frame || !impl->ffmpeg->settings.chroma444) return frame;
+    if (!surfaces[0] || (impl->paired && !surfaces[1])) return {};
+    if (impl->paired && roi) throw std::runtime_error("Paired 4:4:4 does not support ROI");
+    auto frame = impl->encodeTexture(surfaces[0], rate, refresh, roi);
+    if (!frame || !impl->paired) return frame;
 
-    const auto aux = impl->encodeTexture(surfaces[1]);
+    // Both pictures share a reference chain. Only the main picture starts a refresh.
+    const auto aux = impl->encodeTexture(surfaces[1], rate);
+    if (!aux) throw std::runtime_error("Missing paired 4:4:4 auxiliary picture");
     const auto mainBytes = frame->bytesWithoutFiller(), auxBytes = aux->bytesWithoutFiller();
+    if (mainBytes.empty() || auxBytes.empty()) throw std::runtime_error("Empty paired 4:4:4 picture");
     const auto packedBytes = mainBytes.size() + auxBytes.size() + chromaSubframeHeaderBytes;
     frame->chroma444 = true;
+    frame->encodeTimeUs += aux->encodeTimeUs;
+    if (auto& stats = frame->amfH264) {
+        const auto& auxStats = *aux->amfH264;
+        stats->outputBytes += auxStats.outputBytes;
+        if (stats->averageQp && auxStats.averageQp)
+            stats->averageQp = (*stats->averageQp + *auxStats.averageQp + 1) / 2;
+        else stats->averageQp.reset();
+    }
     if (packedBytes > maxDesktopFrameBytes) {
         frame->rejectedBytes = packedBytes;
         frame->bytes.clear();
         return frame;
     }
     frame->bytes = packChromaSubframes(mainBytes, auxBytes);
-    frame->encodeTimeUs += aux->encodeTimeUs;
     return frame;
 }
 }

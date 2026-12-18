@@ -54,9 +54,10 @@ std::optional<VideoSettings> readVideoSettings(const QJsonObject& message)
     const auto localCursor = message.value("localCursor");
     const auto roi = message.value("roiEnabled");
     const auto chroma444 = message.value("chroma444");
+    const auto native = message.value("nativeHevc444");
     const int capture = message.contains("capture") ? message.value("capture").toInt(-1) : std::to_underlying(CaptureBackend::wgc);
     if (display && roi.isBool() && (!message.contains("localCursor") || localCursor.isBool())
-        && (chroma444.isUndefined() || chroma444.isBool())
+        && (chroma444.isUndefined() || chroma444.isBool()) && (native.isUndefined() || native.isBool())
         && bitrate >= minVideoBitrate && bitrate <= maxVideoBitrate
         && codec >= 0 && codec <= std::to_underlying(VideoCodec::av1)
         && mode >= 0 && mode <= std::to_underlying(EncoderPreference::software)
@@ -64,7 +65,7 @@ std::optional<VideoSettings> readVideoSettings(const QJsonObject& message)
         const VideoSettings settings{static_cast<std::uint32_t>(bitrate), *display,
                                      static_cast<VideoCodec>(codec), static_cast<EncoderPreference>(mode),
                                      localCursor.toBool(), frameRate, chroma444.toBool(),
-                                     static_cast<CaptureBackend>(capture), roi.toBool()};
+                                     static_cast<CaptureBackend>(capture), roi.toBool(), native.toBool()};
         if (validVideoSettings(settings) && (*display == DisplayResolution{} || validVideoSize(display->width, display->height)))
             return settings;
     }
@@ -78,7 +79,7 @@ QJsonObject videoSettingsJson(const VideoSettings& settings)
             {"mode", std::to_underlying(settings.preference)}, {"frameRate", settings.frameRate},
             {"localCursor", settings.localCursor}, {"chroma444", settings.chroma444},
             {"capture", std::to_underlying(settings.capture)},
-            {"roiEnabled", settings.roiEnabled}};
+            {"roiEnabled", settings.roiEnabled}, {"nativeHevc444", settings.nativeHevc444}};
 }
 }
 
@@ -121,6 +122,7 @@ void session_detail::Context::finishVideoSettings(bool applied, std::wstring rea
         view.videoSettings = *requestedVideo;
     }
     requestedVideo.reset();
+    hostUsingUnconfirmedNative = false;
     chromaConfirmationDeadline = {};
     chromaPresentation.reset();
     view.videoSettingsPending = false;
@@ -128,11 +130,27 @@ void session_detail::Context::finishVideoSettings(bool applied, std::wstring rea
     if (!applied && !reason.empty()) view.videoSettingsMessage += L" " + std::move(reason);
 }
 
+bool session_detail::Context::retryPairedHevc()
+{
+    if (!requestedVideo || !requestedVideo->nativeHevc444 || !view.videoCapabilities
+        || !(view.videoCapabilities->paired444Codecs & codecBit(VideoCodec::hevc))) return false;
+    view.videoCapabilities->nativeHevc444 = false;
+    hostUsingUnconfirmedNative = chromaConfirmationDeadline != Clock::time_point{};
+    requestedVideo->nativeHevc444 = false;
+    chromaPresentation.reset();
+    chromaConfirmationDeadline = {};
+    auto retry = videoSettingsJson(*requestedVideo);
+    retry.insert("type", "videoSettings");
+    sendControl(std::move(retry));
+    return true;
+}
+
 void session_detail::Context::completeChromaSwitch()
 {
     if (!chromaPresentation || chromaConfirmationDeadline == Clock::time_point{}) return;
     const bool applied = chromaPresentation->empty();
     if (!applied) {
+        if (retryPairedHevc()) return;
         auto rollback = videoSettingsJson(view.videoSettings);
         rollback.insert("type", "videoSettings");
         sendControl(std::move(rollback));
@@ -204,11 +222,18 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
         videoSetupDeadline = Clock::now() + connectionTimeout;
         sendControl({{"type", "videoPort"}, {"port", videoSender->localPort()}});
         peerDecoderFormats = static_cast<std::uint32_t>(formats);
-        peerDecoder444 = message.value("decode444").toBool();
-        if (message.contains("preferences")) {
-            initialVideo = readVideoSettings(message.value("preferences").toObject());
+        const auto paired = message.value("decodePaired444").toInt(0);
+        if (paired < 0 || (paired & ~(extendedPairedCodecs & peerDecoderFormats))) return false;
+        peerDecoder444 = (message.value("decode444").toBool() ? codecBit(VideoCodec::h264) : 0u) | paired;
+        peerNativeHevc444 = message.value("decodeHevc444Hardware").toBool() && (peerDecoderFormats & codecBit(VideoCodec::hevc));
+        const auto preferences = message.contains("preferences444") ? "preferences444" : "preferences";
+        if (message.contains(preferences)) {
+            initialVideo = readVideoSettings(message.value(preferences).toObject());
             if (!initialVideo) return false;
-            if (message.contains("autoCodecDecoders")) {
+            if (initialVideo->chroma444 && !message.contains("preferences444")) {
+                // An older controller expects AVC444 or the same H.264 hardware preference in 4:2:0.
+                if (initialVideo->codec != VideoCodec::h264) return false;
+            } else if (message.contains("autoCodecDecoders")) {
                 const auto hardware = message.value("autoCodecDecoders").toInt(-1);
                 if (hardware < 0 || (hardware & ~formats)) return false;
                 automaticCodecDecoders = static_cast<std::uint32_t>(hardware);
@@ -227,12 +252,18 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
         if (!display || !message.value("resolutions").isArray() || modes.size() > maxDisplayResolutions
             || hardware < 0 || hardware > static_cast<int>(allVideoCodecs)
             || software < 0 || software > static_cast<int>(allVideoCodecs)) return false;
+        const auto paired = message.value("paired444").toInt(0);
+        if (paired < 0 || (paired & ~(extendedPairedCodecs & hardware))) return false;
+        const auto chroma = (message.value("chroma444").toBool() ? codecBit(VideoCodec::h264) : 0u) | paired;
         VideoCapabilities caps{*display, {}, static_cast<std::uint32_t>(hardware) & decoderFormats,
                                 static_cast<std::uint32_t>(software) & decoderFormats,
                                 message.value("renderLocalCursor").toBool(),
                                 message.value("plainVideo").toBool(), message.value("selectFrameRate").toBool(),
-                                hardwareDecoders.chroma444 && message.value("chroma444").toBool(), message.value("dxgi").toBool(),
-                                message.value("amfRoi").toBool(), hardwareDecoders.codecs};
+                                chroma & hardware & hardwareDecoders.paired444Codecs,
+                                message.value("dxgi").toBool(),
+                                message.value("amfRoi").toBool(), hardwareDecoders.codecs,
+                                message.value("hevc444Hardware").toBool() && hardwareDecoders.nativeHevc444
+                                    && (hardware & codecBit(VideoCodec::hevc))};
         for (const auto& value : modes) {
             const auto mode = readResolution(value);
             if (!mode || *mode == DisplayResolution{}) return false;
@@ -272,7 +303,13 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
     if (type == "videoSettingsResult" && view.state == SessionState::controlling && requestedVideo
         && message.value("applied").isBool()) {
         const bool applied = message.value("applied").toBool();
-        if (applied && requestedVideo->chroma444 != view.videoSettings.chroma444) {
+        if (!applied && retryPairedHevc()) return true;
+        if (!applied && hostUsingUnconfirmedNative) {
+            // The host is still sending the native stream that the controller could not display.
+            chromaPresentation = L"HEVC 双子帧切换失败。";
+            chromaConfirmationDeadline = Clock::now();
+            completeChromaSwitch();
+        } else if (applied && needsChromaConfirmation(view.videoSettings, *requestedVideo)) {
             chromaConfirmationDeadline = Clock::now() + std::chrono::seconds(5);
             completeChromaSwitch();
         } else {
@@ -327,9 +364,14 @@ void session_detail::Context::startActiveSession()
             return;
         }
         videoSetupDeadline = Clock::now() + connectionTimeout;
-        QJsonObject start{{"type", "desktopStart"}, {"decoders", static_cast<int>(decoderFormats)}, {"decode444", hardwareDecoders.chroma444},
+        QJsonObject start{{"type", "desktopStart"}, {"decoders", static_cast<int>(decoderFormats)},
+                          {"decode444", bool(hardwareDecoders.paired444Codecs & codecBit(VideoCodec::h264))},
                      {"port", videoReceiver->localPort()}, {"mediaKeys", hexField(key)}, {"traceId", QString::fromStdString(view.traceId)}};
-        if (initialVideo) start.insert("preferences", videoSettingsJson(*initialVideo));
+        start.insert("decodePaired444", static_cast<int>(hardwareDecoders.paired444Codecs & extendedPairedCodecs));
+        start.insert("decodeHevc444Hardware", hardwareDecoders.nativeHevc444);
+        // Legacy hosts reject non-AVC 4:4:4 in preferences. Let them start normally and negotiate after the offer.
+        if (initialVideo) start.insert(initialVideo->chroma444 ? "preferences444" : "preferences",
+                                       videoSettingsJson(*initialVideo));
         if (automaticCodecDecoders) start.insert("autoCodecDecoders", static_cast<int>(*automaticCodecDecoders));
         sendControl(std::move(start));
     }
@@ -339,6 +381,8 @@ void Session::setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapab
 {
     impl->decoderFormats = (formats & allVideoCodecs) | codecBit(VideoCodec::h264);
     hardware.codecs &= impl->decoderFormats;
+    hardware.paired444Codecs &= impl->decoderFormats;
+    hardware.nativeHevc444 = hardware.nativeHevc444 && (impl->decoderFormats & codecBit(VideoCodec::hevc));
     impl->hardwareDecoders = hardware;
 }
 
@@ -351,7 +395,9 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
 {
     if (impl->view.state != SessionState::hosting || !impl->desktopStarted || impl->view.videoCapabilities) return;
     capabilities.hardwareCodecs &= impl->peerDecoderFormats;
-    capabilities.chroma444 &= impl->peerDecoder444;
+    capabilities.paired444Codecs &= impl->peerDecoder444 & capabilities.hardwareCodecs;
+    capabilities.nativeHevc444 = capabilities.nativeHevc444 && impl->peerNativeHevc444
+        && (capabilities.hardwareCodecs & codecBit(VideoCodec::hevc));
     capabilities.softwareCodecs &= impl->peerDecoderFormats;
     if (capabilities.resolutions.size() > maxDisplayResolutions)
         capabilities.resolutions.resize(maxDisplayResolutions);
@@ -362,7 +408,10 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
                        {"display", resolutionJson(capabilities.display)}, {"resolutions", modes},
                  {"selectFrameRate", capabilities.canSelectFrameRate},
                        {"renderLocalCursor", capabilities.canRenderLocalCursor}, {"plainVideo", capabilities.canSelectVideoEncryption},
-                       {"chroma444", capabilities.chroma444}, {"dxgi", capabilities.canUseDxgi},
+                       {"chroma444", bool(capabilities.paired444Codecs & codecBit(VideoCodec::h264))},
+                       {"paired444", static_cast<int>(capabilities.paired444Codecs & extendedPairedCodecs)},
+                       {"hevc444Hardware", capabilities.nativeHevc444},
+                       {"dxgi", capabilities.canUseDxgi},
                         {"amfRoi", capabilities.canUseAmfRoi}};
     if (impl->initialVideo) {
         if (impl->automaticCodecDecoders) {
@@ -394,8 +443,9 @@ void Session::requestVideoEncryption(bool enabled)
 
 void Session::requestVideoSettings(VideoSettings settings, bool retryHardware)
 {
-    if (impl->view.state != SessionState::controlling || impl->view.videoSettingsPending || !impl->view.videoCapabilities
-        || !supportedVideoSettings(*impl->view.videoCapabilities, settings)
+    if (impl->view.state != SessionState::controlling || impl->view.videoSettingsPending || !impl->view.videoCapabilities) return;
+    settings.selectChromaPath(*impl->view.videoCapabilities);
+    if (!supportedVideoSettings(*impl->view.videoCapabilities, settings)
         || (settings == impl->view.videoSettings && !(retryHardware && settings.preference == EncoderPreference::automatic)))
         return;
     impl->requestedVideo = settings;

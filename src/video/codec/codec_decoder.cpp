@@ -235,7 +235,7 @@ HardwareDecoderCapabilities availableHardwareVideoDecoders()
             D3D11_SDK_VERSION, &device, nullptr, nullptr))) return caps;
 
     // A registered FFmpeg decoder can still fall back to the CPU on this adapter.
-    constexpr int width = 640, height = 360;
+    constexpr int width = 640, height = 384;
     const std::vector<std::uint32_t> sample(width * height, 0xff404040);
     for (const auto codec : videoCodecs) {
         try {
@@ -246,29 +246,34 @@ HardwareDecoderCapabilities availableHardwareVideoDecoders()
             const auto image = decoder.decode(*frame);
             if (image && image->hardwareDecoded && image->d3d11RgbaTexture)
                 caps.codecs |= codecBit(codec);
+            const auto aux = encoder.encode(sample);
+            if (!aux) continue;
+            EncodedVideoFrame pair{width, height, packChromaSubframes(frame->bytesWithoutFiller(), aux->bytesWithoutFiller()),
+                                   true, VideoEncoder::hardware, true, codec};
+            pair.chroma444 = true;
+            const auto combined = decoder.decode(pair);
+            if (combined && combined->hardwareDecoded && combined->d3d11RgbaTexture)
+                caps.paired444Codecs |= codecBit(codec);
         } catch (const std::runtime_error& error) {
             qInfo("Hardware decoder %u unavailable: %s", unsigned(codec), error.what());
         }
     }
     try {
-        constexpr int side = 64;
-        VideoSettings settings;
-        settings.frameRate = 60;
-        SoftwareVideoEncoder encoder(side, side, settings);
-        const std::vector<std::uint32_t> pixels(side * side, 0xff404040);
-        const auto main = encoder.encode(pixels);
-        const auto aux = encoder.encode(pixels);
-        if (!main || !aux) return caps;
-
-        EncodedVideoFrame frame{side, side, packChromaSubframes(main->bytesWithoutFiller(), aux->bytesWithoutFiller()),
-                                true, VideoEncoder::hardware};
-        frame.chroma444 = true;
-        frame.frameRate = settings.frameRate / 2;
+        const auto vendor = adapterVendor(*device.Get());
+        if (vendor != 0x10de && vendor != 0x8086) return caps;
+        SoftwareVideoEncoder encoder(width, height, {.codec = VideoCodec::hevc, .preference = EncoderPreference::hardware,
+                                                     .chroma444 = true, .nativeHevc444 = true});
         VideoDecoder decoder(device.Get());
-        const auto image = decoder.decode(frame);
-        caps.chroma444 = image && image->hardwareDecoded && image->d3d11RgbaTexture;
+        for (int i = 0; i < 2; ++i) {
+            auto frame = encoder.encode(sample);
+            if (!frame || (!i && !frame->keyFrame)) return caps;
+            frame->encoder = VideoEncoder::hardware;
+            const auto image = decoder.decode(*frame);
+            if (!image || !image->hardwareDecoded || !image->d3d11RgbaTexture || image->pixels) return caps;
+        }
+        caps.nativeHevc444 = true;
     } catch (const std::runtime_error& error) {
-        qInfo("AVC444v2 decoding unavailable: %s", error.what());
+        qInfo("Native HEVC 4:4:4 decoding unavailable: %s", error.what());
     }
     return caps;
 }

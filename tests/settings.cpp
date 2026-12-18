@@ -22,7 +22,8 @@ void checkVideoPreferences(QSettings& ini)
     caps.hardwareCodecs = caps.softwareCodecs = allVideoCodecs;
     caps.hardwareDecoders = allVideoCodecs;
     caps.canUseDxgi = true;
-    caps.chroma444 = caps.canUseAmfRoi = true;
+    caps.paired444Codecs = h264;
+    caps.canUseAmfRoi = true;
     const auto load = [&] {
         const auto p = readVideoPreferences(ini);
         return selectVideoPreferences(p.settings, caps, p.automaticCodec);
@@ -79,7 +80,27 @@ void checkVideoPreferences(QSettings& ini)
     require(load() == automatic, "Ignore malformed saved codecs");
     ini.remove("video/codec");
     ini.setValue("video/chroma444", true);
-    require(load().chroma444 && load().codec == VideoCodec::h264, "Keep AVC444 on H.264");
+    require(load().chroma444 && load().codec == VideoCodec::h264, "Keep AVC444 on H.264-only hosts");
+    caps.paired444Codecs |= hevc;
+    require(load().chroma444 && load().codec == VideoCodec::hevc, "Prefer negotiated HEVC 4:4:4 over AV1 4:2:0");
+    require(!load().nativeHevc444, "Use paired HEVC by default");
+    caps.nativeHevc444 = true;
+    require(load().nativeHevc444, "Prefer native HEVC when both endpoints support it");
+    caps.paired444Codecs |= av1;
+    require(!load().nativeHevc444, "AV1 always uses a pair");
+    caps.nativeHevc444 = false;
+    require(load().chroma444 && load().codec == VideoCodec::av1, "Prefer negotiated AV1 4:4:4");
+    for (const auto codec : {VideoCodec::hevc, VideoCodec::av1}) {
+        ini.setValue("video/codec", static_cast<int>(codec));
+        const auto selected = load();
+        require(selected.chroma444 && selected.codec == codec && selected.preference == EncoderPreference::hardware,
+                "Keep the saved 4:4:4 codec");
+        caps.paired444Codecs &= ~codecBit(codec);
+        require(!supportedVideoSettings(caps, selected) && !load().chroma444 && load().codec == codec,
+                "Temporarily use the same codec in 4:2:0 when 4:4:4 is unavailable");
+        caps.paired444Codecs |= codecBit(codec);
+        require(load() == selected, "Restore paired 4:4:4 on a capable host");
+    }
 }
 }
 

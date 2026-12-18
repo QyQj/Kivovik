@@ -43,6 +43,7 @@ export QVariantMap videoOptionsFor(const SessionStatus& view)
         for (const auto codec : videoCodecs) {
             const bool hardware = (view.videoCapabilities->hardwareCodecs & codecBit(codec)) != 0;
             const bool software = (view.videoCapabilities->softwareCodecs & codecBit(codec)) != 0;
+            if (settings.chroma444 && !(view.videoCapabilities->chroma444Codecs() & codecBit(codec))) continue;
             if (software || (hardware && settings.preference != EncoderPreference::software))
                 codecs.append(QVariantMap{{"label", codecName(codec)}, {"value", static_cast<int>(codec)},
                                           {"hardware", hardware}, {"software", software}});
@@ -52,7 +53,8 @@ export QVariantMap videoOptionsFor(const SessionStatus& view)
     return {{"resolutions", std::move(resolutions)}, {"codecs", std::move(codecs)},
             {"display", resolutionName(settings.display)}, {"codec", static_cast<int>(settings.codec)},
             {"capture", std::to_underlying(settings.capture)}, {"canUseDxgi", view.videoCapabilities && view.videoCapabilities->canUseDxgi},
-            {"chroma444", settings.chroma444}, {"canSelectChroma444", settings.codec == VideoCodec::h264 && view.videoCapabilities && view.videoCapabilities->chroma444},
+            {"chroma444", settings.chroma444}, {"canSelectChroma444", view.videoCapabilities
+                && (view.videoCapabilities->chroma444Codecs() & codecBit(settings.codec))},
             {"preference", settings.preference == EncoderPreference::software ? 2 : 0}, {"bitrateMbps", settings.bitrate / 1'000'000},
             {"roiEnabled", settings.roiEnabled},
             {"canUseAmfRoi", settings.codec == VideoCodec::h264 && !settings.chroma444
@@ -96,9 +98,13 @@ export std::optional<VideoCodec> savedVideoCodec(const QSettings& preferences)
 export VideoSettings selectEncoderMode(VideoSettings settings, const VideoCapabilities& caps,
                                        std::optional<VideoCodec> savedCodec)
 {
-    if (settings.chroma444 || settings.roiEnabled) return settings;
-    settings.codec = savedCodec ? *savedCodec : defaultVideoCodec(caps, settings.preference);
-    if (!supportedVideoSettings(caps, settings)) settings.codec = VideoCodec::h264;
+    if (settings.roiEnabled) return settings;
+    settings.codec = savedCodec ? *savedCodec : defaultVideoCodec(caps, settings.preference, settings.chroma444);
+    settings.selectChromaPath(caps);
+    if (!supportedVideoSettings(caps, settings)) {
+        settings.codec = VideoCodec::h264;
+        settings.selectChromaPath(caps);
+    }
     return settings;
 }
 
@@ -151,10 +157,7 @@ export VideoPreferences readVideoPreferences(const QSettings& preferences)
     if (encoder >= 0 && encoder <= std::to_underlying(EncoderPreference::software))
         settings.preference = static_cast<EncoderPreference>(encoder);
     settings.chroma444 = preferences.value("video/chroma444").toBool();
-    if (settings.chroma444) {
-        settings.codec = VideoCodec::h264;
-        settings.preference = EncoderPreference::hardware;
-    }
+    if (settings.chroma444) settings.preference = EncoderPreference::hardware;
     settings.roiEnabled = preferences.value("video/amfRoi").toBool();
     if (settings.roiEnabled && settings.preference == EncoderPreference::hardware && !settings.chroma444)
         settings.codec = VideoCodec::h264;
