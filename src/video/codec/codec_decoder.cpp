@@ -11,6 +11,7 @@ extern "C" {
 module kivovik.video;
 
 import :ffmpeg;
+import :ffmpeg_encoder;
 import :d3d11_encoder;
 import :d3d11_decoder;
 import :frame_payload;
@@ -36,21 +37,26 @@ struct VideoDecoder::Impl {
     Context decoder;
     int width = 0, height = 0, frameRate = 0;
     std::unique_ptr<VideoDecoderBackend> backend;
+    VideoCodec pairedCodec{};
     VideoCodec backendFormat{};
     DisplayResolution backendSize;
     bool backendSoftware = false;
+    bool native444 = false;
 
     bool submit(const EncodedVideoFrame& frame)
     {
         if (!validVideoSize(frame.width, frame.height) || frame.bytes.size() > maxDesktopFrameBytes
             || frame.frameRate < minDesktopFrameRate || frame.frameRate > maxDesktopFrameRate)
             throw std::invalid_argument("Invalid video decoding parameters");
-        if (!usesVideoPipeline(frame.codec) || frame.chroma444)
-            throw std::invalid_argument("Expected a 4:2:0 pipeline packet");
+        if (!usesVideoPipeline(frame.codec) || frame.pairedChroma()
+            || (frame.nativeHevc444 && (!frame.chroma444 || frame.codec != VideoCodec::hevc
+                || frame.encoder != VideoEncoder::hardware)))
+            throw std::invalid_argument("Expected a single video picture");
         decoder.reset();
         hardwareOutput.reset();
-        if (backendFormat != frame.codec) {
+        if (backendFormat != frame.codec || native444 != frame.chroma444) {
             backend.reset();
+            native444 = frame.chroma444;
             backendSoftware = false;
             backendFormat = frame.codec;
         }
@@ -69,10 +75,14 @@ struct VideoDecoder::Impl {
             backend.reset();
             throw KeyFrameRequired("An independent key frame is required to establish the reference chain");
         }
-        if (backendSoftware && (backendSize != size || frame.streamStart)) backend.reset();
+        if ((backendSoftware || native444) && (backendSize != size || frame.streamStart)) backend.reset();
         try {
-            if (!backend && !backendSoftware) backend = makeD3d11vaDecoder(frame.codec, displayDevice.Get());
-            if (!backend) {
+            if (native444) {
+                if (!backend && displayDevice) backend = makeNativeHevc444Decoder(displayDevice.Get());
+            } else if (!backend && !backendSoftware) {
+                backend = makeD3d11vaDecoder(frame.codec, displayDevice.Get());
+            }
+            if (!backend && !native444) {
                 backendSoftware = true;
                 backend = makeSoftwareDecoder(frame.codec);
             }
@@ -82,8 +92,8 @@ struct VideoDecoder::Impl {
                 {static_cast<std::uint32_t>(frame.timing.number),
                     frame.sourceWidth ? frame.sourceWidth : frame.width, frame.sourceHeight ? frame.sourceHeight : frame.height,
                     frame.width, frame.height,
-                    frame.keyFrame, frame.codec, frame.streamStart});
-            if (!decoded && (backendSoftware || frame.ltrRecovery))
+                    frame.keyFrame, frame.codec, frame.streamStart, native444});
+            if (!decoded && (native444 || backendSoftware || frame.ltrRecovery))
                 throw std::runtime_error("video decoder rejected an access unit");
             return decoded;
         } catch (const KeyFrameRequired&) {
@@ -92,7 +102,7 @@ struct VideoDecoder::Impl {
         } catch (const std::runtime_error& error) {
             backend.reset();
             if (displayDevice && FAILED(displayDevice->GetDeviceRemovedReason())) throw;
-            if (std::exchange(backendSoftware, true)) throw;
+            if (native444 || std::exchange(backendSoftware, true)) throw;
             qWarning("Using software video decode: %s", error.what());
             if (!frame.keyFrame) throw;
             return submit(frame);
@@ -111,7 +121,7 @@ struct VideoDecoder::Impl {
         } catch (const std::runtime_error& error) {
             backend.reset();
             if (displayDevice && FAILED(displayDevice->GetDeviceRemovedReason())) throw;
-            if (std::exchange(backendSoftware, true)) throw;
+            if (native444 || std::exchange(backendSoftware, true)) throw;
             qWarning("Using software video presentation: %s", error.what());
             if (!frame.keyFrame) throw;
             return submit(frame) ? present(frame) : std::nullopt;
@@ -146,7 +156,8 @@ struct VideoDecoder::Impl {
         if (!displayDevice || FAILED(displayDevice->GetDeviceRemovedReason()))
             throw std::runtime_error("4:4:4 requires an active D3D11 display");
         hardwareOutput.emplace(displayDevice.Get());
-        const auto* codec = decoderFor(VideoCodec::h264, true);
+        pairedCodec = frame.codec;
+        const auto* codec = decoderFor(pairedCodec, true);
         if (!codec) throw std::runtime_error("FFmpeg decoder unavailable");
         decoder.reset(allocated(avcodec_alloc_context3(codec)));
         decoder->thread_count = 1;
@@ -167,7 +178,9 @@ struct VideoDecoder::Impl {
         const int result = avcodec_receive_frame(decoder.get(), decoded.get());
         if (result == AVERROR(EAGAIN)) return {};
         avCheck(result, "Receive FFmpeg decoded image");
-        if (decoded->width != width || decoded->height != height) throw std::runtime_error("Unexpected decoded dimensions");
+        if (!matchesDecodedSize(*decoded, decoder->codec_id, width, height)
+            || (decoded->flags & AV_FRAME_FLAG_CORRUPT) || decoded->decode_error_flags)
+            throw KeyFrameRequired("Invalid decoded subframe");
         return decoded;
     }
 
@@ -179,20 +192,23 @@ struct VideoDecoder::Impl {
             hardwareOutput.reset();
             return {};
         }
-        if (!frame.chroma444) return submit(frame) ? present(frame) : std::nullopt;
+        if (!frame.pairedChroma()) return submit(frame) ? present(frame) : std::nullopt;
         backend.reset();
-        if (frame.codec != VideoCodec::h264 || frame.encoder != VideoEncoder::hardware
+        if (!usesVideoPipeline(frame.codec) || frame.ltrRecovery || frame.encoder != VideoEncoder::hardware
             || !validVideoSize(frame.width, frame.height) || frame.bytes.size() > maxDesktopFrameBytes
             || frame.frameRate < minDesktopFrameRate || frame.frameRate > maxDesktopFrameRate)
-            throw std::invalid_argument("Invalid AVC444v2 decoding parameters");
+            throw std::invalid_argument("Invalid paired 4:4:4 decoding parameters");
         const auto start = Clock::now();
-        if (!decoder || frame.streamStart || frameRate != frame.frameRate
+        if (!decoder || pairedCodec != frame.codec || frame.streamStart || frameRate != frame.frameRate
             || width != chroma444Dimension(frame.width) || height != chroma444Dimension(frame.height)) {
             if (!frame.keyFrame) return {};
             configureChroma444(frame);
         }
         const auto pair = frame.chromaSubframes();
         if (!pair) throw std::runtime_error("Invalid paired video frame");
+        if (frame.keyFrame && ((frame.codec == VideoCodec::hevc && !hasIndependentHevcPicture((*pair)[0]))
+            || (frame.codec == VideoCodec::av1 && !hasIndependentAv1Picture((*pair)[0]))))
+            throw KeyFrameRequired("Expected an independent main subframe");
         auto main = decodeUnit((*pair)[0]);
         auto aux = decodeUnit((*pair)[1]);
         if (!main || !aux || main->format != AV_PIX_FMT_D3D11 || aux->format != AV_PIX_FMT_D3D11)

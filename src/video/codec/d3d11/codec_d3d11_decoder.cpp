@@ -54,7 +54,7 @@ public:
         const auto second = surfaceOf(aux, chroma444Dimension(width), chroma444Dimension(height));
         constexpr UINT required = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
         if ((first.desc.BindFlags & required) != required || (second.desc.BindFlags & required) != required)
-            throw std::runtime_error("AVC444v2 requires shader-readable NV12 hardware decoder surfaces");
+            throw std::runtime_error("Paired 4:4:4 requires shader-readable NV12 hardware decoder surfaces");
         if (!compositor) compositor.emplace(*device.Get());
         return compositor->combine(*first.texture.Get(), first.slice, *second.texture.Get(), second.slice, width, height);
     }

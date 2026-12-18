@@ -32,6 +32,7 @@ target_sources(kivovik_core
         codec/amf/codec_amf.cpp
         codec/d3d11/codec_d3d11.cpp
         codec/d3d11/codec_d3d11_decoder.cpp
+        codec/d3d11/cuda_d3d11.cpp
         codec/d3d11/gpu_chroma444.cpp
         codec/d3d11/d3d11va_video_context_proxy.cpp
         codec/ffmpeg/codec_ffmpeg.cpp
@@ -73,6 +74,7 @@ target_sources(kivovik_core
         codec/native/nvenc_encoder.cpp
         codec/native/vpl_encoder.cpp
         codec/d3d11/d3d11va_decoder.cpp
+        codec/d3d11/hevc444_decoder.cpp
         codec/software/codec_software_encoder.cpp
         codec/software/sw_decoder.cpp
         codec/software/sw_provider.cpp
