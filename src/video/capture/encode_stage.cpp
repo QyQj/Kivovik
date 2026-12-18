@@ -386,6 +386,8 @@ private:
                 frame.readback->readNv12(gpu_, cpuStagingIndex_, cpuNv12_);
                 cpuStagingIndex_ ^= 1;
                 input.cpuNv12 = CpuNv12View::fromContiguous(cpuNv12_, frame.size.width, frame.size.height).value();
+            } else if (memory == EncoderInputMemory::GpuD3d11Rgb) {
+                input.gpuD3d11RgbTexture = frame.surface->rgb.get();
             } else {
                 input.gpuD3d11Nv12Texture = frame.surface->nv12.get();
             }

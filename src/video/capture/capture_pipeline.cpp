@@ -25,10 +25,13 @@ struct CapturePipeline::Impl {
         : options_(std::move(options)),
           monitor_(options_.desktopSource ? MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) : nullptr),
           target_(options_.desktopSource == CaptureBackend::dxgi ? duplicationTarget(monitor_) : DuplicationTarget{}),
-          gpu_(target_.adapter.get()), shader_(gpu_),
+          gpu_(target_.adapter.get()), shader_(gpu_, fullChroma()),
           wake_(std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr))),
           encode_(gpu_, options_, wake_->get())
     {
+        if (fullChroma() && (options_.encoder.preference != EncoderPreference::hardware
+            || (options_.encoder.nativeHevc444 && (options_.encoder.pairedChroma || options_.encoder.codec != VideoCodec::hevc))))
+            throw std::invalid_argument("Invalid 4:4:4 hardware pipeline settings");
         winrt::check_bool(static_cast<bool>(*wake_));
         if (options_.desktopSource == CaptureBackend::dxgi && !target_.output)
             throw std::runtime_error("DXGI duplication is unavailable for the primary display");
@@ -234,13 +237,15 @@ private:
         }
     }
 
+    bool fullChroma() const { return options_.encoder.pairedChroma || options_.encoder.nativeHevc444; }
+
     void prepare(CaptureSourceFrame& source, DisplayResolution size, Clock::time_point capturedAt,
         bool fromSource, bool lowestTier, std::optional<std::chrono::microseconds> sourceTime,
         unsigned accumulatedFrames, bool idleProbe = false, DxgiPipelineSource* dxgi = nullptr)
     {
         if (!surfaces_ || size != size_ || source.size != sourceSize_) {
             prevPreprocessedSlot_.reset();
-            surfaces_.emplace(gpu_.device(), size);
+            surfaces_.emplace(gpu_.device(), size, fullChroma());
             readback_ = std::make_shared<PreprocessReadback>(gpu_, size);
             size_ = size;
             sourceSize_ = source.size;

@@ -213,6 +213,7 @@ private:
     static constexpr auto pixelFormat = winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized;
     int frameRate = 0;
     bool chroma444 = false;
+    bool native444 = false;
     bool includeCursor = true;
     bool mapRoi = false;
     static constexpr int captureBufferCount = 2;
@@ -284,6 +285,7 @@ private:
     {
         frameRate = settings.frameRate;
         chroma444 = settings.chroma444;
+        native444 = settings.nativeHevc444;
         includeCursor = !settings.localCursor;
         previousSourceUs = 0;
         frameWait = {};
@@ -413,13 +415,14 @@ private:
         const auto next = std::find_if(surfaces.begin(), surfaces.end(), [&](const auto& slot) {
             if (!slot.textures[0]) return true;
             if (slot.textures[0] == latest[0]) return !hardwareInput && slot.textures[0].use_count() == 2;
-            return slot.textures[0].use_count() == 1 && (!chroma444 || slot.textures[1].use_count() == 1);
+            return slot.textures[0].use_count() == 1 && (!slot.textures[1] || slot.textures[1].use_count() == 1);
         });
         if (next == surfaces.end()) return false;
         const auto prepareSurface = [&] {
             if (!next->textures[0]) allocateSurface(*next);
             bool retainSource = false;
-            if (chroma444) packer->pack(texture, next->textures);
+            if (native444) context->CopyResource(next->textures[0].get(), &texture);
+            else if (chroma444) packer->pack(texture, next->textures);
             else retainSource = nv12Preprocessor->prepare(texture, next->nv12);
             if (frame && retainSource) preprocessingSource = std::move(frame);
         };
@@ -450,7 +453,7 @@ private:
         latest = {};
         staging = nullptr;
         if (mapRoi) changes.emplace(*device.get(), output.width(), output.height());
-        if (chroma444 && !packer) packer.emplace(*device.get());
+        if (chroma444 && !native444 && !packer) packer.emplace(*device.get());
         if (!chroma444) nv12Preprocessor.emplace(*device.get(), output.width(), output.height(), frameRate);
     }
 
@@ -462,6 +465,17 @@ private:
         }
 
         D3D11_TEXTURE2D_DESC texture{};
+        if (native444) {
+            texture.Width = output.width();
+            texture.Height = output.height();
+            texture.MipLevels = texture.ArraySize = texture.SampleDesc.Count = 1;
+            texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            texture.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            winrt::com_ptr<ID3D11Texture2D> bgra;
+            winrt::check_hresult(device->CreateTexture2D(&texture, nullptr, bgra.put()));
+            surface.textures[0] = EncoderSurface(bgra.detach(), [](ID3D11Texture2D* value) { value->Release(); });
+            return;
+        }
         texture.Width = chroma444Dimension(output.width());
         texture.Height = chroma444Dimension(output.height());
         texture.MipLevels = texture.ArraySize = 1;

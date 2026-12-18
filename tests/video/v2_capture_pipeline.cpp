@@ -16,7 +16,11 @@ public:
     std::uint32_t vendorId() const noexcept override { return vendor_; }
     bool isHardware() const noexcept override { return true; }
     bool supports(VideoCodec codec) const noexcept override { return codec == format; }
-    EncoderBackendCaps caps() const noexcept override { return {.roiBlockSize = 16}; }
+    EncoderBackendCaps caps() const noexcept override
+    {
+        return {.inputMemory = rgb ? EncoderInputMemory::GpuD3d11Rgb : EncoderInputMemory::GpuD3d11Nv12,
+            .roiBlockSize = 16};
+    }
 
     std::unique_ptr<VideoEncoderBackend> create(const EncoderConfig& config) override
     {
@@ -25,12 +29,16 @@ public:
         auto encoder = std::make_unique<ObservedEncoder>(vendor_, qp_);
         encoder->failOn = failOn;
         encoder->delayed = delayed;
+        encoder->rgb = config.nativeHevc444;
         return encoder;
     }
 
-    std::optional<EncodeFrameResult> encode(const EncodeFrameInput&, const EncodeFrameParams& params,
+    std::optional<EncodeFrameResult> encode(const EncodeFrameInput& input, const EncodeFrameParams& params,
         std::span<std::byte> buffer) override
     {
+        require(rgb ? input.gpuD3d11RgbTexture && !input.gpuD3d11Nv12Texture
+                    : input.gpuD3d11Nv12Texture && !input.gpuD3d11RgbTexture,
+            "Submit the selected GPU surface type to the encoder");
         if (std::exchange(delayed, false)) return EncodeFrameResult{.needsInput = true};
         if (++attempt == failOn) throw std::runtime_error("Simulated hardware failure");
         std::fill_n(buffer.begin(), 800, std::byte{1});
@@ -41,7 +49,7 @@ public:
 
     VideoCodec format = VideoCodec::h264;
     int failOn = -1, attempt = 0;
-    bool delayed = false;
+    bool delayed = false, rgb = false;
     std::vector<EncoderConfig> configurations;
 
 private:
@@ -57,6 +65,33 @@ void checkSoftwareFallback()
     require(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapters1(0, &adapter))
         && SUCCEEDED(adapter->GetDesc1(&desc)), "Identify the fallback test device");
     constexpr DisplayResolution size{320, 180};
+    {
+        std::atomic<std::uint8_t> qp{32};
+        auto registry = std::make_shared<EncoderRegistry>();
+        auto provider = std::make_unique<ObservedEncoder>(desc.VendorId, qp);
+        provider->format = VideoCodec::hevc;
+        registry->registerProvider(std::move(provider));
+        CapturePipeline pipeline({.encoder = {.codec = VideoCodec::hevc, .preference = EncoderPreference::hardware,
+            .nativeHevc444 = true}, .allowDynamicResolution = true, .registry = registry});
+        auto pixels = std::vector<std::uint32_t>(size.width * size.height, 0xff112233);
+        pipeline.submitBgra(size, pixels);
+        const auto first = pipeline.waitFrame(3s);
+        require(first && first->streamStart && first->result.isKeyFrame, "Start the HEVC RGB GPU pipeline");
+        pixels.back() = 0xff112234;
+        pipeline.submitBgra(size, pixels);
+        const auto delta = pipeline.waitFrame(3s);
+        require(delta && !delta->streamStart && delta->dirtyBlocks == 1,
+            "Detect a one-channel change in the last full-chroma pixel");
+        pipeline.setEncodedSize({240, 136});
+        const auto scaled = pipeline.waitFrame(3s);
+        require(scaled && scaled->result.isKeyFrame && scaled->streamStart && scaled->sourceSize == size
+            && scaled->encodedSize == DisplayResolution{240, 136}, "Scale RGB on the GPU before native HEVC");
+        pipeline.requestRecovery({});
+        const auto refresh = pipeline.waitFrame(3s);
+        require(refresh && refresh->result.isKeyFrame && !refresh->streamStart && refresh->timing.reused,
+            "Refresh native HEVC on an idle full-chroma surface");
+        std::cout << "Full-chroma GPU input, dirty tracking, scaling and idle refresh passed.\n";
+    }
     for (auto codec : videoCodecs) {
         for (int failOn : {0, 1, 2}) {
             std::atomic<std::uint8_t> qp{42};

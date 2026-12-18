@@ -21,7 +21,7 @@ struct FusedCursor {
 
 class GpuNv12Fused {
 public:
-    explicit GpuNv12Fused(CaptureGpu& gpu)
+    static void checkPlanarSupport(CaptureGpu& gpu)
     {
         UINT support = 0;
         PreprocessedSurface sample;
@@ -46,8 +46,15 @@ public:
             if (!boundY || !boundUv)
                 throw FusedPreprocessUnavailable("D3D11 cannot bind both NV12 output planes in one dispatch");
         }
+    }
+
+    explicit GpuNv12Fused(CaptureGpu& gpu, bool fullChroma = false)
+    {
+        if (!fullChroma) checkPlanarSupport(gpu);
+        auto& device = gpu.device();
+        const D3D_SHADER_MACRO rgb[]{{"FULL_CHROMA", "1"}, {nullptr, nullptr}};
         winrt::com_ptr<ID3DBlob> code, errors;
-        const auto hr = D3DCompile(source_, sizeof(source_) - 1, "Fused NV12", nullptr, nullptr,
+        const auto hr = D3DCompile(source_, sizeof(source_) - 1, "Desktop preprocessing", fullChroma ? rgb : nullptr, nullptr,
             "convert", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, code.put(), errors.put());
         if (FAILED(hr) && errors)
             throw std::runtime_error(static_cast<const char*>(errors->GetBufferPointer()));
@@ -108,10 +115,15 @@ private:
     static constexpr char source_[] = R"hlsl(
 Texture2D<float4> desktop : register(t0);
 Texture2D<float4> pointer : register(t1);
+#ifdef FULL_CHROMA
+Texture2D<float4> previousRgb : register(t2);
+RWTexture2D<float4> outputRgb : register(u0);
+#else
 Texture2D<float> previousY : register(t2);
 Texture2D<float2> previousUv : register(t3);
 RWTexture2D<float> outputY : register(u0);
 RWTexture2D<float2> outputUv : register(u1);
+#endif
 RWByteAddressBuffer dirtyBlocks : register(u2);
 
 cbuffer Parameters : register(b0) {
@@ -154,6 +166,20 @@ float3 sampleRgb(int2 p)
         lerp(readSource(lo + int2(0, 1)), readSource(lo + int2(1, 1)), f.x), f.y);
 }
 
+#ifdef FULL_CHROMA
+// Keep full-resolution RGB for native HEVC or paired subframe packing.
+[numthreads(16, 16, 1)]
+void convert(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+{
+    if (index == 0) blockChanged = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (all(int2(id.xy) < outputSize)) {
+        float3 rgb = sampleRgb(int2(id.xy));
+        outputRgb[id.xy] = float4(rgb, 1);
+        if (enableRoi && any(abs(previousRgb.Load(int3(id.xy, 0)).rgb - rgb) > 0.5 / 255.0))
+            InterlockedOr(blockChanged, 1);
+    }
+#else
 float luma(float3 rgb)
 {
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
@@ -199,6 +225,7 @@ void convert(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint ind
         if (enableRoi && (changed || any(abs(uv - previousUv.Load(int3(p / 2, 0)) * 255.0) > 0.5)))
             InterlockedOr(blockChanged, 1);
     }
+#endif
     GroupMemoryBarrierWithGroupSync();
     if (index == 0 && blockChanged) {
         uint block = group.y * uint((outputSize.x + 15) / 16) + group.x;

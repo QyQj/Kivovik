@@ -10,7 +10,7 @@ import :gpu_preprocess_timing;
 namespace kivovik {
 struct PreprocessedSurface {
     GpuPreprocessTiming timing;
-    winrt::com_ptr<ID3D11Texture2D> nv12;
+    winrt::com_ptr<ID3D11Texture2D> nv12, rgb;
     std::array<winrt::com_ptr<ID3D11UnorderedAccessView1>, 2> uavs;
     std::array<winrt::com_ptr<ID3D11ShaderResourceView1>, 2> srvs;
 };
@@ -45,11 +45,25 @@ public:
         return S_OK;
     }
 
-    SurfacePool(ID3D11Device3& device, DisplayResolution size)
+    static void createRgbSurface(ID3D11Device3& device, DisplayResolution size, PreprocessedSurface& surface)
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = size.width;
+        desc.Height = size.height;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        winrt::check_hresult(device.CreateTexture2D(&desc, nullptr, surface.rgb.put()));
+        winrt::check_hresult(device.CreateUnorderedAccessView1(surface.rgb.get(), nullptr, surface.uavs[0].put()));
+        winrt::check_hresult(device.CreateShaderResourceView1(surface.rgb.get(), nullptr, surface.srvs[0].put()));
+    }
+
+    SurfacePool(ID3D11Device3& device, DisplayResolution size, bool fullChroma = false)
     {
         for (auto& slot : slots_) {
             slot = std::make_shared<PreprocessedSurface>();
-            winrt::check_hresult(createSurface(device, size, *slot));
+            if (fullChroma) createRgbSurface(device, size, *slot);
+            else winrt::check_hresult(createSurface(device, size, *slot));
             slot->timing.initialize(device);
         }
     }
@@ -61,7 +75,7 @@ public:
         for (const auto& slot : slots_) {
             if (slot.use_count() == 1) return slot;
         }
-        throw std::logic_error("All four NV12 surfaces are in use");
+        throw std::logic_error("All four encoder surfaces are in use");
     }
 
 private:
