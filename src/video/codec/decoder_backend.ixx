@@ -14,6 +14,7 @@ struct FrameMeta {
     bool isKeyFrame = false;
     VideoCodec codec{};
     bool streamStart = false;
+    bool native444 = false;
 };
 
 struct DecodedPresentFrame {
@@ -44,5 +45,6 @@ public:
 };
 
 [[nodiscard]] std::unique_ptr<VideoDecoderBackend> makeSoftwareDecoder(VideoCodec codec);
+[[nodiscard]] std::unique_ptr<VideoDecoderBackend> makeNativeHevc444Decoder(void* d3d11DisplayDevice);
 [[nodiscard]] std::unique_ptr<VideoDecoderBackend> makeD3d11vaDecoder(VideoCodec codec, void* d3d11DisplayDevice);
 }

@@ -11,9 +11,9 @@ import std;
 
 namespace kivovik {
 namespace {
-class SoftwareDecoder final : public VideoDecoderBackend {
+class FfmpegPixelDecoder final : public VideoDecoderBackend {
 public:
-    SoftwareDecoder(VideoCodec format, const AVCodec* codec)
+    FfmpegPixelDecoder(VideoCodec format, const AVCodec* codec)
         : format_(format), context_(allocated(avcodec_alloc_context3(codec))),
           pending_(allocated(av_frame_alloc())), latest_(allocated(av_frame_alloc())),
           packet_(allocated(av_packet_alloc()))
@@ -22,7 +22,7 @@ public:
         context_->flags |= AV_CODEC_FLAG_LOW_DELAY;
         // FFmpeg checks padded allocation dimensions before reporting the cropped picture.
         context_->max_pixels = desktopFrameMaxPixels + 256 * desktopFrameMaxDimension;
-        avCheck(avcodec_open2(context_.get(), codec, nullptr), "Open software video decoder");
+        avCheck(avcodec_open2(context_.get(), codec, nullptr), codec->name);
     }
 
     bool decodePacket(std::span<const std::byte> accessUnit, const FrameMeta& meta) override
@@ -32,7 +32,7 @@ public:
 
         if (format_ != VideoCodec::h264 && !meta.isKeyFrame && meta.frameId && meta_.frameId
             && meta.frameId - meta_.frameId > 1)
-            throw KeyFrameRequired("Missing software decoder reference frame");
+            throw KeyFrameRequired("Missing video decoder reference frame");
         const auto start = Clock::now();
         av_packet_unref(packet_.get());
         if (av_new_packet(packet_.get(), static_cast<int>(accessUnit.size())) < 0) return false;
@@ -46,6 +46,8 @@ public:
             av_frame_unref(pending_.get());
             return false;
         }
+
+        if (meta.native444 && pending_->format != AV_PIX_FMT_YUV444P) return false;
         std::swap(latest_, pending_);
         av_frame_unref(pending_.get());
         meta_ = meta;
@@ -110,6 +112,7 @@ std::unique_ptr<VideoDecoderBackend> makeSoftwareDecoder(VideoCodec format)
 {
     if (!usesVideoPipeline(format)) return {};
     const auto* codec = decoderFor(format, false);
-    return codec ? std::make_unique<SoftwareDecoder>(format, codec) : nullptr;
+    return codec ? std::make_unique<FfmpegPixelDecoder>(format, codec) : nullptr;
 }
+
 }

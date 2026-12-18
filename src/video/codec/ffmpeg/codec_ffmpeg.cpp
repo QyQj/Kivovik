@@ -59,8 +59,8 @@ bool matchesDecodedSize(const AVFrame& picture, AVCodecID codec, int width, int 
 {
     if (picture.width == width && picture.height == height) return true;
     if (codec != AV_CODEC_ID_AV1) return false;
-    // AMF may pad the right and bottom edges of AV1. 1080p has a separate 1082-line mode.
-    if (width == 1920 && height == 1080 && picture.width == width && picture.height == 1082) return true;
+    // AMF also uses the 1080 -> 1082 padding pattern at scaled sizes such as 640x360.
+    if (width % 64 == 0 && height % 16 == 8 && picture.width == width && picture.height == height + 2) return true;
     return picture.width == ((width + 63) & ~63) && picture.height == ((height + 15) & ~15);
 }
 

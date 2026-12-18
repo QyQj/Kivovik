@@ -46,24 +46,49 @@ const AVCodec* hardwareEncoder(ID3D11Device& device, VideoCodec codec)
     return avcodec_find_encoder_by_name(std::format("{}_{}", prefix, backend).c_str());
 }
 
+// Validate the SPS rather than accepting a driver that silently subsampled RGB input.
+bool hevcHasFullChroma(std::span<const std::byte> accessUnit)
+{
+    if (accessUnit.empty() || accessUnit.size() > maxDesktopFrameBytes) return false;
+    std::unique_ptr<AVCodecParserContext, decltype(&av_parser_close)> parser(
+        av_parser_init(AV_CODEC_ID_HEVC), av_parser_close);
+    if (!parser) return false;
+    parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    Context ctx(allocated(avcodec_alloc_context3(decoderFor(VideoCodec::hevc, false))));
+    Packet packet(allocated(av_packet_alloc()));
+    avCheck(av_new_packet(packet.get(), static_cast<int>(accessUnit.size())), "Allocate HEVC format check packet");
+    std::memcpy(packet->data, accessUnit.data(), accessUnit.size());
+    std::uint8_t* parsed = nullptr;
+    int length = 0;
+    const auto consumed = av_parser_parse2(parser.get(), ctx.get(), &parsed, &length, packet->data,
+        packet->size, AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+    return consumed == packet->size && length > 0 && parser->format == AV_PIX_FMT_YUV444P;
+}
+
 class Encoder {
 public:
     Context context;
     VideoSettings settings;
     int width, height;
     std::int64_t sequence = 0;
+    bool hardware = false;
 
     Encoder(int w, int h, VideoSettings video, ID3D11Device* device)
         : settings(video), width(w), height(h)
     {
         if (!validVideoSize(w, h) || !validVideoSettings(video, minEncoderBitrate)) throw std::invalid_argument("Invalid encoder configuration");
+        hardware = device != nullptr;
+        const bool native444 = video.nativeHevc444;
+        const bool paired = video.chroma444 && !native444;
+        if (paired && !device) throw std::invalid_argument("Paired 4:4:4 requires hardware encoding");
         const auto* codec = device ? hardwareEncoder(*device, video.codec) : softwareEncoder(video.codec);
+        if (native444 && device) throw std::runtime_error("Native HEVC 4:4:4 requires a native GPU provider");
         if (!codec) throw std::runtime_error("FFmpeg encoder unavailable");
         context.reset(allocated(avcodec_alloc_context3(codec)));
         auto& ctx = *context;
-        ctx.width = video.chroma444 ? chroma444Dimension(w) : w;
-        ctx.height = video.chroma444 ? chroma444Dimension(h) : h;
-        ctx.framerate = {video.frameRate * (video.chroma444 ? 2 : 1), 1};
+        ctx.width = paired ? chroma444Dimension(w) : w;
+        ctx.height = paired ? chroma444Dimension(h) : h;
+        ctx.framerate = {video.frameRate * (paired ? 2 : 1), 1};
         ctx.time_base = av_inv_q(ctx.framerate);
         ctx.gop_size = INT_MAX;
         ctx.max_b_frames = 0;
@@ -78,6 +103,7 @@ public:
             avCheck(av_opt_set(ctx.priv_data, name, value, 0), name);
         };
         const std::string_view name(codec->name);
+        if (native444) ctx.pix_fmt = AV_PIX_FMT_YUV444P;
         if (device) {
             auto gpu = deviceContext(*device);
             if (name == "h264_amf" && !video.chroma444) {
@@ -94,6 +120,8 @@ public:
             frames->width = ctx.width;
             frames->height = ctx.height;
             avCheck(av_hwframe_ctx_init(ctx.hw_frames_ctx), "Initialize encoder texture context");
+        }
+        if (device) {
             if (name.ends_with("_amf")) {
                 option("usage", "ultralowlatency");
                 option("async_depth", "1");
@@ -147,7 +175,7 @@ public:
     bool supportsIndependentRefresh() const
     {
         const std::string_view name(context->codec->name);
-        return !settings.chroma444 && (name == "libx264" || name == "h264_amf" || name == "libx265" || name == "libaom-av1");
+        return (!settings.chroma444 || settings.nativeHevc444) && (name == "libx264" || name == "h264_amf" || name == "libx265" || name == "libaom-av1");
     }
 
     std::optional<EncodedVideoFrame> encode(AVFrame& input, bool refresh = false)
@@ -161,20 +189,21 @@ public:
         avCheck(avcodec_send_frame(context.get(), &input), "Submit frame to FFmpeg");
         Packet packet(allocated(av_packet_alloc()));
         const auto status = avcodec_receive_packet(context.get(), packet.get());
-        if (status == AVERROR(EAGAIN) && settings.codec != VideoCodec::h264 && !input.hw_frames_ctx) return {};
+        if (status == AVERROR(EAGAIN) && settings.codec != VideoCodec::h264 && !hardware) return {};
         avCheck(status, "Receive low-delay FFmpeg packet");
         if (packet->pts != input.pts)
             throw std::runtime_error("FFmpeg reordered the low-delay stream");
         const auto bytes = std::as_bytes(std::span(packet->data, packet->size));
         const bool key = packet->flags & AV_PKT_FLAG_KEY;
         const bool independent = key && (settings.codec == VideoCodec::av1 ? hasIndependentAv1Picture(bytes)
-            : !supportsIndependentRefresh() || (settings.codec == VideoCodec::hevc
-                ? hasIndependentHevcPicture(bytes) : hasIndependentH264Picture(bytes)));
+            : settings.codec == VideoCodec::hevc ? hasIndependentHevcPicture(bytes)
+            : !supportsIndependentRefresh() || hasIndependentH264Picture(bytes));
         if (input.pts == 0 && !independent)
             throw std::runtime_error("FFmpeg did not start with an independent frame");
         if ((refresh || key) && !independent) throw std::runtime_error("Missing independent refresh frame");
         EncodedVideoFrame frame{width, height, {}, refresh || key,
-            input.hw_frames_ctx ? VideoEncoder::hardware : VideoEncoder::software, false, settings.codec};
+            hardware ? VideoEncoder::hardware : VideoEncoder::software, false, settings.codec};
+        frame.chroma444 = frame.nativeHevc444 = settings.nativeHevc444;
         frame.bytes.assign(bytes.begin(), bytes.end());
         frame.encodeTimeUs = elapsedUs(start);
         frame.frameRate = settings.frameRate;
