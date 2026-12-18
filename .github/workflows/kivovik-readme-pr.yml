@@ -1,0 +1,148 @@
+name: Kivovik README PR
+on:
+  push:
+    branches: [dot/kivovik-readme-dispatch]
+    paths: [.github/kivovik-readme-request.json]
+permissions: {}
+concurrency:
+  group: kivovik-readme-pr
+  cancel-in-progress: false
+jobs:
+  readme-pr:
+    if: github.repository == 'QyQj/Kivovik' && github.actor == 'QyQj' && github.ref == 'refs/heads/dot/kivovik-readme-dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - id: bot
+        name: Mint the repository-scoped token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          app-id: '6285948'
+          private-key: ${{ secrets.KIVOVIK_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Validate request and publish signed documentation PR
+        env:
+          APP_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_SLUG: ${{ steps.bot.outputs.app-slug }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          
+          REPO = 'QyQj/Kivovik'
+          BOT = 'kivovik-codex[bot]'
+          REQUEST_PATH = '.github/kivovik-readme-request.json'
+          token = os.environ['APP_TOKEN']
+          sha_pattern = re.compile(r'[0-9a-f]{40}')
+          
+          def api(path, obj=None, optional=False):
+              req = urllib.request.Request('https://api.github.com' + path,
+                  data=None if obj is None else json.dumps(obj).encode('utf-8'),
+                  headers={'Authorization': 'Bearer ' + token,
+                           'Accept': 'application/vnd.github+json',
+                           'Content-Type': 'application/json',
+                           'User-Agent': 'kivovik-readme-bridge',
+                           'X-GitHub-Api-Version': '2022-11-28'})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as e:
+                  if optional and e.code == 404:
+                      return None
+                  raise RuntimeError('GitHub API request failed: HTTP ' + str(e.code)) from None
+          
+          prefix = '/repos/' + REPO
+          def file_at(path, ref):
+              meta = api(prefix + '/contents/' + path + '?ref=' + ref)
+              if meta['type'] != 'file' or meta['encoding'] != 'base64':
+                  raise ValueError('Expected regular base64 file')
+              return base64.b64decode(meta['content'])
+          
+          def head(ref, optional=False):
+              meta = api(prefix + '/git/ref/heads/' + urllib.parse.quote(ref, safe='/'), optional=optional)
+              return None if meta is None else meta['object']['sha']
+          
+          def check_base():
+              if head('main') != base:
+                  raise ValueError('Stale main: regenerate documentation against current main')
+          
+          if os.environ['APP_SLUG'] != 'kivovik-codex':
+              raise ValueError('Unexpected GitHub App')
+          job_head = os.environ['GITHUB_SHA']
+          if not sha_pattern.fullmatch(job_head):
+              raise ValueError('Invalid workflow SHA')
+          request_data = file_at(REQUEST_PATH, job_head)
+          if len(request_data) > 160_000:
+              raise ValueError('Request is too large')
+          doc = json.loads(request_data)
+          if set(doc) != {'mode', 'base', 'readme_b64'} or doc['mode'] not in ('check', 'publish'):
+              raise ValueError('Invalid request schema')
+          base = doc['base']
+          if not sha_pattern.fullmatch(base):
+              raise ValueError('Invalid base SHA')
+          check_base()
+          old = file_at('README.md', base)
+          new = base64.b64decode(doc['readme_b64'], validate=True)
+          new.decode('utf-8')
+          if not new.strip() or b'\0' in new or len(new) > 100_000:
+              raise ValueError('Invalid README payload')
+          if doc['mode'] == 'check':
+              if old != new:
+                  raise ValueError('Dry run must contain the unmodified README')
+              print('Dry run passed: app token and payload verified; no branch or PR created.')
+              raise SystemExit(0)
+          if new == old:
+              print('No README change; no PR created.')
+              raise SystemExit(0)
+          
+          digest = hashlib.sha256(base.encode('ascii') + b'\0' + new).hexdigest()[:20]
+          branch = 'bot/kivovik-readme-' + digest
+          query = urllib.parse.urlencode({'state':'all','head':'QyQj:' + branch,'base':'main'})
+          oid = head(branch, optional=True)
+          if oid is None:
+              check_base()
+              api(prefix + '/git/refs', {'ref': 'refs/heads/' + branch, 'sha': base})
+              oid = base
+          if oid == base:
+              query_gql = ('mutation($input: CreateCommitOnBranchInput!) { '
+                  'createCommitOnBranch(input:$input) { commit { oid } } }')
+              result = api('/graphql', {'query': query_gql, 'variables': {'input': {
+                  'branch': {'repositoryNameWithOwner': REPO, 'branchName': branch},
+                  'message': {'headline': 'docs: sync README with main'},
+                  'expectedHeadOid': base,
+                  'fileChanges': {'additions': [{'path': 'README.md', 'contents': doc['readme_b64']}]}}}})
+              if result.get('errors'):
+                  raise RuntimeError('GitHub rejected signed commit creation')
+              oid = result['data']['createCommitOnBranch']['commit']['oid']
+          commit = api(prefix + '/commits/' + oid)
+          if (commit.get('author') or {}).get('login') != BOT or not commit['commit']['verification']['verified']:
+              raise ValueError('Commit is not a Verified bot commit')
+          if [p['sha'] for p in commit['parents']] != [base]:
+              raise ValueError('Unexpected base of bot commit')
+          if [(f['filename'], f['status']) for f in commit['files']] != [('README.md', 'modified')]:
+              raise ValueError('Unexpected files in bot commit')
+          if file_at('README.md', oid) != new or head(branch) != oid:
+              raise ValueError('Unexpected branch content')
+          for pr in api(prefix + '/pulls?' + query):
+              if pr['user']['login'] == BOT and pr['head']['sha'] == oid:
+                  print('Existing bot PR (' + pr['state'] + '): ' + pr['html_url'])
+                  raise SystemExit(0)
+              raise ValueError('Unexpected PR already exists for the branch')
+          check_base()
+          pr = api(prefix + '/pulls', {
+              'title': 'docs: sync README with main', 'head': branch, 'base': 'main',
+              'body': 'README-only update after the nightly review of public main at ' + base +
+                      '. This change does not modify project code. Please review before merging.',
+              'draft': False, 'maintainer_can_modify': False})
+          if pr['user']['login'] != BOT or pr['head']['sha'] != oid or pr['base']['ref'] != 'main':
+              raise ValueError('PR was created but could not be verified')
+          print('Created Verified bot PR: ' + pr['html_url'])
+          PY
