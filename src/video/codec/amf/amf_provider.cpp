@@ -43,7 +43,7 @@ public:
     std::unique_ptr<VideoEncoderBackend> create(const EncoderConfig& config) override
     {
         auto* device = static_cast<ID3D11Device*>(config.nativeD3d11Device);
-        if (!device || config.adapterVendorId != vendorId() || !supports(config.codec)) return {};
+        if (!device || config.nativeHevc444 || config.adapterVendorId != vendorId() || !supports(config.codec)) return {};
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
         Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
         DXGI_ADAPTER_DESC desc{};

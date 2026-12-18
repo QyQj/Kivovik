@@ -50,7 +50,7 @@ public:
         const auto terminateOnFailure = qScopeGuard([&] { if (!ready_) encoder_->Terminate(); });
         set(AMF_VIDEO_ENCODER_USAGE, amf_int64(AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY));
         set(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, amf_int64(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR));
-        set(AMF_VIDEO_ENCODER_FRAMERATE, AMFConstructRate(config.frameRate, 1));
+        set(AMF_VIDEO_ENCODER_FRAMERATE, AMFConstructRate(config.pictureRate(), 1));
         set(AMF_VIDEO_ENCODER_B_PIC_PATTERN, amf_int64(0));
         // FFmpeg can drop POC type 2 pictures when frame_num 0 is missing across a wrap.
         set(AMF_VIDEO_ENCODER_LOWLATENCY_MODE, false);
@@ -62,9 +62,9 @@ public:
         set(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC, amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
         set(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, amf_int64(AMF_COLOR_PRIMARIES_BT709));
         infiniteGop_ = trySet(AMF_VIDEO_ENCODER_IDR_PERIOD, 0);
-        if (!infiniteGop_) set(AMF_VIDEO_ENCODER_IDR_PERIOD, amf_int64(65535));
+        if (!infiniteGop_) setFallbackIdrPeriod();
         // AMF's ULL preset enables intra refresh, which conflicts with user-controlled LTR.
-        const bool ltr = trySet(AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT, 0)
+        const bool ltr = !config.pairedChroma && trySet(AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT, 0)
             && trySet(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, 3)
             && trySet(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES, 2)
             && trySet(AMF_VIDEO_ENCODER_LTR_MODE, AMF_VIDEO_ENCODER_LTR_MODE_KEEP_UNUSED);
@@ -83,11 +83,11 @@ public:
                 && read(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES) == 2
                 && read(AMF_VIDEO_ENCODER_LTR_MODE) == AMF_VIDEO_ENCODER_LTR_MODE_KEEP_UNUSED ? 2 : 0),
             .supportsLiveBitrate = true, .reportsFrameQp = true};
-        if (roi) allocateRoi();
+        if (roi && !config.pairedChroma) allocateRoi();
         waitsForOutput_ &= read(AMF_VIDEO_ENCODER_QUERY_TIMEOUT) == 2;
         if (infiniteGop_ && read(AMF_VIDEO_ENCODER_IDR_PERIOD) != 0) {
             infiniteGop_ = false;
-            set(AMF_VIDEO_ENCODER_IDR_PERIOD, amf_int64(65535));
+            setFallbackIdrPeriod();
         }
         qInfo("AMF H.264 properties: IDR period=%lld, query timeout=%lld (wait=%d), LTR slots=%u, ROI slots=%u",
             read(AMF_VIDEO_ENCODER_IDR_PERIOD), read(AMF_VIDEO_ENCODER_QUERY_TIMEOUT), waitsForOutput_,
@@ -115,7 +115,7 @@ public:
         const bool markLtr = !forceIdr && params.refMode == ReferenceMode::MarkLtr && params.ltrSlot < caps_.maxLtrFrames;
         amf::AMFSurfacePtr surface;
         checkAmf(context_->CreateSurfaceFromDX11Native(input.gpuD3d11Nv12Texture, &surface, nullptr), L"Wrap NV12 texture");
-        surface->SetPts(sequence_ * AMF_SECOND / config_.frameRate);
+        surface->SetPts(sequence_ * AMF_SECOND / config_.pictureRate());
         const auto surfaceStats = surface->SetProperty(AMF_VIDEO_ENCODER_STATISTICS_FEEDBACK, true);
         const bool roiAttached = attachRoi(*surface, params.roiBlocks);
         if (forceIdr) {
@@ -153,8 +153,8 @@ public:
             throw std::runtime_error("AMF did not produce the required complete H.264 access unit");
         if (idr && !forceIdr && infiniteGop_) {
             infiniteGop_ = false;
-            set(AMF_VIDEO_ENCODER_IDR_PERIOD, amf_int64(65535));
-            qWarning("AMF emitted a periodic IDR with IDR_PERIOD=0; requested period 65535");
+            setFallbackIdrPeriod();
+            qWarning("AMF emitted a periodic IDR with IDR_PERIOD=0");
         }
         const auto returnedLtrSlot = pictureProperty(*packet, AMF_VIDEO_ENCODER_OUTPUT_MARKED_LTR_INDEX, -1);
         const auto markedSlot = returnedLtrSlot >= 0 && returnedLtrSlot < caps_.maxLtrFrames ? returnedLtrSlot
@@ -209,6 +209,12 @@ private:
         return encoder_->SetProperty(property, value) == AMF_OK && read(property) == value;
     }
 
+    void setFallbackIdrPeriod()
+    {
+        // An even period keeps a periodic refresh on the main picture.
+        set(AMF_VIDEO_ENCODER_IDR_PERIOD, amf_int64(config_.pairedChroma ? 65534 : 65535));
+    }
+
     void setAccessUnitLimit(amf_int64 limit)
     {
         if (!trySet(AMF_VIDEO_ENCODER_MAX_AU_SIZE, limit))
@@ -224,10 +230,10 @@ private:
         const amf_int64 bitrate = changed ? requested : bitrate_;
         const amf_int64 vbv = params.vbvBufferBits ? params.vbvBufferBits : config_.vbvBufferBits;
         const amf_int64 limit = params.maxPFrameBits ? params.maxPFrameBits
-            : std::min(bitrate / 8, 5 * bitrate / (2 * config_.frameRate));
+            : std::min(bitrate / 8, 5 * bitrate / (2 * config_.pictureRate()));
         set(AMF_VIDEO_ENCODER_TARGET_BITRATE, bitrate);
         set(AMF_VIDEO_ENCODER_PEAK_BITRATE, bitrate);
-        set(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv ? vbv : std::max(3 * bitrate / config_.frameRate, bitrate / 16));
+        set(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv ? vbv : std::max(3 * bitrate / config_.pictureRate(), bitrate / 16));
         setAccessUnitLimit(limit);
         set(AMF_VIDEO_ENCODER_MIN_QP, amf_int64(params.minQp));
         if (read(AMF_VIDEO_ENCODER_TARGET_BITRATE) != bitrate || read(AMF_VIDEO_ENCODER_MIN_QP) != params.minQp)

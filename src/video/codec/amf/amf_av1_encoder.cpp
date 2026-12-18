@@ -17,7 +17,7 @@ namespace kivovik::native_amf {
 class AmfAv1Encoder final : public VideoEncoderBackend {
 public:
     AmfAv1Encoder(amf::AMFFactory& factory, std::shared_ptr<amf::AMFContext> context, const EncoderConfig& config)
-        : context_(std::move(context)), frameRate_(config.frameRate)
+        : context_(std::move(context)), frameRate_(config.pictureRate())
     {
         checkAmf(factory.CreateComponent(context_.get(), AMFVideoEncoder_AV1, &encoder_), L"Create AV1 encoder");
         const auto terminateOnFailure = qScopeGuard([&] { if (!ready_) encoder_->Terminate(); });

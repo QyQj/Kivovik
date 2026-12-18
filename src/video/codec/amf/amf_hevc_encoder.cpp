@@ -17,7 +17,7 @@ namespace kivovik::native_amf {
 class AmfHevcEncoder final : public VideoEncoderBackend {
 public:
     AmfHevcEncoder(amf::AMFFactory& factory, std::shared_ptr<amf::AMFContext> context, const EncoderConfig& config)
-        : context_(std::move(context)), frameRate_(config.frameRate)
+        : context_(std::move(context)), frameRate_(config.pictureRate())
     {
         checkAmf(factory.CreateComponent(context_.get(), AMFVideoEncoder_HEVC, &encoder_), L"Create HEVC encoder");
         const auto terminateOnFailure = qScopeGuard([&] { if (!ready_) encoder_->Terminate(); });
@@ -29,7 +29,7 @@ public:
         set(AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, false);
         set(AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, true);
         set(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, amf_int64(0));
-        set(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, amf_int64(65535));
+        set(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, amf_int64(config.pairedChroma ? 65534 : 65535));
         set(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE,
             amf_int64(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE_IDR_ALIGNED));
         set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, amf_int64(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));

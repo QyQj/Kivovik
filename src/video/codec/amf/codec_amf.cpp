@@ -114,11 +114,16 @@ void wrapAmfInput(AVFrame& frame, const EncoderSurface& texture,
 class AmfH264Encoder {
 public:
     AmfH264Encoder(ID3D11Device& device, int width, int height, VideoSettings settings)
-        : width(width), height(height), requestedFrameRate(settings.frameRate), frameBudgetRate(settings.frameRate)
+        : width(width), height(height), requestedFrameRate(settings.frameRate),
+          picturesPerFrame(settings.chroma444 ? 2 : 1)
     {
         if (!validVideoSize(width, height) || !validVideoSettings(settings, minEncoderBitrate)
-            || settings.codec != VideoCodec::h264 || settings.chroma444)
+            || settings.codec != VideoCodec::h264)
             throw std::invalid_argument("Invalid native AMF H.264 encoder configuration");
+        const int textureWidth = settings.chroma444 ? chroma444Dimension(width) : width;
+        const int textureHeight = settings.chroma444 ? chroma444Dimension(height) : height;
+        texturePixels = textureWidth * textureHeight;
+        frameBudgetRate = requestedFrameRate * picturesPerFrame;
         auto* factory = amfFactory();
         if (!factory) throw std::runtime_error("AMD AMF runtime unavailable");
         checkAmf(factory->CreateContext(&context), "Create AMF context");
@@ -129,13 +134,14 @@ public:
         updateBitrate(settings.bitrate);
         set(AMF_VIDEO_ENCODER_ENFORCE_HRD, true);
         // Large IDRs can exceed the AMF access-unit target at low rates.
-        if (std::uint64_t(width) * height > std::uint64_t(amfH264AccessUnitBits(settings.bitrate)) * 8) {
+        if (std::uint64_t(texturePixels) > std::uint64_t(amfH264AccessUnitBits(settings.bitrate)) * 8) {
             set(AMF_VIDEO_ENCODER_MIN_QP, amf_int64(48));
             minQp = 48;
         }
-        set(AMF_VIDEO_ENCODER_FRAMERATE, AMFConstructRate(requestedFrameRate, 1));
+        set(AMF_VIDEO_ENCODER_FRAMERATE, AMFConstructRate(frameBudgetRate, 1));
         set(AMF_VIDEO_ENCODER_B_PIC_PATTERN, amf_int64(0));
-        set(AMF_VIDEO_ENCODER_IDR_PERIOD, amf_int64(65535));
+        // Keep periodic IDRs on a main picture even in long AVC444v2 sessions.
+        set(AMF_VIDEO_ENCODER_IDR_PERIOD, amf_int64(settings.chroma444 ? 65534 : 65535));
         set(AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
         set(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE, amf_int64(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
         set(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC, amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
@@ -145,7 +151,7 @@ public:
         waitsForOutput = encoder->GetCaps(&caps) == AMF_OK && caps
             && caps->GetProperty(AMF_VIDEO_ENCODER_CAP_QUERY_TIMEOUT_SUPPORT, &supportsOutputWait) == AMF_OK
             && supportsOutputWait && encoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, amf_int64(2)) == AMF_OK;
-        checkAmf(encoder->Init(amf::AMF_SURFACE_NV12, width, height), "Start AMF CBR encoder");
+        checkAmf(encoder->Init(amf::AMF_SURFACE_NV12, textureWidth, textureHeight), "Start AMF CBR encoder");
     }
 
     ~AmfH264Encoder()
@@ -157,7 +163,7 @@ public:
 
     void updateBitrate(unsigned bitrate)
     {
-        const bool lowBitsPerPixel = amfH264LowBitsPerPixel(bitrate, frameBudgetRate, width * height);
+        const bool lowBitsPerPixel = amfH264LowBitsPerPixel(bitrate, frameBudgetRate, texturePixels);
         const std::array<std::pair<const wchar_t*, amf_int64>, 4> properties{{
             {AMF_VIDEO_ENCODER_TARGET_BITRATE, bitrate},
             {AMF_VIDEO_ENCODER_PEAK_BITRATE, bitrate},
@@ -174,7 +180,7 @@ public:
     }
 
     std::optional<EncodedVideoFrame> encode(ID3D11Texture2D& texture,
-        std::optional<std::span<const VideoRectangle>> roi, bool refresh, VideoCaptureRate rate)
+        std::optional<std::span<const VideoRectangle>> roi, bool refresh, const VideoCaptureRate& rate)
     {
         using namespace std::chrono_literals;
         const auto start = std::chrono::steady_clock::now();
@@ -189,9 +195,11 @@ public:
             checkAmf(input->SetProperty(AMF_VIDEO_ENCODER_ROI_DATA, importance.GetPtr()), "Set AMF block importance");
         }
         const bool first = sequence == 0;
-        const int captureFrameRate = !first && rate.frameRate > 0 ? rate.frameRate : requestedFrameRate;
-        if (!first) {
-            updateFrameBudget(captureFrameRate);
+        const int captureFrameRate = sequence >= picturesPerFrame && rate.frameRate > 0 ? rate.frameRate : requestedFrameRate;
+        const int pictureRate = captureFrameRate * picturesPerFrame;
+        // Apply a rate change once, before either picture of the desktop frame is submitted.
+        if (!first && sequence % picturesPerFrame == 0) {
+            updateFrameBudget(pictureRate);
             updateMinQp(rate.minQp);
         }
         if (first || refresh) {
@@ -201,7 +209,7 @@ public:
         }
         checkAmf(encoder->SubmitInput(input), "Submit frame to AMF");
         ++sequence;
-        nextPts += AMF_SECOND / captureFrameRate;
+        nextPts += AMF_SECOND / pictureRate;
         amf::AMFDataPtr output;
         for (;;) {
             const auto result = encoder->QueryOutput(&output);
@@ -220,7 +228,11 @@ public:
             throw std::runtime_error("AMF reordered the low-delay stream");
         if (first && !hasIndependentH264Picture(payload))
             throw std::runtime_error("AMF did not start with an independent frame");
-        if (refresh && !hasIndependentH264Picture(payload)) return {};
+        if (refresh && !hasIndependentH264Picture(payload)) {
+            // A consumed main picture without its partner invalidates the AVC444v2 reference chain.
+            if (picturesPerFrame == 2) throw std::runtime_error("AMF missed the AVC444v2 refresh");
+            return {};
+        }
         EncodedVideoFrame frame{width, height, {payload.begin(), payload.end()},
             refresh || pictureType == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR, VideoEncoder::hardware};
         frame.encodeTimeUs = static_cast<std::uint32_t>(std::max<std::int64_t>(1,
@@ -235,8 +247,8 @@ public:
     }
 
 private:
-    const int width, height, requestedFrameRate;
-    int frameBudgetRate, minQp = 0;
+    const int width, height, requestedFrameRate, picturesPerFrame;
+    int texturePixels, frameBudgetRate, minQp = 0;
     unsigned targetBitrate = 0;
     bool canChangeFrameBudget = true, canChangeMinQp = true, statisticsFeedback = true;
     bool waitsForOutput = false;
