@@ -23,6 +23,14 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
         settings.preference = EncoderPreference::software;
     const auto hardware = availableHardwareVideoDecoders();
     controller.setDecoderCapabilities(availableVideoDecoders(), hardware);
+    Microsoft::WRL::ComPtr<ID3D11Device> displayDevice;
+    const auto openDisplay = [&] {
+        if (displayDevice) return;
+        require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+            D3D11_SDK_VERSION, &displayDevice, nullptr, nullptr)), "Create the D3D11 display device for refresh");
+    };
+    if (settings.chroma444) openDisplay();
     controller.connect({"127.0.0.1", port}, host.deviceId(), settings, !refreshSettings.has_value());
     const auto start = std::chrono::steady_clock::now();
     std::vector<EncodedVideoFrame> frames;
@@ -39,6 +47,24 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
         if (auto frame = controller.takeDesktopFrame(); frame && !frame->bytes.empty()) {
             if (stalledHardware) require(frame->encoder == VideoEncoder::software, "Use software after a hardware timeout");
             if (refreshSettings) {
+                if (settings.chroma444 && frames.empty()) {
+                    const auto& caps = controller.status().videoCapabilities;
+                    require(caps.has_value(), "Receive the negotiated capabilities before the first frame");
+                    settings.selectChromaPath(*caps);
+                    require(frame->chroma444 && frame->nativeHevc444 == settings.nativeHevc444,
+                            "Negotiate the requested 4:4:4 path before capture");
+                    const auto image = VideoDecoder(displayDevice.Get()).decode(*frame);
+                    require(image && image->hardwareDecoded, "Decode the first loopback 4:4:4 frame in hardware");
+                    controller.confirmVideoChroma(frame->codec, true, frame->nativeHevc444);
+                    const auto deadline = std::chrono::steady_clock::now() + 2s;
+                    while (controller.status().videoSettingsPending && std::chrono::steady_clock::now() < deadline) {
+                        QCoreApplication::processEvents();
+                        controller.update();
+                        std::this_thread::sleep_for(1ms);
+                    }
+                    require(controller.status().videoSettings == settings, "Commit the presented 4:4:4 mode");
+                    std::cout << (frame->nativeHevc444 ? "Native" : "Paired") << " 4:4:4 startup confirmed.\n";
+                }
                 const auto& active = controller.status().videoSettings;
                 require(frame->codec == settings.codec && active.codec == settings.codec && active.roiEnabled == settings.roiEnabled && active.capture == settings.capture
                     && active.frameRate == settings.frameRate && frame->frameRate == settings.frameRate
@@ -48,12 +74,14 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
                     refreshSent = std::chrono::steady_clock::now();
                     controller.invalidateVideoDecoder();
                 } else {
-                    require(!frame->streamStart, "Recover in the same stream");
+                    if (!settings.chroma444) require(!frame->streamStart, "Recover in the same stream");
                     // A prediction can already be queued when the controller requests a refresh.
                     if (!frame->keyFrame) continue;
                     const auto recoveryMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - refreshSent).count();
-                    require(VideoDecoder{}.decode(*frame).has_value(), "Decode the loopback recovery frame independently");
+                    require(frame->chroma444 == settings.chroma444 && frame->nativeHevc444 == settings.nativeHevc444
+                        && VideoDecoder(displayDevice.Get()).decode(*frame).has_value(),
+                        "Decode the loopback recovery frame independently");
                     const char* backend = settings.codec == VideoCodec::av1
                         ? (frame->encoder == VideoEncoder::hardware ? "Hardware AV1" : "libaom")
                         : settings.codec == VideoCodec::hevc
@@ -91,28 +119,24 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
         std::this_thread::sleep_for(1ms);
     }
     require(frames.size() == (refreshSettings ? 2 : 3), "Receive the expected desktop frames before the startup deadline");
-    Microsoft::WRL::ComPtr<ID3D11Device> displayDevice;
     const bool hardwareDecode = refreshSettings ? settings.preference == EncoderPreference::hardware
         : settings.preference != EncoderPreference::software && (hardware.codecs & codecBit(frames.front().codec));
-    if (hardwareDecode) {
-        require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-            D3D11_SDK_VERSION, &displayDevice, nullptr, nullptr)), "Create the D3D11 display device for refresh");
-    }
+    if (hardwareDecode) openDisplay();
     VideoDecoder decoder(displayDevice.Get());
     for (const auto& frame : frames) {
         const auto image = decoder.decode(frame);
         require(image && image->width == frame.width && image->height == frame.height,
                 "Decode each received frame at the negotiated desktop size");
-        require(hardwareDecode ? image->hardwareDecoded && image->d3d11RgbaTexture : bool(image->pixels),
+        require(hardwareDecode ? image->hardwareDecoded && image->d3d11RgbaTexture && !image->pixels : bool(image->pixels),
                 "Keep output on the selected decode path across the refresh");
     }
-    if (settings.codec != VideoCodec::h264 && hardwareDecode) {
+    if (hardwareDecode && (settings.chroma444 || settings.codec != VideoCodec::h264)) {
         auto next = settings;
         const auto switchTo = [&](VideoCodec codec, EncoderPreference preference, int fps, bool retry = false) {
             next.codec = codec;
             next.preference = preference;
             next.frameRate = fps;
+            next.selectChromaPath(*controller.status().videoCapabilities);
             controller.requestVideoSettings(next, retry);
             require(controller.status().videoSettingsPending, "Send the requested video settings");
             const auto deadline = std::chrono::steady_clock::now() + 6s;
@@ -124,8 +148,11 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
                 if (auto frame = controller.takeDesktopFrame(); frame && frame->streamStart && frame->codec == codec
                     && frame->frameRate == fps && frame->encoder == expected) {
                     const auto image = decoder.decode(*frame);
-                    require(frame->keyFrame && image && image->hardwareDecoded && image->d3d11RgbaTexture,
+                    require(frame->keyFrame && image && image->hardwareDecoded && frame->chroma444 == next.chroma444
+                        && frame->nativeHevc444 == next.nativeHevc444
+                        && image->d3d11RgbaTexture && !image->pixels,
                         "Start each new stream with a usable key frame on the existing D3D11 display device");
+                    controller.confirmVideoChroma(frame->codec, frame->chroma444, frame->nativeHevc444);
                     decoded = true;
                 }
                 if (decoded && !controller.status().videoSettingsPending && controller.status().videoSettings == next) return;
@@ -134,14 +161,27 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
             throw std::runtime_error(std::format("Video switch failed: codec {}, mode {}, {} FPS, retry {}",
                 int(codec), int(preference), fps, retry));
         };
+        if (settings.chroma444) {
+            const auto formats = controller.status().videoCapabilities->chroma444Codecs();
+            for (auto codec : videoCodecs)
+                if (codec != settings.codec && (formats & codecBit(codec))) switchTo(codec, EncoderPreference::hardware, 60);
+            next.chroma444 = false;
+            switchTo(settings.codec, EncoderPreference::automatic, 60);
+            std::cout << "Loopback 4:4:4 codec changes and return to 4:2:0 passed.\n";
+            controller.disconnect();
+            return;
+        }
         if (settings.codec == VideoCodec::av1) switchTo(VideoCodec::hevc, EncoderPreference::automatic, 60);
         switchTo(VideoCodec::h264, EncoderPreference::automatic, 90);
+        switchTo(VideoCodec::h264, EncoderPreference::software, 90);
+        switchTo(VideoCodec::h264, EncoderPreference::automatic, 90);
+        switchTo(VideoCodec::h264, EncoderPreference::automatic, 90, true);
         switchTo(settings.codec, EncoderPreference::automatic, 120);
         switchTo(settings.codec, EncoderPreference::software, 60);
         switchTo(settings.codec, EncoderPreference::automatic, 60);
         switchTo(settings.codec, EncoderPreference::automatic, 60, true);
         std::cout << (settings.codec == VideoCodec::av1 ? "Loopback AV1/HEVC/AVC" : "Loopback HEVC/AVC")
-                  << ", 60/90/120 FPS, software/AMF and hardware retry passed.\n";
+                  << ", 60/90/120 FPS, software/hardware switching and hardware retry passed.\n";
     }
     if (settings.roiEnabled) {
         auto next = settings;

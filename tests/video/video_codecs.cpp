@@ -48,6 +48,39 @@ void checkNeutralText(bool softwareOnly)
             require(unit && unit->keyFrame == (i == 0), "Only the first image may be a keyframe in a continuous stream");
         }
     }
+    {
+        constexpr auto codec = VideoCodec::hevc;
+        constexpr int w = 256, h = 144;
+        std::vector<std::uint32_t> stripes(w * h);
+        for (int i = 0; i < w * h; ++i) stripes[i] = i % 2 ? 0xffdc1840u : 0xff2040dcu;
+        SoftwareVideoEncoder native(w, h, {.codec = codec, .preference = EncoderPreference::hardware,
+                                           .chroma444 = true, .nativeHevc444 = true});
+        auto reader = makeSoftwareDecoder(codec);
+        FrameMeta meta{.encodedWidth = w, .encodedHeight = h, .isKeyFrame = true, .codec = codec, .native444 = true};
+        for (int i = 0; i < 3; ++i) {
+            const auto unit = native.encode(stripes, i == 2);
+            require(unit && unit->codec == codec && unit->chroma444 && !unit->chromaSubframes()
+                    && unit->keyFrame == (i != 1), "Encode one full-color picture including an independent refresh");
+            if (i == 2) reader = makeSoftwareDecoder(codec);
+            meta.isKeyFrame = unit->keyFrame;
+            require(reader->decodePacket(unit->bytes, meta), "Decode native HEVC with the reference decoder");
+            const auto image = reader->presentLatest(w, h);
+            require(image.pixels && image.width == w && image.height == h, "Decode a native 4:4:4 picture");
+            const auto pixel = &image.pixels[w * (h / 2) + w / 2];
+            require((pixel[0] & 255) > 160 && ((pixel[1] >> 16) & 255) > 160,
+                    "Preserve alternating red and blue columns without chroma subsampling");
+            if (i == 2) {
+                auto sent = *unit;
+                sent.encoder = VideoEncoder::hardware;
+                bool rejected = false;
+                try { VideoDecoder{}.decode(sent); } catch (const std::runtime_error&) { rejected = true; }
+                require(rejected, "Do not substitute a CPU decoder for native HEVC 4:4:4");
+            }
+        }
+        auto wrong = SoftwareVideoEncoder(w, h, {.codec = codec}).encode(stripes);
+        require(wrong.has_value(), "Generate a subsampled reference");
+        require(!reader->decodePacket(wrong->bytes, meta), "Never report 4:2:0 output as native 4:4:4");
+    }
     if (softwareOnly) return;
     VideoDecoder decoder;
     const auto frame = decoder.decode(*packet);
@@ -107,6 +140,70 @@ void checkDisplayTextures(const EncodedVideoFrame& red, const EncodedVideoFrame&
     checkCorners(*second, false);
 }
 
+static void checkHardwarePipeline(ID3D11Device& device, VideoCodec codec, bool paired, bool native)
+{
+    constexpr DisplayResolution source{640, 360}, smaller{480, 270};
+    CapturePipeline pipeline({.encoder = {.frameRate = paired ? 90 : 60, .bitrateBps = 6'000'000, .codec = codec,
+        .preference = EncoderPreference::hardware, .pairedChroma = paired, .nativeHevc444 = native},
+        .allowDynamicResolution = true, .enableAutoDrs = paired});
+    VideoDecoder decoder(&device);
+    std::int64_t frameId = 0;
+    const auto check = [&](DisplayResolution size, unsigned bps, bool start, bool key) {
+        const auto frame = pipeline.waitFrame(4s);
+        require(frame && frame->result.isHardware && frame->result.isKeyFrame == key && frame->streamStart == start
+            && frame->result.appliedBitrateBps == bps && frame->sourceSize == source && frame->encodedSize == size,
+            "Apply the native GPU rate, resolution and keyframe request");
+        const auto bytes = frame->payload();
+        EncodedVideoFrame compressed{size.width, size.height, {bytes.begin(), bytes.end()}, key,
+            VideoEncoder::hardware, start, codec};
+        compressed.timing.number = ++frameId;
+        compressed.sourceWidth = source.width;
+        compressed.sourceHeight = source.height;
+        compressed.chroma444 = paired || native;
+        compressed.nativeHevc444 = native;
+        if (paired)
+            require(compressed.chromaSubframes() && !frame->result.roiAttached && frame->result.markedLtrSlot == -1,
+                "Deliver both subframes together without ROI or LTR");
+        if (paired && frame->result.maxAuBytes)
+            require(!key && frame->result.maxAuBytes == 2 * (5 * bps / (2 * 180) / 8),
+                "Report the combined AMF P-picture limit at 180 pictures per second");
+        const auto decoded = decoder.decode(compressed);
+        require(decoded && decoded->hardwareDecoded && decoded->d3d11RgbaTexture && !decoded->pixels
+            && decoded->width == size.width && decoded->height == size.height,
+            "Decode each hardware pipeline transition into GPU video memory");
+    };
+    pipeline.submitBgra(source, std::vector<std::uint32_t>(source.width * source.height, 0xff3388cc));
+    check(source, 6'000'000, true, true);
+    pipeline.setEncoderRate(4'000'000, 0);
+    pipeline.submitBgra(source, std::vector<std::uint32_t>(source.width * source.height, 0xff3388bb));
+    check(source, 4'000'000, false, false);
+    pipeline.requestRecovery({});
+    check(source, 4'000'000, false, true);
+    if (!paired) {
+        pipeline.setEncodedSize(smaller);
+        check(smaller, 4'000'000, true, true);
+        pipeline.setEncodedSize({});
+        check(source, 4'000'000, true, true);
+        return;
+    }
+
+    // At 640x360 and 90 desktop FPS this gives 0.019 bits per pixel, below the DRS threshold.
+    constexpr unsigned motionBps = 400'000;
+    pipeline.setEncoderRate(motionBps, 0);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!pipeline.stats().drsTier && std::chrono::steady_clock::now() < deadline) {
+        const auto next = std::chrono::steady_clock::now() + 11ms;
+        const auto color = frameId % 2 ? 0xff101010u : 0xffeeeeeeu;
+        pipeline.submitBgra(source, std::vector<std::uint32_t>(source.width * source.height, color));
+        check(source, motionBps, false, false);
+        std::this_thread::sleep_until(next);
+    }
+    require(pipeline.stats().drsTier == 1, "Lower the paired desktop resolution under sustained motion");
+    check(smaller, motionBps, true, true);
+    check(source, motionBps, true, true);
+    std::cout << "Paired hardware auto DRS: 640x360 -> 480x270 -> 640x360, both transitions decoded.\n";
+}
+
 bool checkHardwareDesktop(bool chroma444, VideoCodec codec, bool switchToDxgi, bool exerciseMotion)
 {
     using Microsoft::WRL::ComPtr;
@@ -116,17 +213,32 @@ bool checkHardwareDesktop(bool chroma444, VideoCodec codec, bool switchToDxgi, b
             "Create the D3D11 display device");
     DesktopVideo desktop;
     VideoSettings settings;
-    settings.preference = EncoderPreference::hardware;
     settings.codec = codec;
     if (QCoreApplication::arguments().contains("--roi-desktop")) {
         settings.roiEnabled = true;
     }
-    settings.chroma444 = chroma444;
-    if (codec != VideoCodec::h264) {
-        std::string error;
-        const auto capabilities = desktop.capabilities(error);
-        if (!error.empty()) throw std::runtime_error(error);
-        if (!(capabilities.hardwareCodecs & availableVideoDecoders() & codecBit(codec))) return false;
+    std::string capabilityError;
+    auto capabilities = desktop.capabilities(capabilityError);
+    if (!capabilityError.empty()) throw std::runtime_error(capabilityError);
+    if (!(capabilities.hardwareCodecs & availableVideoDecoders() & codecBit(codec))) return false;
+    if (chroma444) {
+        const auto decoders = availableHardwareVideoDecoders();
+        capabilities.nativeHevc444 = capabilities.nativeHevc444 && decoders.nativeHevc444;
+        capabilities.paired444Codecs &= decoders.paired444Codecs;
+        if (!(capabilities.chroma444Codecs() & codecBit(codec))) return false;
+    }
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    require(SUCCEEDED(device.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter))
+        && SUCCEEDED(adapter->GetDesc(&desc)), "Identify the hardware pipeline adapter");
+    const bool managedGpu = desc.VendorId == 0x1002 || desc.VendorId == 0x10de || desc.VendorId == 0x8086;
+    if (managedGpu) {
+        checkHardwarePipeline(*device.Get(), codec, false, false);
+        if (chroma444 && (capabilities.paired444Codecs & codecBit(codec)))
+            checkHardwarePipeline(*device.Get(), codec, true, false);
+        if (chroma444 && codec == VideoCodec::hevc && capabilities.nativeHevc444)
+            checkHardwarePipeline(*device.Get(), codec, false, true);
     }
     if (exerciseMotion) settings.localCursor = true;
     HWND change = nullptr;
@@ -147,14 +259,30 @@ bool checkHardwareDesktop(bool chroma444, VideoCodec codec, bool switchToDxgi, b
             if (!error.empty()) throw std::runtime_error(error);
             if (frame && !frame->bytes.empty()) {
                 require(frame->encoder == VideoEncoder::hardware, "Encode the desktop texture with hardware");
-                require(frame->chroma444 == settings.chroma444 && frame->codec == codec, "Keep the requested codec and chroma mode");
+                require(frame->chroma444 == settings.chroma444 && frame->nativeHevc444 == settings.nativeHevc444
+                        && frame->codec == codec, "Keep the requested codec and chroma mode");
+                if (managedGpu && settings.chroma444) {
+                    require(frame->pipelineTiming && desktop.pipelineStats(), "Use CapturePipeline for hardware 4:4:4");
+                    if (desc.VendorId == 0x1002 && codec == VideoCodec::h264) {
+                        const auto pair = frame->chromaSubframes();
+                        require(pair && frame->amfH264 && frame->amfH264->frameBudgetRate == 2 * settings.frameRate
+                            && frame->amfH264->targetBitrate == settings.bitrate
+                            && frame->amfH264->outputBytes == (*pair)[0].size() + (*pair)[1].size(),
+                            "Apply the AMF picture rate and a single bitrate to the desktop pair");
+                    }
+                }
                 frame->timing.number = ++number;
                 return *std::move(frame);
             }
         }
         throw std::runtime_error("No desktop frame from the hardware encoder");
     };
+    const auto complete = [&](const DecodedVideoFrame& image) {
+        return image.hardwareDecoded && image.d3d11RgbaTexture && !image.pixels;
+    };
     const auto hasVisiblePixels = [&](const DecodedVideoFrame& image) {
+        if (image.pixels) return std::ranges::any_of(std::span(image.pixels.get(), image.width * image.height),
+            [](auto pixel) { return (pixel & 0x00F0F0F0u) != 0; });
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = 9;
         desc.Height = desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
@@ -184,27 +312,30 @@ bool checkHardwareDesktop(bool chroma444, VideoCodec codec, bool switchToDxgi, b
     std::shared_ptr<void> retainedTexture;
     bool visibleWgcDesktop = false;
     const auto check = [&](bool mode, std::optional<bool> expectStreamStart = true) {
+        settings.preference = codec == VideoCodec::h264 && !mode && !settings.roiEnabled
+            ? EncoderPreference::automatic : EncoderPreference::hardware;
         settings.chroma444 = mode;
+        settings.selectChromaPath(capabilities);
         desktop.setSettings(settings);
         const auto first = receive();
         if (expectStreamStart)
             require(first.streamStart == *expectStreamStart, "Mark only an actual encoder change as a new stream");
         require(!first.streamStart || first.keyFrame, "Start a new hardware stream on a keyframe");
         const auto image = decoder.decode(first);
-        require(image && image->hardwareDecoded && image->d3d11RgbaTexture && !image->pixels,
-                "Decode the desktop frame to a native display texture on the GPU");
+        require(image && complete(*image), "Decode the desktop frame through the selected chroma path");
         if (switchToDxgi) {
             if (settings.capture == CaptureBackend::wgc) visibleWgcDesktop = hasVisiblePixels(*image);
             else if (visibleWgcDesktop) require(hasVisiblePixels(*image), "DXGI must start with desktop pixels, not a pointer-only frame");
         }
-        require(image->d3d11RgbaTexture != retainedTexture, "Keep the previous display texture alive during a switch");
+        if (image->d3d11RgbaTexture)
+            require(image->d3d11RgbaTexture != retainedTexture, "Keep the previous display texture alive during a switch");
         retainedTexture = image->d3d11RgbaTexture;
         desktop.restartEncoder();
         bool recovered = false;
         for (int i = 0; i < 5 && !recovered; ++i) {
             const auto frame = receive();
             const auto next = decoder.decode(frame);
-            recovered = frame.keyFrame && next && next->hardwareDecoded && next->d3d11RgbaTexture;
+            recovered = frame.keyFrame && next && complete(*next);
         }
         require(recovered, "Recover the hardware stream on a keyframe");
         if (exerciseMotion) {
@@ -232,8 +363,10 @@ bool checkHardwareDesktop(bool chroma444, VideoCodec codec, bool switchToDxgi, b
         settings.capture = CaptureBackend::dxgi;
         check(chroma444, std::nullopt);
         if (!exerciseMotion) {
+            // The pipeline owns the capture source and encoder together. Compatibility capture only reopens the source.
+            const bool restartsEncoder = desktop.pipelineStats().has_value();
             settings.localCursor = true;
-            check(chroma444, false);
+            check(chroma444, restartsEncoder);
         }
         settings.capture = CaptureBackend::wgc;
         check(chroma444, std::nullopt);

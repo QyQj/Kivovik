@@ -7,9 +7,31 @@ module kivovik.video;
 import std;
 import :d3d11_encoder;
 import :dirty_roi;
+import :ffmpeg_encoder;
+import :gpu_chroma444;
 
 namespace {
 using Microsoft::WRL::ComPtr;
+
+static_assert([] {
+    using namespace kivovik;
+    for (const auto codec : videoCodecs) {
+        const VideoSettings automatic{.codec = codec};
+        const VideoSettings software{.codec = codec, .preference = EncoderPreference::software};
+        const VideoSettings full{.codec = codec, .preference = EncoderPreference::hardware, .chroma444 = true};
+        for (const auto vendor : {0x1002, 0x10de, 0x8086}) {
+            const auto path = hardwarePath(vendor);
+            if (!useCapturePipeline(automatic, path) || !useCapturePipeline(software, path)
+                || !useCapturePipeline(full, path)) return false;
+        }
+        if (useCapturePipeline(automatic, hardwarePath(0xffff)) || useCapturePipeline(full, hardwarePath(0xffff)))
+            return false;
+    }
+    const VideoSettings native{.codec = VideoCodec::hevc, .preference = EncoderPreference::hardware,
+        .chroma444 = true, .nativeHevc444 = true};
+    return !useCapturePipeline(native, hardwarePath(0x1002)) && useCapturePipeline(native, hardwarePath(0x10de))
+        && useCapturePipeline(native, hardwarePath(0x8086));
+}(), "Use the shared pipeline for registered GPUs and restrict native HEVC 4:4:4 to NVIDIA and Intel");
 
 void requireGpu(bool success, std::string_view message)
 {
@@ -157,9 +179,9 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec)
     ComPtr<ID3D11DeviceContext> context;
     requireGpu(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
-        &device, nullptr, &context)), "Create the GPU for the AVC444v2 image comparison");
+        &device, nullptr, &context)), "Create the GPU for the paired 4:4:4 image comparison");
     ComPtr<ID3D11Multithread> lock;
-    requireGpu(SUCCEEDED(context.As(&lock)), "Read the AVC444v2 test device context lock");
+    requireGpu(SUCCEEDED(context.As(&lock)), "Read the paired 4:4:4 test device context lock");
     lock->SetMultithreadProtected(TRUE);
 
     std::vector<std::uint32_t> pixels(width * height);
@@ -222,25 +244,115 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec)
         context->Unmap(staging.Get(), 0);
         return std::pair{maximumError, double(totalError) / (width * height * 3)};
     };
+    if (codec == VideoCodec::hevc) {
+        GpuChroma444 gpu(*device.Get());
+        // Use padded surfaces and alternating chroma even on machines with neither CUDA nor QSV.
+        D3D11_TEXTURE2D_DESC ayuvDesc = desc;
+        UINT support = 0;
+        const bool hasAyuv = SUCCEEDED(device->CheckFormatSupport(DXGI_FORMAT_AYUV, &support))
+            && (support & D3D11_FORMAT_SUPPORT_TEXTURE2D) && (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW);
+        // AYUV exposes the very same R8G8B8A8 V/U/Y/A shader view. Test it even on non-QSV adapters.
+        ayuvDesc.Format = hasAyuv ? DXGI_FORMAT_AYUV : DXGI_FORMAT_R8G8B8A8_UNORM;
+        ayuvDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | (hasAyuv ? D3D11_BIND_RENDER_TARGET : D3D11_BIND_SHADER_RESOURCE);
+        ComPtr<ID3D11Texture2D> ayuv;
+        requireGpu(SUCCEEDED(device->CreateTexture2D(&ayuvDesc, nullptr, &ayuv)), "Allocate AYUV test texture");
+        gpu.packAyuv(*desktop.Get(), *ayuv.Get());
+        const auto packed = hasAyuv ? gpu.presentAyuv(*ayuv.Get(), 0, width, height)
+                                    : gpu.presentVuyx(*ayuv.Get(), width, height);
+        requireGpu(packed && compare(packed).first <= 3, "Preserve every BGRA column through GPU AYUV");
+
+        constexpr UINT pitch = (width + 255) & ~255;
+        constexpr UINT plane = pitch * height;
+        std::vector<std::uint8_t> yuv(3 * plane);
+        for (UINT y = 0; y < height; ++y) {
+            for (UINT x = 0; x < width; ++x) {
+                const auto rgb = pixels[y * width + x];
+                const double r = ((rgb >> 16) & 255) / 255., g = ((rgb >> 8) & 255) / 255., b = (rgb & 255) / 255.;
+                const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                const auto i = y * pitch + x;
+                yuv[i] = static_cast<std::uint8_t>(std::lround(16 + 219 * luma));
+                yuv[plane + i] = static_cast<std::uint8_t>(std::lround(128 + 224 * (b - luma) / 1.8556));
+                yuv[2 * plane + i] = static_cast<std::uint8_t>(std::lround(128 + 224 * (r - luma) / 1.5748));
+            }
+        }
+        D3D11_BUFFER_DESC bufferDesc{};
+        bufferDesc.ByteWidth = 3 * plane;
+        bufferDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA planes{yuv.data()};
+        ComPtr<ID3D11Buffer> buffer;
+        requireGpu(SUCCEEDED(device->CreateBuffer(&bufferDesc, &planes, &buffer)), "Allocate pitched YUV444P test buffer");
+        const auto planar = gpu.presentPlanes(*buffer.Get(), width, height);
+        requireGpu(planar && planar != packed && compare(planar).first <= 3, "Display pitched YUV444P on the GPU");
+
+        VideoSettings reference{.codec = VideoCodec::hevc, .preference = EncoderPreference::hardware,
+                                .chroma444 = true, .nativeHevc444 = true};
+        const auto full = SoftwareVideoEncoder(width, height, reference).encode(pixels);
+        const auto sub = SoftwareVideoEncoder(width, height, {.codec = VideoCodec::hevc}).encode(pixels);
+        requireGpu(full && sub && hevcHasFullChroma(full->bytesWithoutFiller()) && !hevcHasFullChroma(sub->bytesWithoutFiller()),
+                   "Identify HEVC 4:4:4 from the bitstream without decoding to CPU pixels");
+        if (availableHardwareVideoDecoders().nativeHevc444) {
+            auto sample = *full;
+            sample.encoder = VideoEncoder::hardware;
+            const auto image = VideoDecoder(device.Get()).decode(sample);
+            requireGpu(image && image->hardwareDecoded && !image->pixels && image->d3d11RgbaTexture
+                       && compare(image->d3d11RgbaTexture).second < 18,
+                       "Decode native HEVC into a full-color D3D11 texture on the display adapter");
+            std::cout << "Native HEVC GPU decoder color check passed.\n";
+        }
+        std::cout << "Native 4:4:4 GPU " << (hasAyuv ? "AYUV" : "V/U/Y/A shader layout (AYUV unavailable)")
+                  << ", pitched YUV444P and HEVC format checks passed.\n";
+    }
     const auto [maximumError, meanError] = compare(combined);
-    requireGpu(maximumError <= 6, std::format("Compare all AVC444v2 test pixels with the RGB source (maximum error {})", maximumError));
+    requireGpu(maximumError <= 6, std::format("Compare all paired 4:4:4 test pixels with the RGB source (maximum error {})", maximumError));
 
     VideoSettings settings;
     settings.preference = EncoderPreference::hardware;
     settings.chroma444 = true;
     settings.codec = codec;
     settings.bitrate = 20'000'000;
+    const bool amd = adapterVendor(*device.Get()) == 0x1002;
+    if (amd) settings.frameRate = 90;
     HardwareVideoEncoder encoder(*device.Get(), width, height, settings);
+    requireGpu(!encoder.encode({surfaces[0], {}}), "Reject a missing auxiliary texture before submitting the main picture");
     auto frame = encoder.encode(surfaces);
-    requireGpu(frame && frame->chroma444 && frame->keyFrame && frame->codec == codec, "Encode the generated AVC444v2 image as a complete keyframe");
+    requireGpu(frame && frame->chroma444 && frame->keyFrame && frame->codec == codec, "Encode the generated paired 4:4:4 image as a complete keyframe");
+    requireGpu(frame->width == width && frame->height == height && frame->frameRate == settings.frameRate
+        && frame->chromaSubframes(), "Preserve the unpadded desktop dimensions and frame rate for each complete pair");
+    if (amd && codec == VideoCodec::h264) {
+        const auto pair = *frame->chromaSubframes();
+        requireGpu(frame->amfH264 && frame->amfH264->frameBudgetRate == 2 * settings.frameRate
+            && frame->amfH264->targetBitrate == settings.bitrate
+            && frame->amfH264->outputBytes >= pair[0].size() + pair[1].size(),
+            "Encode and account for both paired 4:4:4 pictures using one native AMF bitrate");
+    }
     VideoDecoder decoder(device.Get());
     const auto decoded = decoder.decode(*frame);
     requireGpu(decoded && decoded->hardwareDecoded && decoded->d3d11RgbaTexture, "Decode both generated video access units on the GPU");
     const auto [lossyMaximum, lossyMean] = compare(decoded->d3d11RgbaTexture);
-    requireGpu(lossyMean < 18, std::format("Preserve AVC444v2 colors through hardware encoding (mean RGB error {:.2f})", lossyMean));
+    requireGpu(lossyMean < 18, std::format("Preserve paired 4:4:4 colors through hardware encoding (mean RGB error {:.2f})", lossyMean));
     for (int i = 0; i <= 10 * settings.frameRate; ++i) {
         const auto next = encoder.encode(surfaces);
-        requireGpu(next && !next->keyFrame, "Keep a continuous hardware stream free of periodic keyframes");
+        requireGpu(next && !next->keyFrame && next->chromaSubframes(), "Keep a continuous hardware stream free of periodic keyframes");
+    }
+    if (hardwarePath(adapterVendor(*device.Get())) != HardwarePath::compatibility) {
+        constexpr unsigned bitrate = 12'000'000;
+        requireGpu(encoder.tryUpdateBitrate(bitrate), "Change the paired 4:4:4 bitrate in place");
+        const auto next = encoder.encode(surfaces, {}, false, {.frameRate = 60});
+        requireGpu(next && !next->keyFrame && next->frameRate == settings.frameRate && next->chromaSubframes()
+            && (!amd || codec != VideoCodec::h264 || (next->amfH264 && next->amfH264->targetBitrate == bitrate
+                && next->amfH264->frameBudgetRate == 120)),
+            "Budget both hardware pictures at the capture rate without restarting the stream");
+        requireGpu(encoder.supportsIndependentRefresh(), "Allow an in-place paired 4:4:4 refresh");
+        const auto refresh = encoder.encode(surfaces, {}, true);
+        requireGpu(refresh && refresh->keyFrame && refresh->chromaSubframes()
+            && (!amd || codec != VideoCodec::h264 || (refresh->amfH264 && refresh->amfH264->frameBudgetRate == 2 * settings.frameRate)),
+            "Start a complete paired 4:4:4 pair with an independent main picture");
+        const auto recovered = VideoDecoder(device.Get()).decode(*refresh);
+        requireGpu(recovered && recovered->hardwareDecoded && recovered->d3d11RgbaTexture
+            && compare(recovered->d3d11RgbaTexture).second < 18,
+            "Reconstruct both paired 4:4:4 pictures after losing prior references");
+        std::cout << "Native hardware paired 4:4:4: " << settings.frameRate << " FPS, mean RGB error " << lossyMean
+                  << ", live bitrate change and independent refresh passed.\n";
     }
 }
 

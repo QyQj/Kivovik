@@ -333,12 +333,17 @@ int main(int argc, char** argv)
         if (softwareOnly) checkPresentationQueue();
         if (app.arguments().contains("--startup-desktop")) {
             const bool av1 = app.arguments().contains("--av1");
-            if (av1 || app.arguments().contains("--hevc")) {
-                const bool stalled = app.arguments().contains("--stall-hardware");
-                checkDesktopStartup(stalled, VideoSettings{.bitrate = 8'000'000, .codec = av1 ? VideoCodec::av1 : VideoCodec::hevc,
+            const bool hevc = app.arguments().contains("--hevc");
+            const bool stalled = app.arguments().contains("--stall-hardware");
+            const bool fullChroma = !softwareOnly && !stalled && app.arguments().contains("--444");
+            if (av1 || hevc || fullChroma) {
+                const auto codec = av1 ? VideoCodec::av1 : hevc ? VideoCodec::hevc : VideoCodec::h264;
+                checkDesktopStartup(stalled, VideoSettings{.bitrate = 8'000'000, .codec = codec,
                     .preference = (softwareOnly || stalled) ? EncoderPreference::software : EncoderPreference::hardware,
-                    .localCursor = true, .frameRate = 60, .capture = stalled ? CaptureBackend::wgc : CaptureBackend::dxgi});
-            } else if (app.arguments().contains("--stall-hardware")) {
+                    .localCursor = true, .frameRate = 60,
+                    .chroma444 = fullChroma,
+                    .capture = stalled ? CaptureBackend::wgc : CaptureBackend::dxgi});
+            } else if (stalled) {
                 checkDesktopStartup(true, VideoSettings{.bitrate = 2'000'000,
                     .preference = EncoderPreference::software, .localCursor = true, .frameRate = 30});
             } else {
@@ -361,8 +366,10 @@ int main(int argc, char** argv)
             const bool chroma444 = app.arguments().contains("--444");
             const auto codec = app.arguments().contains("--hevc") ? VideoCodec::hevc
                 : app.arguments().contains("--av1") ? VideoCodec::av1 : VideoCodec::h264;
-            if (chroma444) checkChromaGpu(codec);
-            else checkNv12ChromaGpu();
+            if (chroma444) {
+                checkChromaGpu(codec);
+                checkChromaSession();
+            } else checkNv12ChromaGpu();
             const bool verified = checkHardwareDesktop(chroma444, codec, app.arguments().contains("--dxgi"),
                                                         app.arguments().contains("--capture-motion"));
             std::cout << (verified ? "Hardware desktop capture, decode and keyframe checks passed.\n"
