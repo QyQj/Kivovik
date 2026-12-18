@@ -21,6 +21,7 @@ target_sources(kivovik_core
         capture/wgc_pipeline_source.cpp
 
         codec/encoding_session.cpp
+        codec/native/paired_encoder.cpp
         codec/frame_payload.cpp
         codec/h264_au_tracker.cpp
         codec/amf/amf_output.cpp

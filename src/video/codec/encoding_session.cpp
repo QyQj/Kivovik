@@ -4,6 +4,8 @@ module;
 module kivovik.video:encoding_session;
 
 import kivovik.video;
+import :d3d11_encoder;
+import :paired_encoder;
 import std;
 
 namespace kivovik {
@@ -38,7 +40,14 @@ class EncodingSession {
         while (nextCandidate_ < candidates_.size()) {
             auto* provider = candidates_[nextCandidate_++];
             try {
-                backend_ = provider->create(config_);
+                auto request = config_;
+                if (request.pairedChroma) {
+                    request.width = chroma444Dimension(request.width);
+                    request.height = chroma444Dimension(request.height);
+                }
+                backend_ = provider->create(request);
+                if (backend_ && request.pairedChroma)
+                    backend_ = std::make_unique<PairedEncoder>(std::move(backend_), request);
             } catch (const std::runtime_error& error) {
                 qWarning("Hardware encoder startup failed: %s", error.what());
             }

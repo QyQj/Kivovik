@@ -242,9 +242,9 @@ void checkSoftwareCodec(VideoCodec codec)
     std::vector<std::uint32_t> source(pixels, 0xff808080);
     const auto h264 = avc.encode(source);
     require(h264 && decoder.decode(*h264) && decoder.decode(first), "Isolate independent codec reference chains");
-    require(!validVideoSettings({.codec = codec, .preference = EncoderPreference::hardware, .chroma444 = true})
+    require(validVideoSettings({.codec = codec, .preference = EncoderPreference::hardware, .chroma444 = true})
         && !validVideoSettings({.codec = codec, .preference = EncoderPreference::hardware, .roiEnabled = true}),
-        "Reject AVC444 and AMF H.264 ROI for other codecs");
+        "Allow 4:4:4 while keeping AMF ROI specific to H.264");
     if (codec == VideoCodec::av1) {
         for (const auto& bytes : std::vector<std::vector<unsigned>>{
                  {0x0a, 0x80}, {0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},

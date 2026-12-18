@@ -6,7 +6,7 @@ export namespace kivovik {
 enum class VideoCodec : std::uint8_t;
 enum class EncoderPreference : std::uint8_t;
 
-enum class EncoderInputMemory : std::uint8_t { GpuD3d11Nv12 = 0, CpuNv12 = 1 };
+enum class EncoderInputMemory : std::uint8_t { GpuD3d11Nv12 = 0, CpuNv12 = 1, GpuD3d11Rgb = 2 };
 
 struct EncoderBackendCaps {
     EncoderInputMemory inputMemory = EncoderInputMemory::GpuD3d11Nv12;
@@ -58,6 +58,11 @@ struct EncoderConfig {
     EncoderPreference preference{};
     std::uint32_t adapterVendorId = 0;
     void* nativeD3d11Device = nullptr; // Borrowed during provider creation.
+    bool pairedChroma = false;
+    bool nativeHevc444 = false;
+
+    // Paired pictures share one bitrate and one reference chain.
+    constexpr int pictureRate() const { return pairedChroma ? 2 * frameRate : frameRate; }
 };
 
 struct CpuNv12View {
@@ -76,6 +81,7 @@ struct CpuNv12View {
 struct EncodeFrameInput {
     CpuNv12View cpuNv12;
     void* gpuD3d11Nv12Texture = nullptr;
+    void* gpuD3d11RgbTexture = nullptr;
 };
 
 class VideoEncoderBackend {

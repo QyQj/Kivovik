@@ -123,20 +123,33 @@ bool hasIndependentH264Picture(std::span<const std::byte> bytes)
     }
 }
 
+bool independentPicture(VideoCodec codec, std::span<const std::byte> bytes)
+{
+    if (codec == VideoCodec::av1) return hasIndependentAv1Picture(bytes);
+    if (codec == VideoCodec::hevc) return hasIndependentHevcPicture(bytes);
+    return hasIndependentH264Picture(bytes);
+}
+
+void writeChromaSizes(std::span<std::byte> bytes, std::size_t mainSize, std::size_t auxSize)
+{
+    std::size_t offset = 0;
+    for (const auto size : {mainSize, auxSize}) {
+        for (const int shift : {24, 16, 8, 0}) bytes[offset++] = std::byte((size >> shift) & 0xff);
+    }
+}
+
 std::vector<std::byte> packChromaSubframes(std::span<const std::byte> mainBytes, std::span<const std::byte> auxBytes)
 {
-    std::vector<std::byte> pair;
+    std::vector<std::byte> pair(chromaSubframeHeaderBytes);
     pair.reserve(chromaSubframeHeaderBytes + mainBytes.size() + auxBytes.size());
-    for (const auto size : {mainBytes.size(), auxBytes.size()}) {
-        for (const int shift : {24, 16, 8, 0}) pair.push_back(std::byte((size >> shift) & 0xff));
-    }
+    writeChromaSizes(pair, mainBytes.size(), auxBytes.size());
     pair.append_range(mainBytes);
     pair.append_range(auxBytes);
     return pair;
 }
 std::span<const std::byte> EncodedVideoFrame::bytesWithoutFiller() const
 {
-    if (chroma444) return bytes;
+    if (pairedChroma()) return bytes;
     if (codec == VideoCodec::av1) return av1Payload(bytes);
     return withoutTrailingAnnexBFiller(bytes, codec == VideoCodec::hevc);
 }
@@ -144,7 +157,7 @@ std::span<const std::byte> EncodedVideoFrame::bytesWithoutFiller() const
 std::optional<std::array<std::span<const std::byte>, 2>> EncodedVideoFrame::chromaSubframes() const
 {
     constexpr auto header = chromaSubframeHeaderBytes;
-    if (bytes.size() <= header || bytes.size() > maxDesktopFrameBytes) return {};
+    if (!pairedChroma() || bytes.size() <= header || bytes.size() > maxDesktopFrameBytes) return {};
     const auto size = [this](int offset) {
         std::uint32_t result = 0;
         for (int i = 0; i < 4; ++i) result = (result << 8) | std::to_integer<unsigned>(bytes[offset + i]);

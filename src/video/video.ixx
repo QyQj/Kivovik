@@ -72,12 +72,14 @@ struct VideoSettings {
     CaptureBackend capture = CaptureBackend::wgc;
     bool roiEnabled = false;
 
+    bool nativeHevc444 = false;
     bool operator==(const VideoSettings&) const = default;
 };
 
 constexpr bool encoderFormatChanged(VideoSettings current, VideoSettings next)
 {
-    return current.frameRate != next.frameRate || current.codec != next.codec || current.chroma444 != next.chroma444;
+    return current.frameRate != next.frameRate || current.codec != next.codec || current.chroma444 != next.chroma444
+        || current.nativeHevc444 != next.nativeHevc444;
 }
 
 constexpr bool encoderParametersChanged(VideoSettings current, VideoSettings next)
@@ -93,7 +95,8 @@ constexpr bool validVideoSettings(VideoSettings settings, unsigned minimumBitrat
         && settings.capture <= CaptureBackend::dxgi
         && (!settings.roiEnabled || (settings.codec == VideoCodec::h264
             && settings.preference == EncoderPreference::hardware && !settings.chroma444))
-        && (!settings.chroma444 || (settings.codec == VideoCodec::h264 && settings.preference == EncoderPreference::hardware));
+        && (!settings.chroma444 || settings.preference == EncoderPreference::hardware)
+        && (!settings.nativeHevc444 || (settings.chroma444 && settings.codec == VideoCodec::hevc));
 }
 
 constexpr bool validVideoSize(int width, int height)
@@ -289,6 +292,8 @@ struct EncodedVideoFrame {
     int sourceWidth = 0, sourceHeight = 0;
     bool drsAtLowestTier = false;
 
+    bool nativeHevc444 = false;
+    bool pairedChroma() const { return chroma444 && !nativeHevc444; }
     std::span<const std::byte> bytesWithoutFiller() const;
     std::optional<std::array<std::span<const std::byte>, 2>> chromaSubframes() const;
 };
