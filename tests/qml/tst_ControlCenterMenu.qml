@@ -22,6 +22,7 @@ Item {
         property var requests: []
         property var videoOptions: ({})
         function release() { releases++ }
+        function changeVideoChroma(value) { requests = [["chroma", value]]; videoSettingsPending = true }
         function changeVideoCodec(value) { requests = [["codec", value]]; videoSettingsPending = true }
         function changeVideoEncoder(value) { requests = [["encoder", value]]; videoSettingsPending = true }
         function changeVideoFrameRate(value) { requests = [["fps", value]]; videoSettingsPending = true }
@@ -76,6 +77,32 @@ Item {
         function test_codecAndEncoderPreference_data() {
             return [{tag: "HEVC", label: "H.265 (HEVC)", codec: 1},
                     {tag: "AV1", label: "AV1", codec: 2}]
+        }
+        function test_chromaSelection_data() {
+            return test_codecAndEncoderPreference_data()
+        }
+        function test_chromaSelection(data) {
+            testBridge.videoOptions = Object.assign({}, testBridge.videoOptions, {
+                codec: data.codec, codecs: [{label: data.label, value: data.codec, hardware: true, software: true}]
+            })
+            const menu = openMenu()
+            const quality = qualityMenu(menu)
+            const index = quality.count - 2
+            const chroma = quality.menuAt(index)
+            verify(!!chroma, "Object exists")
+            mouseClick(quality.itemAt(index))
+            tryCompare(chroma, "opened", true)
+            tryCompare(chroma.itemAt(1), "text", qsTr("4:4:4"))
+            mouseClick(chroma.itemAt(1))
+            tryCompare(testBridge, "requests", [["chroma", true]])
+            tryCompare(chroma.itemAt(1), "enabled", false)
+            testBridge.videoOptions = Object.assign({}, testBridge.videoOptions, {chroma444: true})
+            testBridge.videoSettingsPending = false
+            tryCompare(chroma.itemAt(1), "checked", true)
+            mouseClick(chroma.itemAt(0))
+            tryCompare(testBridge, "requests", [["chroma", false]])
+            clickOutside(menu)
+            tryCompare(testBridge, "releases", 1)
         }
         function test_codecAndEncoderPreference(data) {
             testBridge.videoOptions = Object.assign({}, testBridge.videoOptions, {

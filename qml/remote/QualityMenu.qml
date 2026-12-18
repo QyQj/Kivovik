@@ -79,7 +79,7 @@ ControlMenu {
     MenuSeparator {}
     SelectionMenu {
         title: qsTr("色度采样")
-        options: [{label: qsTr("4:2:0"), value: false}, {label: qsTr("4:4:4（H.264 硬件）"), value: true}]
+        options: [{label: qsTr("4:2:0"), value: false}, {label: qsTr("4:4:4"), value: true}]
         selectedValue: root.options.chroma444
         available: root.available && root.options.canSelectChroma444
         onChosen: option => root.bridge.changeVideoChroma(option.value)

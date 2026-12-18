@@ -382,7 +382,7 @@ public:
             settings = preferredEncoderSettings(settings);
         }
         if (chroma444) {
-            settings.codec = VideoCodec::h264;
+            settings.roiEnabled = false;
             settings.preference = EncoderPreference::hardware;
         }
         requestVideoSettings(settings);
@@ -390,7 +390,7 @@ public:
 
     Q_INVOKABLE void changeVideoCodec(int codec)
     {
-        if (!controlling() || view.videoSettingsPending || !view.videoCapabilities || view.videoSettings.chroma444
+        if (!controlling() || view.videoSettingsPending || !view.videoCapabilities
             || codec < -1 || codec > std::to_underlying(VideoCodec::av1)) return;
         auto settings = view.videoSettings;
         const auto change = codec == -1 ? VideoPreferenceChange::automaticCodec : VideoPreferenceChange::codec;
@@ -488,6 +488,7 @@ private:
     void requestVideoSettings(VideoSettings settings, VideoPreferenceChange change = VideoPreferenceChange::settings)
     {
         if (view.videoSettingsPending) return;
+        if (view.videoCapabilities) settings.selectChromaPath(*view.videoCapabilities);
         if (settings.roiEnabled && !validVideoSettings(settings)) settings.roiEnabled = false;
         const auto before = view.videoSettings;
         view = session.call([settings](Session& current) { current.requestVideoSettings(settings); });

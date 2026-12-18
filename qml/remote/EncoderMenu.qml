@@ -16,7 +16,7 @@ ControlMenu {
             ...root.options.codecs
         ]
         selectedValue: root.options.automaticCodec ? -1 : root.options.codec
-        available: !root.bridge.videoSettingsPending && !root.options.chroma444
+        available: !root.bridge.videoSettingsPending
         onChosen: option => root.bridge.changeVideoCodec(option.value)
     }
     SelectionMenu {
