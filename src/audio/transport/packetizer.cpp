@@ -19,17 +19,26 @@ public:
 
     unsigned delaySamples() const { return encoder_.delaySamples(); }
 
-    // The device always supplies 5 ms slices. A local gap invalidates both the
-    // unfinished codec input and the FEC group, so the caller opens a new epoch.
     bool push(const Frame& frame, unsigned requested, auto&& send)
     {
-        if (frame.firstSample != next_ || requested > format_.maxParity) return false;
+        if (requested > format_.maxParity || frame.firstSample < next_
+            || frame.firstSample - next_ > groupSamples || frame.firstSample % samplesPerChannel) return false;
+        // Pad at most one lost capture group. Keep the Opus and parity positions
+        // aligned without replaying stale PCM or reporting local loss as network loss.
+        while (next_ < frame.firstSample) encode(Frame{next_}, requested, send);
+        encode(frame, requested, send);
+        return true;
+    }
+
+private:
+    void encode(const Frame& frame, unsigned requested, auto& send)
+    {
         next_ += samplesPerChannel;
         const auto offset = unsigned(frame.firstSample % groupSamples);
         if (!offset) parity_ = static_cast<std::uint8_t>(requested);
         if (format_.samples == 2 * samplesPerChannel && !first_) {
             first_ = frame;
-            return true;
+            return;
         }
         const auto i = offset / format_.samples;
         data_[i] = first_ ? encoder_.encode(*first_, &frame) : encoder_.encode(frame);
@@ -39,7 +48,7 @@ public:
             .frameId = std::uint32_t(frame.firstSample - offset), .shardIndex = std::uint16_t(i),
             .dataShards = std::uint16_t(format_.data)};
         send(header, data_[i].payload());
-        if (!parity_ || i + 1 < format_.data) return true;
+        if (!parity_ || i + 1 < format_.data) return;
 
         std::array<std::span<const std::byte>, 4> originals;
         std::array<Packet, 2> checks;
@@ -53,7 +62,6 @@ public:
             header.shardIndex = std::uint16_t(format_.data + j);
             send(header, outputs[j]);
         }
-        return true;
     }
 };
 }

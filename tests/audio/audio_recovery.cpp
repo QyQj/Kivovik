@@ -134,6 +134,28 @@ void checkStartupOutage()
         && !receiver.report().plcMs, "Skip expired groups beyond the initial jitter buffer");
 }
 
+void checkCaptureGap(Quality quality)
+{
+    Packetizer sender(quality);
+    Playout receiver(quality, true);
+    const auto send = [&](auto header, auto bytes) {
+        expect(receiver.insert({header, 0, bytes}), "Keep consistent group positions across a local gap");
+    };
+    for (unsigned i = 0; i < 12; ++i) {
+        if (i >= 3 && i < 7) continue;
+        expect(sender.push(Frame{i * samplesPerChannel}, 1, send), "Bridge a short gap across groups");
+    }
+    Frame out;
+    for (unsigned i = 0; i < 12; ++i)
+        expect(receiver.take(out) == Playout::Result::decoded && out.firstSample == i * samplesPerChannel,
+               "Keep the sample clock without invoking network loss recovery");
+    expect(!receiver.report().missing && !receiver.report().plcMs && receiver.report().parityPackets == 3,
+           "Finish parity for every group including the gap");
+    expect(!sender.push(Frame{11 * samplesPerChannel}, 1, send), "Reject a backwards capture clock");
+    expect(!sender.push(Frame{12 * samplesPerChannel + 1}, 1, send), "Reject partial capture blocks");
+    expect(!sender.push(Frame{17 * samplesPerChannel}, 1, send), "Restart instead of sending a long silence burst");
+}
+
 void checkGroupChangeAndWrap()
 {
     constexpr auto base = (std::uint64_t{1} << 32) / 960 * 960;
@@ -151,7 +173,6 @@ void checkGroupChangeAndWrap()
         expect(receiver.take(f) == Playout::Result::decoded && f.firstSample == base + i * 240,
                "Advance once across timestamp wrap");
     }
-    expect(!sender.push(Frame{14 * 240}, 1, [](auto, auto) {}), "A local gap must not become network loss");
 }
 }
 
@@ -168,6 +189,7 @@ extern "C" void checkAudioRecovery() noexcept(false)
     checkGroup(Quality::smooth, 1, 1);
     checkGroup(Quality::smooth, 1, 2);
     checkGroup(Quality::smooth, 1, 1, true);
+    for (auto q : {Quality::smooth, Quality::standard, Quality::high}) checkCaptureGap(q);
     checkLiveEdge();
     checkStartupOutage();
     checkGroupChangeAndWrap();
