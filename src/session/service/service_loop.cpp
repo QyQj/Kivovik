@@ -92,7 +92,8 @@ public:
     {
         std::lock_guard lock(updateMutex);
         notificationQueued = false;
-        return {latest.status, std::exchange(latest.frame, {}), latest.captureError, latest.videoEncoder};
+        return {latest.status, std::exchange(latest.frame, {}), latest.captureError, latest.videoEncoder,
+                std::exchange(latest.clipboard, {})};
     }
 
     void publish(bool initial = false)
@@ -112,6 +113,10 @@ public:
             std::lock_guard lock(updateMutex);
             if (!initial && !frame && status == latest.status && captureError == latest.captureError
                 && videoEncoder == latest.videoEncoder) return;
+            if (status.clipboardSession != latest.status.clipboardSession
+                || status.clipboardRevision != latest.status.clipboardRevision
+                || status.recovery != RecoveryStage::none)
+                latest.clipboard = session->takeClipboard();
             latest.status = status;
             latest.captureError = captureError;
             latest.videoEncoder = videoEncoder;

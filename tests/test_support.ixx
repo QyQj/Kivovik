@@ -22,6 +22,7 @@ void checkGameMouseMotion();
 void checkPresentationQueue();
 void checkKeyboardRoute();
 void checkRateGuidance();
+void checkClipboard();
 void checkFileTransfer();
 void checkV2WireCrypto();
 void checkV2FecPmtu();

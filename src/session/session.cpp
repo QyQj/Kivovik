@@ -49,6 +49,10 @@ void session_detail::Context::finish(std::wstring message, bool graceful)
 void session_detail::Context::closeConnection(std::wstring message, bool graceful)
 {
     peerCanReconnect = false;
+    peerClipboard = false;
+    sendingClipboard.reset();
+    receivingClipboard.reset();
+    receivedClipboard.reset();
     transfer.cancel();
     closeInput();
     if (!view.traceId.empty())
@@ -146,6 +150,10 @@ void session_detail::Context::update()
     }
     if (phase != Phase::input) return;
     updateFiles(now);
+    if (sendingClipboard) {
+        writeClipboard();
+        if (!transport) return;
+    }
     if (udpTimings) udpTimings->tick(now);
     if (!updateVideoTransport(now)) return;
     if (now - lastControlWrite >= keepAliveInterval) sendControl({{"type", "ping"}});

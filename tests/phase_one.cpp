@@ -378,6 +378,7 @@ int main(int argc, char** argv)
         }
         checkRateGuidance();
         checkSessionReconnect();
+        checkClipboard();
         checkFileTransfer();
         checkV2CodecBackends();
         checkNeutralText(softwareOnly);

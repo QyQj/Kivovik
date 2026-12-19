@@ -39,6 +39,13 @@ struct Context : QObject {
     std::string localId;
     Listener listener;
     files::Channel transfer;
+    bool peerClipboard = false;
+    std::uint64_t nextClipboardSession = 1;
+    std::optional<ClipboardContent> sendingClipboard;
+    std::size_t clipboardSent = 0;
+    std::optional<ClipboardContent> receivingClipboard;
+    std::size_t clipboardExpected = 0;
+    std::optional<ClipboardContent> receivedClipboard;
     QSslSocket* transport = nullptr;
     std::optional<UdpTimingLog> udpTimings;
     std::optional<stream::UdpGsoSender> videoSender;
@@ -153,6 +160,8 @@ struct Context : QObject {
 
     void sendControl(QJsonObject message);
     void readControl();
+    bool readClipboard();
+    void writeClipboard();
     bool handleControl(const QJsonObject& message);
     void deny(std::wstring message);
     void confirmPairing(bool matches);

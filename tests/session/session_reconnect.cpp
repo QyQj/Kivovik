@@ -53,6 +53,7 @@ void checkSessionReconnect()
     host.resolveVideoSettings(true);
     waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Apply settings");
     const auto previous = controller.status().traceId;
+    const auto clipboard = controller.status().clipboardSession;
     controller.chooseMode(MouseMode::game);
     capture(controller, host);
     controller.sendInput({InputKind::keyDown, 0x1e});
@@ -63,6 +64,8 @@ void checkSessionReconnect()
     }, "Wait after three seconds and release held input");
     require(controller.status().recoverySeconds >= 56 && !controller.startFiles({}),
             "Preserve the original timeout budget and prevent file access while waiting");
+    require(!controller.sendClipboard(clipboard, {ClipboardFormat::text, "waiting"}),
+            "Suspend clipboard transfer while waiting for control");
     hold = false;
     downstream->write(upstream.readAll());
     waitFor(controller, host, [&] {
@@ -114,6 +117,9 @@ void checkSessionReconnect()
     controller.confirmRecoveryFrame(previous, received);
     require(controller.status().recovery == RecoveryStage::restoring, "Ignore obsolete display callbacks");
     controller.confirmRecoveryFrame(current, received);
+    require(controller.status().clipboardSession != clipboard
+            && !controller.sendClipboard(clipboard, {ClipboardFormat::text, "stale"})
+            && !host.takeClipboard(), "A previous clipboard callback cannot cross a reconnect");
     capture(controller, host);
     require(controller.status().mode == MouseMode::game, "Restore the requested mouse mode");
     host.disconnect();

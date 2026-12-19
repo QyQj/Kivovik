@@ -11,6 +11,7 @@ target_sources(kivovik_core
         service/service_loop.cpp
     PRIVATE
         session.cpp
+        control/session_clipboard.cpp
         control/session_control.cpp
         control/session_files.cpp
         control/session_input.cpp

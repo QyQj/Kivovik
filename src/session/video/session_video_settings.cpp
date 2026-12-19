@@ -343,6 +343,10 @@ void session_detail::Context::startActiveSession()
     timerPeriodActive = timeBeginPeriod(1) == TIMERR_NOERROR;
     view.state = incoming ? SessionState::hosting : SessionState::controlling;
     view.message = incoming ? L"正在共享主显示器，对端可控制键鼠并传输文件。" : L"已连接。";
+    if (peerClipboard) {
+        view.clipboardSession = nextClipboardSession++;
+        view.message += L" 正在同步剪贴板文字和图片。";
+    }
     if (!incoming) {
         desktopStarted = true;
         videoSampleStart = Clock::now();

@@ -10,6 +10,7 @@
 
 import std;
 import kivovik.app;
+import kivovik.clipboard_sync;
 import kivovik.settings;
 import kivovik.session;
 import kivovik.desktop_images;
@@ -449,6 +450,7 @@ private:
     bool trustedRefreshPending = false;
     SessionService session;
     SessionStatus view;
+    ClipboardSync clipboard{session};
     QObject* filePanel = createFilePanel(session, view, this);
     std::string hostCaptureError;
     std::optional<VideoEncoder> hostVideoEncoder;
@@ -511,6 +513,7 @@ private:
 
     void refreshStatus()
     {
+        clipboard.setSession(view);
         const auto state = view.state;
         const auto role = view.recovery == RecoveryStage::grace ? videoState
             : state == SessionState::controlling ? state : SessionState::idle;
@@ -607,6 +610,7 @@ private:
         hostCaptureError = std::move(snapshot.captureError);
         hostVideoEncoder = snapshot.videoEncoder;
         refreshStatus();
+        if (snapshot.clipboard) clipboard.receive(std::move(*snapshot.clipboard));
         if (controlling() && presentation.ready() && snapshot.frame) presentation.decodeDesktop(std::move(*snapshot.frame));
     }
 

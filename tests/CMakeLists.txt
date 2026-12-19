@@ -20,6 +20,7 @@ target_sources(kivovik_phase_one_tests
         input/game_mouse_motion.cpp
         input/keyboard_route.cpp
         session/background_host.cpp
+        session/clipboard.cpp
         session/file_transfer.cpp
         session/rate_guidance.cpp
         session/session_authorization.cpp

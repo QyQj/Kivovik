@@ -62,6 +62,17 @@ struct PresentationTiming {
 
 std::wstring streamLogDirectory();
 
+enum class ClipboardFormat : std::uint8_t { text = 1, png = 2 };
+
+struct ClipboardContent {
+    ClipboardFormat format;
+    std::string bytes;
+    std::uint64_t revision = 0;
+};
+
+inline constexpr std::size_t maxClipboardTextBytes = 1024 * 1024;
+inline constexpr std::size_t maxClipboardPngBytes = 32 * 1024 * 1024;
+
 struct SessionStatus {
     SessionState state = SessionState::idle;
     RecoveryStage recovery = RecoveryStage::none;
@@ -69,6 +80,8 @@ struct SessionStatus {
     int recoverySeconds = 0;
     CaptureState capture = CaptureState::released;
     bool listenEnabled = false;
+    std::uint64_t clipboardSession = 0;
+    std::uint64_t clipboardRevision = 0;
     std::wstring peerName;
     std::string pairingCode;
     std::wstring message;
@@ -118,6 +131,8 @@ public:
     void retryConnection();
     void confirmRecoveryFrame(std::string_view traceId, std::chrono::steady_clock::time_point receivedAt);
 
+    bool sendClipboard(std::uint64_t session, ClipboardContent content);
+    std::optional<ClipboardContent> takeClipboard();
     bool startFiles(FileRequest request);
     void pauseFiles(bool paused);
     void cancelFiles();
@@ -161,6 +176,7 @@ struct SessionSnapshot {
     std::optional<EncodedVideoFrame> frame;
     std::string captureError;
     std::optional<VideoEncoder> videoEncoder;
+    std::optional<ClipboardContent> clipboard;
 };
 
 struct ControllerProgress {

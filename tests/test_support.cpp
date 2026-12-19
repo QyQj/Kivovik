@@ -35,6 +35,9 @@ void connectAndAuthorize(Session& controller, Session& host, std::uint16_t port,
     host.sendDesktopFrame({});
     require(!host.needsDesktopFrame() && !controller.takeDesktopFrame(), "No desktop frame before authorization");
     require(!controller.startFiles({}), "Pairing alone cannot open a file channel before remote control approval");
+    require(!host.status().clipboardSession && !controller.status().clipboardSession
+            && !controller.sendClipboard(1, {ClipboardFormat::text, "unauthorized"}),
+            "No clipboard access before remote control approval");
     host.authorize(true);
     waitFor(controller, host, [&] {
         return controller.status().state == SessionState::controlling && host.status().state == SessionState::hosting;

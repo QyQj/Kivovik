@@ -12,6 +12,7 @@ target_sources(kivovik_core
 target_sources(Kivovik
     PRIVATE FILE_SET CXX_MODULES FILES
         app.ixx
+        clipboard_sync.ixx
         display/desktop_images.ixx
         display/desktop_presentation.ixx
         display/video_worker.cpp
@@ -24,6 +25,7 @@ target_sources(Kivovik
     PRIVATE
         main.cpp
         app_bridge.cpp
+        clipboard_sync.cpp
         system_tray.cpp
         display/desktop_image_provider.cpp
         display/desktop_images.cpp
