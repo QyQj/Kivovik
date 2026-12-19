@@ -205,6 +205,19 @@ public:
         syncPreferences();
         emit shortcutModeChanged();
     }
+    Q_INVOKABLE void fitRemoteWindow(QQuickWindow* window, int titleHeight)
+    {
+        auto size = presentation.sourceSize();
+        if (size.isEmpty()) {
+            auto display = view.videoSettings.display;
+            if (display == DisplayResolution{} && view.videoCapabilities)
+                display = view.videoCapabilities->display;
+            size = QSize(display.width, display.height);
+        }
+        if (size.isEmpty()) size = QSize(1120, 630);
+        WindowMode::fitToDesktop(window, size, titleHeight);
+    }
+
     Q_INVOKABLE void toggleFullScreen(QQuickWindow* window) { windowMode.toggle(window); }
     int cursorRendering() const { return view.videoSettings.localCursor ? 1 : 0; }
     QString initialAddress() const { return savedAddress; }

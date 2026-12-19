@@ -91,10 +91,19 @@ Item {
             function listRemote(path) {}
             function reset() {}
         }
+        signal desktopChanged()
+        property int fits: 0
+        property int fitTitleHeight: 0
+        function fitRemoteWindow(window, titleHeight) {
+            fits++
+            fitTitleHeight = titleHeight
+        }
         signal statusChanged()
         signal rateWarning(real targetMbps, int limitMbps)
         signal inputReleased()
         signal toggleFullScreenRequested()
+        property int moves: 0
+        function pointer(x, y) { moves++ }
         property Item titleLabel
         property Item maximizeButton
         function observeDisplay(window, area, drag, maximize) {
@@ -123,6 +132,8 @@ Item {
             bridge.controlling = false
             bridge.listening = false
             bridge.statusText = ""
+            bridge.desktopSource = ""
+            bridge.fits = 0
             bridge.recoveryStage = ""
             bridge.pairing = bridge.authorizing = bridge.gameMouse = false
             bridge.disconnects = bridge.releases = bridge.resumes = 0
@@ -167,6 +178,37 @@ Item {
             tryCompare(session, "visible", true)
             compare(notice.visible, false)
             verify(!findChild(main, "shareSystemAudio"))
+        }
+        function test_fitOnRestore() {
+            connectAs(true)
+            tryCompare(remote, "visibility", Window.Maximized)
+            tryCompare(bridge.titleLabel, "height", 40)
+            waitForRendering(bridge.titleLabel, 1000)
+            compare(bridge.fits, 0)
+            bridge.maximizeButton.clicked()
+            tryCompare(remote, "visibility", Window.Windowed)
+            tryCompare(bridge, "fits", 1)
+            compare(bridge.fitTitleHeight, 32)
+            tryCompare(bridge.titleLabel, "height", bridge.fitTitleHeight)
+
+            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
+            bridge.desktopChanged()
+            tryCompare(bridge, "fits", 2)
+            bridge.desktopChanged()
+            compare(bridge.fits, 2)
+
+            remote.showMaximized()
+            tryCompare(remote, "visibility", Window.Maximized)
+            tryCompare(bridge.titleLabel, "height", 40)
+            waitForRendering(bridge.titleLabel, 1000)
+            remote.showNormal()
+            tryCompare(bridge, "fits", 3)
+            remote.showMinimized()
+            tryCompare(remote, "visibility", Window.Minimized)
+            remote.showNormal()
+            tryCompare(remote, "visibility", Window.Windowed)
+            waitForRendering(bridge.titleLabel, 1000)
+            compare(bridge.fits, 3)
         }
         function test_remoteTitleBar() {
             connectAs(true)

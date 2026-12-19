@@ -33,6 +33,7 @@ struct DesktopPresentation::Impl : QObject {
     QQuickWindow* window() const { return remoteDisplay; }
     bool hasFrame() const { return !desktopImages.size().isEmpty(); }
     bool usesLocalCursor() const { return displayedLocalCursor; }
+    QSize sourceSize() const { return displayedSourceSize; }
     QString source() const;
     const QString& message() const { return frameMessage; }
     const QString& diagnostics() const { return diagnosticText; }
@@ -712,6 +713,7 @@ bool DesktopPresentation::ready() const { return impl->ready(); }
 QQuickWindow* DesktopPresentation::window() const { return impl->window(); }
 bool DesktopPresentation::hasFrame() const { return impl->hasFrame(); }
 bool DesktopPresentation::usesLocalCursor() const { return impl->usesLocalCursor(); }
+QSize DesktopPresentation::sourceSize() const { return impl->sourceSize(); }
 QString DesktopPresentation::source() const { return impl->source(); }
 const QString& DesktopPresentation::message() const { return impl->message(); }
 const QString& DesktopPresentation::diagnostics() const { return impl->diagnostics(); }

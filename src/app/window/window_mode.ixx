@@ -12,6 +12,27 @@ export class WindowMode {
     bool maximized = false;
 
 public:
+    static void fitToDesktop(QWindow* window, QSize sourcePixels, int titleHeight)
+    {
+        const auto work = window->screen()->availableGeometry();
+        const auto frame = window->frameMargins();
+        const QSize borders(frame.left() + frame.right(), frame.top() + frame.bottom());
+        const QSize title(0, titleHeight);
+        const auto minimum = window->minimumSize() - title;
+        const auto limit = (work.size() * 0.9 - borders - title).expandedTo(minimum);
+
+        // The source is in physical pixels. Qt window geometry uses logical pixels.
+        auto picture = sourcePixels / window->devicePixelRatio();
+        if (picture.width() < minimum.width() || picture.height() < minimum.height())
+            picture.scale(minimum, Qt::KeepAspectRatioByExpanding);
+        if (picture.width() > limit.width() || picture.height() > limit.height())
+            picture.scale(limit, Qt::KeepAspectRatio);
+
+        QRect outer(QPoint(), picture.expandedTo(minimum) + title + borders);
+        outer.moveCenter(work.center());
+        window->setGeometry(outer.marginsRemoved(frame));
+    }
+
     void toggle(QWindow* window)
     {
         if (window->visibility() != QWindow::FullScreen) {

@@ -3,6 +3,7 @@ export module kivovik.desktop_presentation;
 extern "C++" {
 class QQuickWindow;
 class QString;
+class QSize;
 }
 
 import kivovik.session;
@@ -26,6 +27,7 @@ public:
     QQuickWindow* window() const;
     bool hasFrame() const;
     bool usesLocalCursor() const;
+    QSize sourceSize() const;
     QString source() const;
     const QString& message() const;
     const QString& diagnostics() const;

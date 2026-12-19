@@ -22,6 +22,28 @@ ApplicationWindow {
     property bool resuming: false
     property int lastVisibility: Window.Hidden
     property int minimizedFrom: Window.Hidden
+    property bool fitOnFirstFrame: false
+
+    function fitRestoredWindow() {
+        if (!sessionShown || visibility !== Window.Windowed || switching)
+            return
+        fitOnFirstFrame = bridge.desktopSource.length === 0
+        bridge.fitRemoteWindow(remoteWindow, titleBar.implicitHeight)
+    }
+
+    Timer {
+        id: restoreFit
+        interval: 32
+        onTriggered: remoteWindow.fitRestoredWindow()
+    }
+
+    Connections {
+        target: remoteWindow.fitOnFirstFrame ? remoteWindow.bridge : null
+        function onDesktopChanged() {
+            if (remoteWindow.fitOnFirstFrame && remoteWindow.bridge.desktopSource.length > 0)
+                remoteWindow.fitRestoredWindow()
+        }
+    }
 
     function toggleFullScreen() {
         switching = true
@@ -41,6 +63,10 @@ ApplicationWindow {
     onVisibilityChanged: function(current) {
         const previous = lastVisibility
         lastVisibility = current
+        fitOnFirstFrame = false
+        restoreFit.stop()
+        if (previous === Window.Maximized && current === Window.Windowed && !switching)
+            restoreFit.start()
         bridge.setRemoteMinimized(current === Window.Minimized)
         if (current === Window.Minimized) {
             minimizedFrom = previous
