@@ -64,18 +64,35 @@ Rectangle {
         hoverEnabled: true
         readonly property bool pointerInVideo: enabled && containsMouse
         readonly property bool capturing: surface.bridge.capturing
+        property bool releasedByUser: false
+        Connections {
+            target: surface.bridge
+            function onInputReleased() { inputArea.releasedByUser = true }
+        }
         onPointerInVideoChanged: {
+            releasedByUser = false
             if (pointerInVideo) surface.bridge.enterSurface()
             else surface.bridge.release()
+        }
+        function resumeIfNeeded() {
+            if (pointerInVideo && !releasedByUser && !surface.bridge.inputEngaged
+                    && !surface.bridge.inputNotice)
+                surface.bridge.enterSurface()
         }
         onCapturingChanged: if (capturing && pointerInVideo) surface.bridge.pointer(mouseX, mouseY)
         acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
                          | Qt.BackButton | Qt.ForwardButton
 
         onActiveFocusChanged: if (!activeFocus && surface.bridge.inputEngaged) surface.bridge.release()
-        onPositionChanged: function(mouse) { surface.bridge.pointer(mouse.x, mouse.y) }
+        onPositionChanged: function(mouse) {
+            if (capturing) surface.bridge.pointer(mouse.x, mouse.y)
+            else resumeIfNeeded()
+        }
         onPressed: function(mouse) {
-            if (!capturing) return
+            if (!capturing) {
+                resumeIfNeeded()
+                return
+            }
             surface.bridge.pointer(mouse.x, mouse.y)
             surface.bridge.button(mouse.button, true)
         }

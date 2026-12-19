@@ -183,7 +183,7 @@ ApplicationWindow {
             remoteWindow.released = false
             Qt.callLater(() => {
                 remoteWindow.resuming = false
-                if (surface.inputAvailable)
+                if (surface.inputTarget.pointerInVideo)
                     remoteWindow.bridge.enterSurface()
             })
         }

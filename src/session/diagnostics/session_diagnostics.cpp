@@ -50,6 +50,8 @@ void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emp
         {"encrypted", s.view.videoEncrypted}, {"fpsLimit", s.view.videoSettings.frameRate},
         {"bitrateLimit", static_cast<qint64>(s.view.videoSettings.bitrate - s.view.audioReservedBps)}, {"codec", std::to_underlying(s.view.videoSettings.codec)}};
     sample.insert("transport", "ejystream-v2");
+    sample.insert("inputCaptured", s.incoming ? s.remoteCaptured : s.view.capture == CaptureState::captured);
+    if (!s.incoming) sample.insert("inputAcquiring", s.view.capture == CaptureState::acquiring);
     sample.insert("roiEnabled", s.view.videoSettings.roiEnabled);
     sample.insert("packetLossPercent", s.view.videoPacketLossPercent ? QJsonValue(*s.view.videoPacketLossPercent) : QJsonValue());
     if (s.view.audioActive) {

@@ -118,6 +118,7 @@ bool RemoteInput::Impl::canCapture() const
 
 void RemoteInput::Impl::enterSurface()
 {
+    if (autoCapturePending || engaged()) return;
     autoCapturePending = true;
     takeInputWhenReady();
 }
@@ -277,9 +278,11 @@ void RemoteInput::Impl::takeInputWhenReady()
         return;
     }
     if (keyboard.held() || !autoCapturePending || !canCapture() || !remoteDisplay || !remoteDisplay->isActive()
-        || !surfaceContainsCursor()) return;
-    // A menu dismissal must finish locally before a fresh capture starts.
-    for (int key = VK_LBUTTON; key < 256; ++key)
+        || !captureArea || !captureArea->isEnabled()) return;
+    // MouseArea cancels the request on exit. Keep local clicks and shortcuts local.
+    // KeyboardCapture separately waits for all keys before forwarding any keystroke.
+    for (const int key : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+                          VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_F12})
         if (GetAsyncKeyState(key) & 0x8000) return;
     resumeCapture = true;
     autoCapturePending = false;

@@ -102,16 +102,26 @@ Item {
         signal rateWarning(real targetMbps, int limitMbps)
         signal inputReleased()
         signal toggleFullScreenRequested()
+        property Item inputArea
         property int moves: 0
+        property int clicks: 0
         function pointer(x, y) { moves++ }
+        function button(value, down) { if (down) clicks++ }
         property Item titleLabel
         property Item maximizeButton
         function observeDisplay(window, area, drag, maximize) {
+            inputArea = area
             titleLabel = drag
             maximizeButton = maximize
         }
-        function enterSurface() { resumes++ }
-        function release() { releases++ }
+        function enterSurface() {
+            inputEngaged = true
+            resumes++
+        }
+        function release() {
+            capturing = inputEngaged = false
+            releases++
+        }
         function disconnectSession() { disconnects++ }
         function setRemoteMinimized(value) { minimized = value }
         function toggleFullScreen(window) {
@@ -130,6 +140,7 @@ Item {
         function init() {
             bridge.connected = false
             bridge.controlling = false
+            bridge.capturing = bridge.inputEngaged = false
             bridge.listening = false
             bridge.statusText = ""
             bridge.desktopSource = ""
@@ -178,6 +189,58 @@ Item {
             tryCompare(session, "visible", true)
             compare(notice.visible, false)
             verify(!findChild(main, "shareSystemAudio"))
+        }
+        function test_mouseAfterFocusChange() {
+            connectAs(true)
+            tryCompare(remote, "active", true)
+            const area = bridge.inputArea
+            mouseMove(remote.contentItem, remote.width / 2, remote.height / 2)
+            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
+            bridge.desktopChanged()
+            tryVerify(() => area.pointerInVideo && bridge.resumes > 0)
+            area.forceActiveFocus()
+            bridge.capturing = bridge.inputEngaged = true
+            const releases = bridge.releases
+            bridge.titleLabel.forceActiveFocus()
+            tryVerify(() => bridge.releases > releases)
+            const before = bridge.resumes
+            mouseMove(area, area.width / 2 + 8, area.height / 2)
+            compare(bridge.resumes, before + 1)
+            bridge.release()
+            bridge.inputReleased()
+            mouseMove(area, area.width / 2 + 16, area.height / 2)
+            compare(bridge.resumes, before + 1)
+        }
+        function test_mouseForwarding() {
+            connectAs(true)
+            tryCompare(remote, "visibility", Window.Maximized)
+            tryCompare(remote, "active", true)
+            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
+            bridge.desktopChanged()
+            const area = bridge.inputArea
+            tryVerify(() => area.enabled && area.width > 50 && area.height > 50)
+            for (const mode of [Window.Maximized, Window.Windowed]) {
+                if (mode === Window.Windowed) {
+                    remote.showNormal()
+                    tryCompare(bridge, "fits", 1)
+                    remote.width = 820
+                    remote.height = 540
+                    tryVerify(() => area.height <= 540 && area.height > 300)
+                }
+                mouseMove(bridge.titleLabel, 50, 10)
+                tryCompare(area, "containsMouse", false)
+                const before = bridge.resumes
+                mouseMove(area, 24, 24)
+                tryCompare(bridge, "resumes", before + 1)
+                bridge.capturing = bridge.inputEngaged = true
+                const start = bridge.moves
+                mouseMove(area, 45, 48)
+                verify(bridge.moves > start)
+                bridge.clicks = 0
+                mouseClick(area, 45, 48)
+                compare(bridge.clicks, 1)
+                bridge.capturing = bridge.inputEngaged = false
+            }
         }
         function test_fitOnRestore() {
             connectAs(true)
