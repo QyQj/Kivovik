@@ -37,6 +37,7 @@ target_sources(kivovik_phase_one_tests
         transport/v2_ejycc.cpp
         transport/v2_fec_pmtu.cpp
         transport/v2_wire_crypto.cpp
+        video/amd_sync.cpp
         video/desktop_startup.cpp
         video/presentation_queue.cpp
         video/v2_capture_pipeline.cpp

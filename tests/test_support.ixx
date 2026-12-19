@@ -25,6 +25,7 @@ void checkInputLanes();
 void checkGameMouseMotion();
 void checkPresentationQueue();
 void checkKeyboardRoute();
+void checkAmdSync();
 void checkRateGuidance();
 void checkClipboard();
 void checkFileTransfer();

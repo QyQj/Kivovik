@@ -353,6 +353,7 @@ int main(int argc, char** argv)
         checkLocalAudio();
         checkGameMouseMotion();
         checkKeyboardRoute();
+        checkAmdSync();
         const bool softwareOnly = app.arguments().contains("--software-only");
         if (softwareOnly) checkPresentationQueue();
         if (softwareOnly && !app.arguments().contains("--startup-desktop")) {

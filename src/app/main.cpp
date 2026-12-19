@@ -8,6 +8,7 @@
 
 import std;
 import kivovik.app;
+import kivovik.amd_sync;
 import kivovik.video;
 
 using kivovik::DesktopVideo;
@@ -30,6 +31,7 @@ int main(int argc, char** argv)
         return 0;
     }
 
+    kivovik::amd_sync::configure();
     QGuiApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     QGuiApplication::setWindowIcon(QIcon(QStringLiteral(":/assets/Kivovik.svg")));

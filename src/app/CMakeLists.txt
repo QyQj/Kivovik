@@ -3,9 +3,11 @@ target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES
         rate_guidance.ixx
         video_preferences.ixx
+        display/amd_sync.ixx
         display/presentation_queue.ixx
         input/keyboard_route.ixx
     PRIVATE
+        display/amd_sync.cpp
         input/keyboard_route.cpp
 )
 
