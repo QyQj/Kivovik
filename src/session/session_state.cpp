@@ -49,12 +49,11 @@ struct Context : QObject {
     audio::Adaptation audioAdaptation;
     audio::Metrics audioMetrics;
     Clock::time_point audioRetryAt{};
-    unsigned audioRetries{};
+    std::chrono::milliseconds audioRetryDelay{};
     bool peerAudioClock{};
     bool audioMuted{};
     Clock::time_point lastAudioMark{}, audioSampleAt{}, audioHealthySince{};
     std::uint64_t lastAudioBytes{};
-    unsigned deviceRetries{};
     audio::Quality hostAudioTarget = audio::Quality::standard;
     bool peerClipboard = false;
     bool peerDirectFiles = false;
@@ -169,7 +168,7 @@ struct Context : QObject {
     bool adjustAudio(Clock::time_point now);
     void sendAudioMark(const EncodedVideoFrame& frame, std::uint32_t number, Clock::time_point now);
     void sampleAudio(Clock::time_point now);
-    void retryAudio(bool device, bool notify);
+    void retryAudio(bool notify, const QString& reason);
     void restartAudio(audio::Quality quality);
     void stopAudio(bool notify, std::wstring message = {});
     bool fileControl(const QString& type, const QJsonObject& message);

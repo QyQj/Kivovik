@@ -36,18 +36,20 @@ void checkSessionReconnect()
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Listen on loopback for reconnect");
 
-    // Hold only the TLS replies. UDP media and the controller-to-host path remain live.
+    // Hold one direction of TLS traffic at a time while leaving UDP media live.
     QTcpServer relay;
     require(relay.listen(QHostAddress::LocalHost, 0), "Listen for the control relay");
     const auto target = relay.serverPort();
     QTcpSocket upstream;
-    bool hold = false;
+    bool hold = false, holdRequests = false;
     QTcpSocket* downstream = nullptr;
     QObject::connect(&relay, &QTcpServer::newConnection, &relay, [&] {
         downstream = relay.nextPendingConnection();
         relay.close();
         upstream.connectToHost(QHostAddress::LocalHost, port);
-        QObject::connect(downstream, &QTcpSocket::readyRead, &upstream, [&] { upstream.write(downstream->readAll()); });
+        QObject::connect(downstream, &QTcpSocket::readyRead, &upstream, [&] {
+            if (!holdRequests) upstream.write(downstream->readAll());
+        });
         QObject::connect(&upstream, &QTcpSocket::readyRead, downstream, [&] {
             if (!hold) downstream->write(upstream.readAll());
         });
@@ -73,6 +75,15 @@ void checkSessionReconnect()
                 && controller.status().audioQuality == audio::Quality::high;
         }, "Resume authorized audio at the preferred quality");
     };
+    waitForAudio();
+    holdRequests = true;
+    waitFor(controller, host, [&] {
+        return !host.status().audioReservedBps && !controller.status().audioActive;
+    }, "Suspend audio when only the host stops receiving control messages");
+    require(controller.status().audioRequested && controller.status().recovery == RecoveryStage::none,
+            "A host-side control timeout must not mute the controller");
+    holdRequests = false;
+    upstream.write(downstream->readAll());
     waitForAudio();
     const auto oldSync = controller.status().audioSync;
     const auto clipboard = controller.status().clipboardSession;

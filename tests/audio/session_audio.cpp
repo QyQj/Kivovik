@@ -117,7 +117,7 @@ void checkAudioSessions()
 
     std::atomic<unsigned> opened{}, rendered{}, stopped{};
     std::atomic<bool> changeInput{}, changeOutput{};
-    std::atomic<bool> stall{}, unavailable{};
+    std::atomic<bool> stall{}, unavailable{}, skipCapture{};
     Devices devices;
     devices.capture = [&](std::stop_token stop, const auto& consume) {
         if (unavailable) throw std::runtime_error("No output device");
@@ -129,6 +129,7 @@ void checkAudioSessions()
             if (changeInput.exchange(false)) throw audio::DeviceChanged("capture");
             frame.deviceTime = std::chrono::steady_clock::now() - 5ms;
             frame.rawDeviceTime = frame.deviceTime + 275ms;
+            if (skipCapture.exchange(false)) frame.firstSample += 12 * audio::samplesPerChannel;
             if (!stall) consume(frame);
             frame.firstSample += 240;
             std::this_thread::sleep_for(5ms);
@@ -216,18 +217,31 @@ void checkAudioSessions()
     host.setAudioSharing(true);
     waitFor(controller, host, [&] { return !controller.status().audioMessage.empty(); }, "Report failed capture");
     waitStopped();
-    unavailable = false;
+    require(controller.status().audioRequested, "Keep listening while the capture device is unavailable");
+    const auto beforeStall = opened.load();
     stall = true;
-    controller.requestAudio(true);
-    waitFor(controller, host, [&] { return !controller.status().audioMessage.empty(); }, "Timeout stalled audio only");
+    unavailable = false;
+    waitFor(controller, host, [&] { return opened > beforeStall; }, "Reopen capture without toggling playback");
     waitStopped();
     require(host.needsDesktopFrame() && controller.status().state == SessionState::controlling, "Keep video after audio failure");
     transferFrame();
+    require(controller.status().audioRequested, "Retry when no audio arrived after the handshake");
     stall = false;
-    controller.requestAudio(true);
     waitAudio();
     controller.requestAudio(false);
     waitStopped();
+    controller.requestAudio(true);
+    waitAudio();
+    stall = true;
+    waitStopped();
+    require(controller.status().audioRequested, "Keep playback requested after an active stream times out");
+    controller.requestAudio(false);
+    stall = false;
+    const auto mutedAt = std::chrono::steady_clock::now();
+    waitFor(controller, host, [&] { return std::chrono::steady_clock::now() - mutedAt >= 750ms; },
+            "Let a pending audio retry expire while muted");
+    require(!controller.status().audioRequested && !host.status().audioReservedBps,
+            "Muting during recovery cancels reopening");
     host.setAudioSharing(false);
     waitFor(controller, host, [&] { return !controller.status().audioAllowed; }, "Disable sharing while muted");
     host.setAudioSharing(true);
@@ -235,6 +249,12 @@ void checkAudioSessions()
     require(!controller.status().audioRequested, "A sharing change must respect manual mute");
     controller.requestAudio(true);
     waitAudio();
+    for (int interruption = 0; interruption < 2; ++interruption) {
+        skipCapture = true;
+        waitStopped();
+        require(controller.status().audioRequested, "Keep playback requested across repeated capture gaps");
+        waitAudio();
+    }
     require(controller.status().adaptiveAudio && host.status().adaptiveAudio, "Negotiate adaptive sound");
     for (const auto quality : {audio::Quality::smooth, audio::Quality::high, audio::Quality::standard}) {
         controller.selectAudioQuality(quality);
@@ -273,7 +293,7 @@ void checkAudioSessions()
     host.revoke(controller.deviceId());
     waitStopped();
     require(!controller.status().audioRequested, "Revocation ends playback");
-    std::cout << "Audio TLS/UDP sessions: automatic playback, mute, legacy capability, pause, revoke, timeout, restart and disconnect passed.\n";
+    std::cout << "Audio TLS/UDP sessions: automatic playback, mute, legacy capability, pause, revoke, timeout, repeated recovery and disconnect passed.\n";
 }
 
 DeviceStats playThroughSession(std::span<const Frame> frames, const std::function<void()>& monitor)

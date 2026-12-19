@@ -4,6 +4,7 @@ module;
 module kivovik.session;
 
 import :state;
+import :stream_log;
 import kivovik.audio_transport;
 import std;
 
@@ -57,15 +58,14 @@ void session_detail::Context::sampleAudio(Clock::time_point now)
     audioSampleAt = now;
 }
 
-void session_detail::Context::retryAudio(bool device, bool notify)
+void session_detail::Context::retryAudio(bool notify, const QString& reason)
 {
-    auto& count = device ? deviceRetries : audioRetries;
-    if (count >= (device ? 5u : 1u)) {
-        view.audioRequested = false;
-        stopAudio(notify, device ? L"声音设备不可用，请检查默认输出后重试" : L"音频连接不稳定，请稍后重试");
-        return;
-    }
-    stopAudio(notify, device ? L"正在切换声音设备…" : L"正在重新连接声音…");
-    audioRetryAt = Clock::now() + 500ms * (1u << std::min(count++, 3u));
+    // A temporary failure must not change the user's playback choice.
+    audioRetryDelay = std::clamp(audioRetryDelay * 2, 500ms, 4000ms);
+    recordStreamEvent(false, view.traceId, {{"event", "audio_retry"}, {"audioStream", int(audioSequence)},
+        {"reason", reason}, {"delayMs", int(audioRetryDelay.count())}});
+    stopAudio(notify, reason == "device" ? L"声音设备暂不可用，正在重试…" :
+              reason == "budget" ? L"带宽不足，正在等待恢复…" : L"正在重新连接声音…");
+    audioRetryAt = Clock::now() + audioRetryDelay;
 }
 }

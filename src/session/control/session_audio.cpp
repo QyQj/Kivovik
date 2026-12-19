@@ -6,6 +6,7 @@ module;
 module kivovik.session;
 
 import :state;
+import :stream_log;
 import :identity;
 import kivovik.audio_transport;
 import kivovik.transport;
@@ -62,8 +63,7 @@ void Session::requestAudio(bool enabled)
     if (enabled && (!s.view.audioAllowed || !s.view.audioSupported)) return;
     s.audioMuted = !enabled;
     s.view.audioRequested = enabled;
-    s.audioRetries = 0;
-    s.deviceRetries = 0;
+    s.audioRetryDelay = {};
     s.audioRetryAt = {};
     s.view.audioQuality = s.view.adaptiveAudio ? s.view.audioPreference : audio::Quality::standard;
     s.view.audioMessage.clear();
@@ -109,18 +109,21 @@ void session_detail::Context::updateAudio(Clock::time_point now)
     if (!sound) {
         if (incoming || !view.audioRequested || !view.audioAllowed || !videoReady || now < audioRetryAt) return;
         if (!view.adaptiveAudio) view.audioQuality = audio::Quality::standard;
+        if (audioSequence >= std::numeric_limits<int>::max()) {
+            view.audioRequested = false;
+            stopAudio(false, L"音频流编号已用尽，请重新连接桌面");
+            return;
+        }
         try {
             audioKey = secureRandom(mediaKeyBytes);
-            if (audioKey.isEmpty() || audioSequence >= std::numeric_limits<int>::max())
-                throw std::runtime_error("Cannot start a new audio key epoch");
+            if (audioKey.isEmpty()) throw std::runtime_error("Audio key generation failed");
             sound.emplace(transport->localAddress().toString().toStdString());
             audioDeadline = now + 3s;
             sendControl({{"type", "audioStart"}, {"id", int(++audioSequence)}, {"port", sound->port()},
                          {"profile", profileName(view.audioQuality)}, {"preferred", profileName(view.audioPreference)},
                          {"key", hexField(audioKey)}});
         } catch (const std::exception&) {
-            view.audioRequested = false;
-            stopAudio(false, L"无法建立本地音频通道");
+            retryAudio(false, "open");
         }
         return;
     }
@@ -135,30 +138,32 @@ void session_detail::Context::updateAudio(Clock::time_point now)
     }
     if (!insufficient && state == audio::LinkState::active) {
         if (!view.audioActive) audioHealthySince = now;
-        if (now - audioHealthySince >= 3s) deviceRetries = 0;
+        if (now - audioHealthySince >= 3s) audioRetryDelay = {};
         view.audioActive = true;
         view.audioMessage.clear();
         return;
     }
     if (!insufficient && state == audio::LinkState::opening && now < audioDeadline) return;
-    const bool changed = state == audio::LinkState::deviceChanged;
-    if (view.adaptiveAudio && !insufficient && (changed || state == audio::LinkState::interrupted
-        || (state == audio::LinkState::timeout && view.audioActive))) {
-        if (incoming) {
-            sendControl({{"type", "audioRetry"}, {"id", int(audioSequence)}, {"device", changed}});
-            stopAudio(false);
-        } else {
-            retryAudio(changed, true);
-        }
+    const bool device = state == audio::LinkState::deviceChanged || state == audio::LinkState::deviceError;
+    QString reason = "udp";
+    if (insufficient) reason = "budget";
+    else if (device) reason = "device";
+    else if (state == audio::LinkState::interrupted) reason = "interrupted";
+    else if (state == audio::LinkState::opening) reason = "open";
+    else if (state == audio::LinkState::timeout) reason = "timeout";
+    if (!incoming) {
+        retryAudio(true, reason);
         return;
     }
-    const bool device = changed || state == audio::LinkState::deviceError;
-    if (incoming) {
+    recordStreamEvent(true, view.traceId, {{"event", "audio_failure"}, {"audioStream", int(audioSequence)},
+        {"reason", reason}});
+    if (view.adaptiveAudio && !insufficient) {
+        sendControl({{"type", "audioRetry"}, {"id", int(audioSequence)}, {"device", device}});
+    } else {
         sendControl({{"type", "audioUnavailable"}, {"id", int(audioSequence)},
                      {"reason", insufficient ? "budget" : device ? "device" : "udp"}});
     }
-    view.audioRequested = false;
-    stopAudio(!incoming, insufficient ? L"带宽不足，已暂停声音" :
+    stopAudio(false, insufficient ? L"带宽不足，已暂停声音" :
               device ? L"本机声音设备不可用" : L"音频 UDP 连接失败");
 }
 
@@ -167,6 +172,8 @@ void session_detail::Context::applyAudioPermission(bool allowed)
     if (view.audioAllowed == allowed) return;
     view.audioAllowed = allowed;
     view.audioRequested = allowed && !audioMuted;
+    audioRetryAt = {};
+    audioRetryDelay = {};
     if (!allowed) stopAudio(false);
 }
 
@@ -245,22 +252,27 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
         stopAudio(false);
         view.audioQuality = *quality;
     } else if (type == "audioRetry" && !incoming && view.adaptiveAudio && view.audioRequested) {
-        retryAudio(peerAudioClock && msg.value("device").toBool(), false);
+        retryAudio(false, peerAudioClock && msg.value("device").toBool() ? "device" : "peer");
     } else if (type == "audioStop") {
         stopAudio(false);
         view.audioRequested = false;
     } else if (!incoming && type == "audioUnavailable") {
         const auto reason = msg.value("reason").toString();
+        if (reason == "udp" || reason == "device" || reason == "budget") {
+            retryAudio(false, reason);
+            return;
+        }
         view.audioRequested = false;
-        stopAudio(false, reason == "permission" ? L"对方未允许共享声音" :
-                  reason == "device" ? L"对方声音设备不可用" :
-                  reason == "budget" ? L"带宽不足，已暂停声音" : L"音频通道不可用");
+        stopAudio(false, reason == "permission" ? L"对方未允许共享声音" : L"音频通道不可用");
     } else if (!incoming && type == "audioReady" && !audioKey.isEmpty()) {
         const auto hostKey = decodeHex(msg, "key", mediaKeyBytes);
+        const auto quality = readQuality(msg.value("profile"), view.adaptiveAudio);
+        if (!validPort || hostKey.isEmpty() || !quality || *quality > view.audioQuality) {
+            view.audioRequested = false;
+            stopAudio(true, L"音频通道参数无效");
+            return;
+        }
         try {
-            const auto quality = readQuality(msg.value("profile"), view.adaptiveAudio);
-            if (!validPort || hostKey.isEmpty() || !quality || *quality > view.audioQuality)
-                throw std::runtime_error("Invalid audio response");
             audioKey.append(hostKey);
             view.audioQuality = *quality;
             sound->start(false, videoRemote(quint16(port)), std::as_bytes(std::span(audioKey)), *soundDevices,
@@ -268,8 +280,7 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
             if (peerAudioClock) view.audioSync = std::make_shared<AudioSync>();
             audioKey.clear();
         } catch (const std::exception&) {
-            view.audioRequested = false;
-            stopAudio(true, L"无法建立音频通道");
+            retryAudio(true, "open");
         }
     }
 }

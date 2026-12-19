@@ -62,7 +62,10 @@ void session_detail::Context::updateRecovery(Clock::time_point now)
 {
     const auto silence = now - lastControlRead;
     if (incoming) {
-        stopAudio(true);
+        // A one-way control stall can leave the controller connected and still listening.
+        if (sound && view.adaptiveAudio)
+            sendControl({{"type", "audioRetry"}, {"id", int(audioSequence)}});
+        stopAudio(!view.adaptiveAudio);
         if (silence >= 2 * controlTimeout) finish(L"会话连接超时。");
         else if (remoteCaptured) releaseRemoteInput(InputReleaseReason::transportFailed);
         return;
