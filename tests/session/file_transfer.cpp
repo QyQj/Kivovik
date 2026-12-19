@@ -39,6 +39,7 @@ void checkFileTransfer()
     Session host(L"files-host", [](InputEvent) { return true; }, AuthorizationPolicy::explicitApproval);
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Listen only on loopback");
+    host.setAudioSharing(false);
     connectAndAuthorize(controller, host, port, true);
     require(!host.startFiles({}), "Only the controlling endpoint can request files");
     const auto local = listLocalFiles(path("local"));

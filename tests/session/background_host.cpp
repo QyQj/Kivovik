@@ -65,6 +65,7 @@ void checkBackgroundHost()
         require(current.captureBitrate({highBitrate}) < defaultVideoBitrate,
                 "Start a high-limit session at the safe EjyCC startup rate");
         require(current.setListening(true, port, ListenScope::loopback), "Start the background host");
+        current.setAudioSharing(false);
     });
     controller.call([&](Session& current) {
         current.setDecoderCapabilities(codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc));

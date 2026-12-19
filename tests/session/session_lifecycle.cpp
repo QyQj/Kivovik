@@ -37,6 +37,7 @@ void checkSessionLifecycle()
     require(a.deviceId() != b.deviceId(), "Each device has an independent certificate");
     const auto portB = freePort();
     require(b.setListening(true, portB, ListenScope::loopback), "B enables inbound control");
+    b.setAudioSharing(false);
     a.connect({"127.0.0.1", portB}, a.deviceId());
     waitFor(a, b, [&] { return a.status().state == SessionState::idle && b.status().state == SessionState::idle; },
             "Reject a discovered identity that does not match the TLS certificate");
@@ -245,6 +246,7 @@ void checkSessionLifecycle()
 
     const auto portA = freePort();
     require(a.setListening(true, portA, ListenScope::loopback), "A enables inbound control");
+    a.setAudioSharing(false);
     b.connect({"127.0.0.1", portA}, a.deviceId());
     waitFor(b, a, [&] { return a.status().state == SessionState::authorizing; }, "Legacy keyboard and mouse grant cannot authorize desktop sharing");
     a.authorize(false);
@@ -308,6 +310,7 @@ void checkInputRejection()
     }, AuthorizationPolicy::explicitApproval);
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Listen for playback-rejection regression");
+    host.setAudioSharing(false);
     connectAndAuthorize(controller, host, port, true);
     controller.chooseMode(MouseMode::game);
     capture(controller, host);

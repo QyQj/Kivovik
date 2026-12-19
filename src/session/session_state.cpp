@@ -51,6 +51,7 @@ struct Context : QObject {
     Clock::time_point audioRetryAt{};
     unsigned audioRetries{};
     bool peerAudioClock{};
+    bool audioMuted{};
     Clock::time_point lastAudioMark{}, audioSampleAt{}, audioHealthySince{};
     std::uint64_t lastAudioBytes{};
     unsigned deviceRetries{};
@@ -160,6 +161,7 @@ struct Context : QObject {
         return view.state == SessionState::hosting && desktopStarted && videoReady && !videoPaused && videoSender;
     }
 
+    void applyAudioPermission(bool allowed);
     void audioControl(const QString& type, const QJsonObject& message);
     void updateAudio(Clock::time_point now);
     bool adjustAudio(Clock::time_point now);

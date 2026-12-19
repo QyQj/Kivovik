@@ -32,6 +32,7 @@ void checkDefaultAuthorization()
     Session host(L"auto-host");
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Enable inbound connections for automatic authorization");
+    host.setAudioSharing(false);
     checkLegacyVideoProtocol(host, port);
     require(host.trustedDevices().empty(), "Reject the version mismatch before pairing");
     controller.connect({"127.0.0.1", port}, host.deviceId());
@@ -44,6 +45,8 @@ void checkDefaultAuthorization()
     waitFor(controller, host, [&] {
         return controller.status().state == SessionState::controlling && host.status().state == SessionState::hosting;
     }, "Pairing grants remote control without a separate approval");
+    require(controller.status().audioSupported && !controller.status().audioAllowed
+            && !controller.status().audioRequested, "Automatic approval respects disabled host sharing");
     require(controller.startFiles({}), "Automatic control approval also enables file browsing");
     waitFor(controller, host, [&] { return !controller.fileProgress().busy(); }, "Read the authorized host's drives");
     require(controller.fileProgress().state == FileState::complete, "Automatic file browsing succeeds");
@@ -89,6 +92,7 @@ void checkChromaSession()
     controller.setDecoderCapabilities(allVideoCodecs, {.paired444Codecs = allVideoCodecs, .nativeHevc444 = true});
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Start an AVC444v2 test host");
+    host.setAudioSharing(false);
     connectAndAuthorize(controller, host, port, true);
     waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Open the AVC444v2 UDP connection");
     VideoCapabilities capabilities{{514, 290}};

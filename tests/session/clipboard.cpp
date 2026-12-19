@@ -10,6 +10,7 @@ void checkClipboard()
     Session host(L"clipboard-host", [](InputEvent) { return true; }, AuthorizationPolicy::explicitApproval);
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Listen for clipboard exchange");
+    host.setAudioSharing(false);
     connectAndAuthorize(controller, host, port, true);
     const auto a = controller.status().clipboardSession;
     const auto b = host.status().clipboardSession;

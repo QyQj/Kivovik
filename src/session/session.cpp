@@ -110,12 +110,11 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     auto listening = view.listenEnabled;
     const bool shared = view.audioSharing;
     const auto preference = view.audioPreference;
-    const bool requested = reconnect && view.audioRequested;
+    if (!reconnect) audioMuted = false;
     view = {};
     view.audioSharing = shared;
     view.audioPreference = preference;
     view.audioQuality = preference;
-    view.audioRequested = requested;
     view.listenEnabled = listening;
     view.message = keysNeedRelease ? L"Windows 未能释放部分远端输入。正在重试。" : std::move(message);
     remoteId.clear();
@@ -222,7 +221,7 @@ bool Session::setListening(bool enabled, std::uint16_t port, ListenScope scope)
         return false;
     }
     impl->view.listenEnabled = enabled;
-    if (!enabled) setAudioSharing(false);
+    setAudioSharing(enabled);
     if (!enabled) {
         impl->listener.close();
         if (impl->incoming && impl->transport) impl->endByUser(L"已停止接受本机控制。");

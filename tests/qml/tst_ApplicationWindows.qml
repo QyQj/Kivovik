@@ -151,12 +151,13 @@ Item {
             verify(!!toggle, "Sharing toggle exists")
             compare(toggle.visible, false)
             bridge.listening = true
+            bridge.audioSharing = true
             tryCompare(toggle, "visible", true)
-            compare(toggle.checked, false)
-            mouseClick(toggle)
-            tryCompare(bridge, "audioSharing", true)
+            tryCompare(toggle, "checked", true)
             mouseClick(toggle)
             tryCompare(bridge, "audioSharing", false)
+            mouseClick(toggle)
+            tryCompare(bridge, "audioSharing", true)
         }
         function test_windowTitles() {
             compare(main.title, "Kivovik · 回映")

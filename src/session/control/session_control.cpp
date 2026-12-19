@@ -289,8 +289,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         return true;
     }
     if (type == "offer" && !incoming && phase == Phase::offer) {
-        view.audioAllowed = view.audioSupported && message.value("audioAllowed").toBool();
-        if (!view.audioAllowed) view.audioRequested = false;
+        applyAudioPermission(view.audioSupported && message.value("audioAllowed").toBool());
         phase = Phase::input;
         transport->setReadBufferSize(maxCursorDimension * maxCursorDimension * 4 + cursorHeaderBytes + maxMessageBytes);
         startActiveSession();

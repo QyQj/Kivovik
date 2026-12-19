@@ -15,12 +15,10 @@ using audio::DeviceStats;
 using audio::Devices;
 using audio::Frame;
 
-void openDesktop(Session& controller, Session& host, bool share)
+void openDesktop(Session& controller, Session& host)
 {
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Listen for a local audio session");
-    require(!host.status().audioSharing, "Do not expand existing grants to audio");
-    host.setAudioSharing(share);
     connectAndAuthorize(controller, host, port, true);
     waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Audio tests require an active desktop");
 }
@@ -66,7 +64,7 @@ void checkNoCapability(bool legacyHost)
                        legacyHost ? devices : std::nullopt);
     Session host(std::wstring(name) + L"-h", {}, AuthorizationPolicy::explicitApproval,
                  legacyHost ? std::nullopt : devices);
-    openDesktop(controller, host, true);
+    openDesktop(controller, host);
     controller.requestAudio(true);
     require(!controller.status().audioSupported && !host.status().audioSupported
             && !controller.status().audioRequested && !host.status().audioReservedBps && host.needsDesktopFrame(),
@@ -146,12 +144,9 @@ void checkAudioSessions()
     };
     Session controller(L"audio-controller", {}, AuthorizationPolicy::explicitApproval, devices);
     Session host(L"audio-host", {}, AuthorizationPolicy::explicitApproval, devices);
-    openDesktop(controller, host, false);
-    controller.requestAudio(true);
-    require(controller.status().audioSupported && !controller.status().audioAllowed
-            && !controller.status().audioRequested && !opened, "Respect denied sound permission");
-    host.setAudioSharing(true);
-    waitFor(controller, host, [&] { return controller.status().audioAllowed; }, "Grant audio on an authorized session");
+    openDesktop(controller, host);
+    require(host.status().audioSharing && controller.status().audioAllowed && controller.status().audioRequested,
+            "Remote control approval enables sharing and playback by default");
     const auto waitAudio = [&] {
         const auto before = rendered.load();
         waitFor(controller, host, [&] {
@@ -166,7 +161,6 @@ void checkAudioSessions()
             return !controller.status().audioActive && !host.status().audioReservedBps;
         }, "Stop both workers and release audio bandwidth");
     };
-    controller.requestAudio(true);
     waitAudio();
     host.publishVideoCapabilities({.display = {1280, 720}});
     waitFor(controller, host, [&] { return controller.status().videoCapabilities.has_value(); }, "Video capabilities");
@@ -204,10 +198,10 @@ void checkAudioSessions()
     waitStopped();
     require(!controller.status().audioRequested && !controller.status().audioAllowed && stopped == 2,
             "Revoke live capture without retaining playback");
-    host.setAudioSharing(true);
-    waitFor(controller, host, [&] { return controller.status().audioAllowed; }, "Restore sharing permission");
-    unavailable = true;
     controller.requestAudio(true);
+    require(!controller.status().audioRequested, "Do not play while the host denies sharing");
+    unavailable = true;
+    host.setAudioSharing(true);
     waitFor(controller, host, [&] { return !controller.status().audioMessage.empty(); }, "Report failed capture");
     waitStopped();
     unavailable = false;
@@ -222,6 +216,11 @@ void checkAudioSessions()
     waitAudio();
     controller.requestAudio(false);
     waitStopped();
+    host.setAudioSharing(false);
+    waitFor(controller, host, [&] { return !controller.status().audioAllowed; }, "Disable sharing while muted");
+    host.setAudioSharing(true);
+    waitFor(controller, host, [&] { return controller.status().audioAllowed; }, "Restore sharing while muted");
+    require(!controller.status().audioRequested, "A sharing change must respect manual mute");
     controller.requestAudio(true);
     waitAudio();
     require(controller.status().adaptiveAudio && host.status().adaptiveAudio, "Negotiate adaptive sound");
@@ -252,7 +251,17 @@ void checkAudioSessions()
     const auto last = rendered.load();
     waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "Stop capture on disconnect");
     require(!host.status().audioReservedBps && rendered == last && !controller.status().audioActive, "No residual playback");
-    std::cout << "Audio TLS/UDP sessions: opt-in, legacy capability, pause, revoke, timeout, restart and disconnect passed.\n";
+    require(!host.status().audioSharing, "Keep sharing disabled until the host restarts listening");
+    host.setListening(false);
+    require(!host.status().audioSharing, "No sharing without listening");
+    const auto port = freePort();
+    require(host.setListening(true, port, ListenScope::loopback), "Restart listening for the paired device");
+    controller.connect({"127.0.0.1", port}, host.deviceId());
+    waitAudio();
+    host.revoke(controller.deviceId());
+    waitStopped();
+    require(!controller.status().audioRequested, "Revocation ends playback");
+    std::cout << "Audio TLS/UDP sessions: automatic playback, mute, legacy capability, pause, revoke, timeout, restart and disconnect passed.\n";
 }
 
 DeviceStats playThroughSession(std::span<const Frame> frames, const std::function<void()>& monitor)
@@ -276,10 +285,8 @@ DeviceStats playThroughSession(std::span<const Frame> frames, const std::functio
     };
     Session controller(L"audio-device-c", {}, AuthorizationPolicy::explicitApproval, devices);
     Session host(L"audio-device-h", {}, AuthorizationPolicy::explicitApproval, devices);
-    openDesktop(controller, host, true);
-    require(controller.status().audioAllowed, "Share audio via the authorized offer");
     monitor();
-    controller.requestAudio(true);
+    openDesktop(controller, host);
     waitFor(controller, host, [&] { return complete && controller.status().audioActive; }, "Render received audio on WASAPI");
     controller.requestAudio(false);
     waitFor(controller, host, [&] { return !host.status().audioReservedBps; }, "Stop the test tone stream");

@@ -125,6 +125,7 @@ void checkDecoderResetDuringLtr()
     Session controller(L"idr-controller"), host(L"idr-host", {}, AuthorizationPolicy::explicitApproval);
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Start the recovery host on loopback");
+    host.setAudioSharing(false);
     connectAndAuthorize(controller, host, port, true);
     const auto settings = host.status().videoSettings;
     constexpr int width = 640, height = 360;
@@ -219,6 +220,7 @@ void checkLtrDistanceLimit(int distance)
     Session controller(L"ltr-controller-" + suffix), host(L"ltr-host-" + suffix, {}, AuthorizationPolicy::explicitApproval);
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Start the LTR range test host");
+    host.setAudioSharing(false);
     connectAndAuthorize(controller, host, port, true);
     const auto settings = host.status().videoSettings;
     waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Open the LTR range test UDP path");
@@ -261,6 +263,7 @@ void checkDrsFrameHeader()
     Session controller(L"drs-controller"), host(L"drs-host", {}, AuthorizationPolicy::explicitApproval);
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Start a DRS test host on loopback");
+    host.setAudioSharing(false);
     connectAndAuthorize(controller, host, port, true);
     waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Open the DRS UDP connection");
     constexpr DisplayResolution source{1280, 720}, encoded{640, 360};

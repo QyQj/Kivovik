@@ -35,7 +35,6 @@ void checkSessionReconnect()
     }, AuthorizationPolicy::explicitApproval, devices);
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Listen on loopback for reconnect");
-    host.setAudioSharing(true);
 
     // Hold only the TLS replies. UDP media and the controller-to-host path remain live.
     QTcpServer relay;
@@ -68,7 +67,6 @@ void checkSessionReconnect()
     waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Apply settings");
     const auto previous = controller.status().traceId;
     controller.selectAudioQuality(audio::Quality::high);
-    controller.requestAudio(true);
     const auto waitForAudio = [&] {
         waitFor(controller, host, [&] {
             return controller.status().audioActive && host.status().audioActive
@@ -132,7 +130,6 @@ void checkSessionReconnect()
             "Retry after a refused connection");
     host.setListening(false);
     require(host.setListening(true, target, ListenScope::loopback), "Restore the original endpoint without the relay");
-    host.setAudioSharing(true);
     waitFor(controller, host, [&] {
         return controller.status().recovery == RecoveryStage::restoring && host.needsDesktopFrame();
     }, "Reconnect the pinned device without another approval");
@@ -169,14 +166,23 @@ void checkSessionReconnect()
 
     host.setListening(false);
     {
-        Session interrupted(L"reconnect-host");
+        Session interrupted(L"reconnect-host", {}, AuthorizationPolicy::automatic, devices);
         require(interrupted.setListening(true, target, ListenScope::loopback), "Restart the paired host");
         controller.connect({"127.0.0.1", target});
         waitFor(controller, interrupted, [&] { return interrupted.needsDesktopFrame(); },
                 "Connect directly by address before an abrupt socket loss");
+        require(controller.status().audioRequested, "A new connection to a paired host requests sound");
+        controller.requestAudio(false);
     }
     waitFor(controller, host, [&] { return controller.status().recovery == RecoveryStage::grace; },
             "Keep the last frame on unexpected socket closure");
+    waitFor(controller, host, [&] { return controller.status().recovery == RecoveryStage::waiting; },
+            "Wait for the recovery grace period to end");
+    require(host.setListening(true, target, ListenScope::loopback), "Restore the host while playback is disabled");
+    waitFor(controller, host, [&] { return controller.status().recovery == RecoveryStage::restoring; },
+            "Renegotiate the session while muted");
+    require(controller.status().audioAllowed && !controller.status().audioRequested,
+            "A new offer during recovery must not override manual mute");
     controller.disconnect();
     controller.retryConnection();
     controller.update();

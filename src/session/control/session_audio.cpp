@@ -60,6 +60,7 @@ void Session::requestAudio(bool enabled)
     auto& s = *impl;
     if (s.view.state != SessionState::controlling || s.reconnect) return;
     if (enabled && (!s.view.audioAllowed || !s.view.audioSupported)) return;
+    s.audioMuted = !enabled;
     s.view.audioRequested = enabled;
     s.audioRetries = 0;
     s.deviceRetries = 0;
@@ -161,14 +162,18 @@ void session_detail::Context::updateAudio(Clock::time_point now)
               device ? L"本机声音设备不可用" : L"音频 UDP 连接失败");
 }
 
+void session_detail::Context::applyAudioPermission(bool allowed)
+{
+    if (view.audioAllowed == allowed) return;
+    view.audioAllowed = allowed;
+    view.audioRequested = allowed && !audioMuted;
+    if (!allowed) stopAudio(false);
+}
+
 void session_detail::Context::audioControl(const QString& type, const QJsonObject& msg)
 {
     if (!incoming && type == "audioPermission" && msg.value("allowed").isBool()) {
-        view.audioAllowed = msg.value("allowed").toBool();
-        if (!view.audioAllowed) {
-            view.audioRequested = false;
-            stopAudio(false);
-        }
+        applyAudioPermission(msg.value("allowed").toBool());
         return;
     }
     const int id = msg.value("id").toInt();

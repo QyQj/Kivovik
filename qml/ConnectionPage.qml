@@ -57,7 +57,7 @@ ScrollView {
                 Layout.fillWidth: true
                 Label {
                     Layout.fillWidth: true
-                    text: qsTr("允许已获远控权限的设备收听默认输出的所有声音，包括通话和通知。关闭被控或退出后失效。")
+                    text: qsTr("每次开启被控时默认共享系统声音。获准远控的设备可听到本机默认输出的所有声音，包括通话和通知。")
                     wrapMode: Text.Wrap
                 }
                 Label {

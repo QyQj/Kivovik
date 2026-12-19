@@ -15,7 +15,7 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
 {
     if (stalledHardware) qputenv("KIVOVIK_TEST_STALLED_HARDWARE", "1");
     SessionService host(L"startup-host");
-    Session controller(L"startup-controller");
+    Session controller(L"startup-controller", {}, AuthorizationPolicy::automatic, std::nullopt);
     const auto port = freePort();
     host.call([&](Session& s) { require(s.setListening(true, port, ListenScope::loopback), "Listen on loopback"); });
     auto settings = refreshSettings.value_or(VideoSettings{.bitrate = 2'000'000, .localCursor = true});

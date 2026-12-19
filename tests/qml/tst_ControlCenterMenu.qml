@@ -105,7 +105,10 @@ Item {
             tryCompare(sound.itemAt(0), "text", testBridge.audioStatus)
             compare(quality.selectedValue, 2)
         }
-        function test_audioPermissionAndPlayback() {
+        function test_audioPermissionAndPlayback_data() {
+            return [{ tag: "mute", playing: true }, { tag: "resume", playing: false }]
+        }
+        function test_audioPermissionAndPlayback(data) {
             const menu = openMenu()
             const sound = menu.menuAt(6)
             verify(!!sound, "Sound menu exists")
@@ -115,11 +118,13 @@ Item {
             verify(!!toggle, "Playback toggle exists")
             compare(toggle.enabled, false)
             testBridge.audioAllowed = true
+            testBridge.audioRequested = data.playing
             tryCompare(toggle, "enabled", true)
+            tryCompare(toggle, "checked", data.playing)
             mouseClick(toggle)
-            tryCompare(testBridge, "audioRequested", true)
-            testBridge.audioRequested = false
-            tryCompare(toggle, "checked", false)
+            tryCompare(testBridge, "audioRequested", !data.playing)
+            testBridge.audioRequested = data.playing
+            tryCompare(toggle, "checked", data.playing)
         }
         function test_codecAndEncoderPreference_data() {
             return [{tag: "HEVC", label: "H.265 (HEVC)", codec: 1},
