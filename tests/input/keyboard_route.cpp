@@ -17,6 +17,23 @@ void checkKeyboardRoute()
         return keys.decide(key, 0, false, false, active);
     };
 
+    std::bitset<256> down;
+    for (const int key : {VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_F12}) {
+        down.set(key);
+        require(!keys.begin(down), "Wait for a local shortcut before forwarding keys");
+        down.reset(key);
+    }
+    down.set('A').set(VK_F23);
+    require(keys.begin(down) && !keys.held() && press('A').first == KeyRoute::local
+            && press('B').first == KeyRoute::remote && up('B').first == KeyRoute::remote
+            && up('A').first == KeyRoute::local && press('A').first == KeyRoute::remote
+            && up('A').first == KeyRoute::remote && !keys.held(),
+            "Held local keys do not block other keys or leak repeats and releases");
+    require(keys.localHold(VK_F23, true) && keys.localHold(VK_F23, false)
+            && !keys.localHold(VK_F23, true), "Window messages skip local repeats through key-up");
+    require(keys.begin(down) && keys.begin({}) && press('A').first == KeyRoute::remote
+            && up('A').first == KeyRoute::remote, "Reacquiring discards stale local holds");
+
     require(keys.decide('C', 0x2e, false, true, false).first == KeyRoute::local && !keys.held(),
             "Never take new keys outside confirmed foreground capture");
     require(up(VK_LCONTROL).first == KeyRoute::local, "An unowned modifier release remains local");

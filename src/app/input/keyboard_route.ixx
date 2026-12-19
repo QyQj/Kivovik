@@ -7,8 +7,11 @@ export enum class KeyRoute { local, remote, swallow, release, fullScreen };
 
 export class KeyboardRoute {
     std::array<int, 256> pressed{};
+    std::bitset<256> localUntilUp;
 
 public:
+    bool begin(const std::bitset<256>& down);
+    bool localHold(unsigned vk, bool down);
     bool held() const;
     static int scanFor(unsigned vk, unsigned scan, bool extended);
     std::pair<KeyRoute, int> decide(unsigned vk, unsigned scan, bool extended, bool down, bool active);

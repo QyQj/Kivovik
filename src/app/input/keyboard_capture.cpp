@@ -25,6 +25,7 @@ public:
     bool ready() const { return armed; }
     bool hooked() const { return hook && armed; }
     bool held() const { return keys.held(); }
+    bool localHold(unsigned vk, bool down) { return keys.localHold(vk, down); }
 
     void release()
     {
@@ -37,9 +38,11 @@ public:
     void activate(HWND window, bool fullScreen, QString& notice)
     {
         if (armed || hook || !window || GetForegroundWindow() != window) return;
-        // Local combinations begun during acquisition retain ownership through key-up.
-        for (int key = VK_LBUTTON; key < 256; ++key)
-            if (GetAsyncKeyState(key) & 0x8000) return;
+        // Repeats of a key pressed before capture belong to the local desktop.
+        std::bitset<256> down;
+        for (int key = VK_BACK; key < 256; ++key)
+            down[key] = (GetAsyncKeyState(key) & 0x8000) != 0;
+        if (!keys.begin(down)) return;
         armed = true;
         activeWindow = window;
         if (mode == 2 || (mode == 1 && !fullScreen)) return;

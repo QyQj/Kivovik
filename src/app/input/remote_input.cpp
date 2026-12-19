@@ -247,7 +247,7 @@ bool RemoteInput::Impl::nativeEventFilter(const QByteArray& eventType, void* mes
             if (down) keyboard.local(false);
         } else {
             if (!capturing() || !keyboard.ready() || GetForegroundWindow() != nativeWindow) return false;
-            if (keyboard.hooked()) return false;
+            if (keyboard.hooked() || keyboard.localHold(unsigned(event.wParam), down)) return false;
             const auto held = [](int key) { return GetKeyState(key) < 0; };
             if (down && event.wParam == 'X' && held(VK_CONTROL) && held(VK_MENU) && held(VK_SHIFT)) {
                 keyboard.local(true);
@@ -273,14 +273,14 @@ void RemoteInput::Impl::takeInputWhenReady()
     auto* remoteDisplay = presentation.window();
     if (capturing() && remoteDisplay && remoteDisplay->isActive()) {
         if (gameMouse()) updateCursorClip();
-        if (cursorClipped || surfaceContainsCursor())
+        if (captureArea && captureArea->isEnabled() && captureArea->hasActiveFocus())
             keyboard.activate(nativeWindow, remoteDisplay->visibility() == QWindow::FullScreen, localMessage);
         return;
     }
     if (keyboard.held() || !autoCapturePending || !canCapture() || !remoteDisplay || !remoteDisplay->isActive()
         || !captureArea || !captureArea->isEnabled()) return;
     // MouseArea cancels the request on exit. Keep local clicks and shortcuts local.
-    // KeyboardCapture separately waits for all keys before forwarding any keystroke.
+    // KeyboardCapture checks modifiers again when the peer confirms capture.
     for (const int key : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2,
                           VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_F12})
         if (GetAsyncKeyState(key) & 0x8000) return;

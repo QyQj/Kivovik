@@ -6,6 +6,22 @@ module kivovik.keyboard_route;
 import std;
 
 namespace kivovik {
+bool KeyboardRoute::begin(const std::bitset<256>& down)
+{
+    // Do not split a local shortcut across the two desktops.
+    if (down[VK_SHIFT] || down[VK_CONTROL] || down[VK_MENU] || down[VK_LWIN] || down[VK_RWIN] || down[VK_F12])
+        return false;
+    localUntilUp = down;
+    return true;
+}
+
+bool KeyboardRoute::localHold(unsigned vk, bool down)
+{
+    if (vk >= localUntilUp.size() || !localUntilUp[vk]) return false;
+    if (!down) localUntilUp.reset(vk);
+    return true;
+}
+
 bool KeyboardRoute::held() const
 {
     return std::ranges::any_of(pressed, [](int code) { return code != 0; });
@@ -24,6 +40,7 @@ int KeyboardRoute::scanFor(unsigned vk, unsigned scan, bool extended)
 
 std::pair<KeyRoute, int> KeyboardRoute::decide(unsigned vk, unsigned scan, bool extended, bool down, bool active)
 {
+    if (localHold(vk, down)) return {KeyRoute::local, 0};
     const auto mapped = scanFor(vk, scan, extended);
     if (!mapped) return {KeyRoute::local, 0};
     if (vk == VK_CONTROL) vk = (mapped & 0x100) ? VK_RCONTROL : VK_LCONTROL;
