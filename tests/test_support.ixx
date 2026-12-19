@@ -17,6 +17,8 @@ export namespace kivovik::tests {
 using namespace std::chrono_literals;
 
 void checkSettings();
+void checkLocalAudio();
+void checkAudioLoopback();
 void checkInputLanes();
 void checkGameMouseMotion();
 void checkPresentationQueue();

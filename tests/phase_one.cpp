@@ -305,6 +305,16 @@ int main(int argc, char** argv)
         }
         return DesktopVideo::probeHardware(stage);
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--audio-loopback") {
+        try {
+            checkLocalAudio();
+            checkAudioLoopback();
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--v2-hw-codecs") {
         qputenv("QT_FORCE_STDERR_LOGGING", "1");
         try {
@@ -335,6 +345,7 @@ int main(int argc, char** argv)
         require(QString::fromStdWString(streamLogDirectory()) == QCoreApplication::applicationDirPath() + "/logs",
                 "Open diagnostics in the executable's logs directory");
         checkSettings();
+        checkLocalAudio();
         checkGameMouseMotion();
         checkKeyboardRoute();
         const bool softwareOnly = app.arguments().contains("--software-only");

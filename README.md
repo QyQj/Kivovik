@@ -74,12 +74,12 @@
 
 ## 从源码构建
 
-在 Windows x64 上安装以下工具。首次配置需要联网，CMake 会通过 Git 获取 KCP 1.7.1、AMD AMF SDK 1.5.3、nv-codec-headers n12.1.14.1 和 Intel libvpl v2.15.0。NVENC 接口和 oneVPL 2.x 硬件实现由显卡驱动提供，oneVPL 调度库静态链接到程序。
+在 Windows x64 上安装以下工具。首次配置需要联网，CMake 会通过 Git 获取 KCP 1.7.1、AMD AMF SDK 1.5.3、nv-codec-headers n12.1.14.1 和 Intel libvpl v2.15.0。NVENC 接口和 oneVPL 2.x 硬件实现由显卡驱动提供，oneVPL 调度库静态链接到程序。 CMake 还会从 Xiph 下载 [Opus 1.6.1 源码](https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz) 并编译静态库。
 
 - Visual Studio 的「使用 C++ 的桌面开发」工作负载、支持 C++23 标准库模块的 MSVC 和 Windows SDK。
 - Git、CMake 4.5 或更高版本、Ninja。
 - Qt 6.8 或更高版本的 MSVC x64 套件，包含 Network、Quick、Quick Controls 和 FluentWinUI3 样式。推荐使用已验证的 Qt 6.12.1。
-- [FFmpeg 8.1 Windows x64 GPL shared SDK](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)。选择名称含 `win64-gpl-shared` 的 8.1 构建，解压后应有 `bin`、`include`、`lib` 和 `LICENSE.txt`。软件编解码使用 libx264、libx265、libaom-av1 和 libdav1d。
+- [FFmpeg 8.1 Windows x64 GPL shared SDK](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)。选择名称含 `win64-gpl-shared` 的 8.1 构建，解压后应有 `bin`、`include`、`lib` 和 `LICENSE.txt`。软件编解码使用 libx264、libx265、libaom-av1 和 libdav1d。 本机音频转换使用同一 SDK 的 `swresample.lib` 和 `swresample-6.dll`。
 
 打开 **x64 Developer PowerShell**，将下面的 Qt 和 FFmpeg 示例路径换成本机的安装目录。
 
@@ -104,6 +104,7 @@ cmake --build build
 - [会话](src/session/)负责配对、授权与重连。[文件传输](src/file_transfer/)处理目录浏览和传输任务。
 - [公共传输](src/transport/)提供 EjyStream 包头、加密认证、防重放、UDP 端点和 Reed-Solomon 纠错。键鼠与视频共用协议和加密实现，各自维护收发状态。
 - [视频引擎](src/video/)负责采集、编解码、视频分片与重组、丢包恢复和 EjyCC 拥塞控制。
+- [本机音频](src/audio/)提供 WASAPI 系统声音回环采集、重采样、Opus 编解码和播放。当前仅测试程序调用，远控会话尚未接入声音。
 
 构建完成后，在同一个终端运行软件编解码、回环网络和 QML 测试。QML 测试需要 Qt Quick Test 和 `qmltestrunner`，请在 Windows 桌面会话中使用与程序相同的 FluentWinUI3 样式。
 
@@ -112,6 +113,8 @@ cmake --build build
 & "$qt\bin\qmltestrunner.exe" -input .\tests\qml -style FluentWinUI3 -o "build/qml-tests.txt,txt"
 Get-Content .\build\qml-tests.txt -Tail 2
 ```
+
+音频软件回归在内存中验证 44.1 和 48 kHz 转换、声道、静音和 Opus 编解码。要实测默认立体声输出设备，单独运行 `.\build\kivovik_phase_one_tests.exe --audio-loopback`。测试会播放半秒轻声双音，回环采集系统混音并检查左右声道。采集内容只在内存中分析，不保存或回放。
 
 软件回归用 HEVC RExt 红蓝细线检查全色度码流，覆盖两端能力协商和原生首帧显示失败后的双子帧重试。运行 `.\build\kivovik_phase_one_tests.exe --startup-desktop --444` 可检查 H.264 真实桌面经本机 UDP 回环传输、硬解和刷新。追加 `--hevc` 或 `--av1` 可检查对应格式。
 

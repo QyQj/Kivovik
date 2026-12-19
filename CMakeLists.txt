@@ -26,6 +26,20 @@ set_target_properties(kcp PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_include_directories(kcp SYSTEM INTERFACE "$<BUILD_INTERFACE:${kcp_SOURCE_DIR}>")
 configure_file("${kcp_SOURCE_DIR}/LICENSE" "${CMAKE_CURRENT_BINARY_DIR}/licenses/KCP.txt" COPYONLY)
 
+FetchContent_Declare(opus
+    URL https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+    EXCLUDE_FROM_ALL
+)
+block()
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_TESTING OFF)
+    set(OPUS_STATIC_RUNTIME OFF)
+    set(CMAKE_AUTOMOC OFF)
+    set(CMAKE_AUTOUIC OFF)
+    FetchContent_MakeAvailable(opus)
+    configure_file("${opus_SOURCE_DIR}/COPYING" "${CMAKE_CURRENT_BINARY_DIR}/licenses/Opus.txt" COPYONLY)
+endblock()
+
 set(FFMPEG_ROOT "" CACHE PATH "FFmpeg 8.1 Windows x64 shared SDK")
 foreach(component IN ITEMS avcodec-62 avutil-60 swresample-6 swscale-9)
     configure_file("${FFMPEG_ROOT}/bin/${component}.dll" "${CMAKE_CURRENT_BINARY_DIR}/${component}.dll" COPYONLY)
@@ -109,6 +123,7 @@ add_subdirectory(src/transport)
 add_subdirectory(src/input)
 add_subdirectory(src/file_transfer)
 add_subdirectory(src/session)
+add_subdirectory(src/audio)
 add_subdirectory(src/video)
 add_subdirectory(src/app)
 

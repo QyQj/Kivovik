@@ -1,6 +1,7 @@
 # 这些测试实现属于被测模块，可直接导入其私有分区。
 target_sources(kivovik_core
     PRIVATE
+        audio/loopback_timeline.cpp
         session/discovery_records.cpp
         session/protocol_version.cpp
         transport/v2_gso_transport.cpp
@@ -15,6 +16,7 @@ target_sources(kivovik_phase_one_tests
         test_support.ixx
     PRIVATE
         phase_one.cpp
+        audio/local_audio.cpp
         settings.cpp
         test_support.cpp
         input/game_mouse_motion.cpp
