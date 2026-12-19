@@ -719,6 +719,9 @@ Item {
             bridge.controlling = false
             bridge.recoveryStage = "grace"
             bridge.statusChanged()
+            const hint = findChild(remote, "fullScreenHint")
+            verify(!!hint, "Object exists")
+            tryCompare(hint, "visible", false)
             compare(remote.sessionShown, true)
             verify(!findChild(remote, "recoveryOverlay"))
             for (const stage of ["waiting", "reconnecting", "restoring"]) {
@@ -727,6 +730,7 @@ Item {
                 const overlay = findChild(remote, "recoveryOverlay")
                 verify(!!overlay, "Object exists")
                 tryCompare(overlay, "visible", true)
+                compare(overlay.color, overlay.palette.window)
                 compare(remote.visibility, Window.FullScreen)
             }
             bridge.controlling = true
@@ -743,6 +747,60 @@ Item {
             bridge.statusChanged()
             remote.close()
             tryCompare(bridge, "disconnects", 1)
+        }
+        function test_fullScreenHint() {
+            connectAs(true)
+            const hint = findChild(remote, "fullScreenHint")
+            const bar = findChild(remote, "fullScreenBar")
+            verify(!!hint && !!bar, "Object exists")
+            compare(hint.visible, false)
+            bridge.toggleFullScreenRequested()
+            tryCompare(remote, "fullScreen", true)
+            mouseMove(remote.contentItem, 100, 100)
+            tryCompare(hint, "visible", true)
+            verify(hint.height > 0 && hint.height <= 8 && hint.width < bar.width)
+            verify(Math.abs(hint.mapToItem(remote.contentItem, hint.width / 2, 0).x - remote.width / 2) <= 1)
+            mouseMove(hint, hint.width / 2, hint.height - 1)
+            tryCompare(bar, "visible", true)
+            tryCompare(hint, "visible", false)
+            mouseMove(bar, bar.width / 2, bar.height / 2)
+            tryCompare(bar, "hovered", true)
+            mouseMove(remote.contentItem, 100, 100)
+            tryCompare(bar, "visible", false)
+            tryCompare(hint, "visible", true)
+            bridge.gameMouse = true
+            tryCompare(hint, "visible", false)
+            mouseMove(remote.contentItem, remote.width / 2, 1)
+            tryCompare(bar, "visible", false)
+        }
+        function test_fullScreenColors() {
+            connectAs(true)
+            bridge.toggleFullScreenRequested()
+            tryCompare(remote, "fullScreen", true)
+            bridge.inputReleased()
+            const bar = findChild(remote, "fullScreenBar")
+            const status = findChild(remote, "connectionStatusBar")
+            const exit = findChild(remote, "exitFullScreen")
+            verify(!!bar && !!status && !!exit, "Object exists")
+            tryCompare(bar, "visible", true)
+            remote.detailsOpen = true
+            const details = findChild(remote, "connectionDetails")
+            const stats = findChild(remote, "connectionStats")
+            verify(!!details && !!stats, "Object exists")
+            try {
+                for (const scheme of [Qt.Light, Qt.Dark]) {
+                    Application.styleHints.colorScheme = scheme
+                    const dark = scheme === Qt.Dark
+                    for (const panel of [bar.background, status, details]) {
+                        tryVerify(() => panel.color.a === 1 && (panel.color.hslLightness < 0.5) === dark)
+                    }
+                    tryVerify(() => (exit.palette.buttonText.hslLightness > 0.5) === dark)
+                    tryVerify(() => (status.foreground.hslLightness > 0.5) === dark)
+                    tryVerify(() => (stats.color.hslLightness > 0.5) === dark)
+                }
+            } finally {
+                Application.styleHints.colorScheme = Qt.Unknown
+            }
         }
         function test_fullScreenRelease() {
             connectAs(true)

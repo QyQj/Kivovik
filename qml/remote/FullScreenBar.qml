@@ -1,5 +1,5 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.FluentWinUI3
 import QtQuick.Layouts
 
 ToolBar {
@@ -11,6 +11,14 @@ ToolBar {
     signal resumeRequested()
     signal menuRequested(Item button)
     hoverEnabled: true
+    leftPadding: 8
+    rightPadding: 8
+    topPadding: 4
+    bottomPadding: 4
+    background: FloatingPanel {
+        topLeftRadius: 0
+        topRightRadius: 0
+    }
     implicitWidth: actions.implicitWidth + leftPadding + rightPadding
     implicitHeight: actions.implicitHeight + topPadding + bottomPadding
     RowLayout {

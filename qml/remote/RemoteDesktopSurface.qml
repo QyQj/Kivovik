@@ -6,7 +6,7 @@ Rectangle {
     required property QtObject bridge
     required property bool inputAvailable
     property alias inputTarget: inputArea
-    color: "#000000"
+    color: desktop.visible ? "black" : palette.window
 
     Image {
         id: desktop
@@ -26,7 +26,6 @@ Rectangle {
         visible: !desktop.visible
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.Wrap
-        color: "#e4eeff"
         text: surface.bridge.desktopMessage || qsTr("正在等待远端画面…")
     }
 
@@ -35,7 +34,6 @@ Rectangle {
         anchors.bottom: parent.bottom
         anchors.margins: 8
         width: 300
-        textColor: "#ffdc9f"
         lines: [
             surface.bridge.inputNotice,
             surface.bridge.videoSettingsPending ? qsTr("正在应用画面设置…") : surface.bridge.videoSettingsNotice

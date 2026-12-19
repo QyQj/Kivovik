@@ -1,12 +1,12 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 
-Rectangle {
+FloatingPanel {
     id: panel
     required property list<string> lines
-    required property color textColor
     visible: panel.lines.length > 0
     height: rows.implicitHeight + 12
-    color: "#b8000000"
     radius: 6
 
     Column {
@@ -32,7 +32,7 @@ Rectangle {
                 verticalAlignment: Text.AlignVCenter
                 font.family: "Consolas"
                 font.pixelSize: 13
-                color: panel.textColor
+                color: panel.warningText
             }
         }
     }

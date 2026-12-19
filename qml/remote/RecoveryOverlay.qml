@@ -7,7 +7,7 @@ Rectangle {
     objectName: "recoveryOverlay"
     required property QtObject bridge
     readonly property bool expired: bridge.recoveryStage === "expired"
-    color: "#000000"
+    color: palette.window
 
     ColumnLayout {
         anchors.centerIn: parent
@@ -24,7 +24,6 @@ Rectangle {
             Layout.alignment: Qt.AlignHCenter
             font.pixelSize: 22
             font.weight: Font.DemiBold
-            color: "#ffffff"
             text: {
                 switch (overlay.bridge.recoveryStage) {
                 case "waiting": return qsTr("连接中断，正在等待网络恢复…")
@@ -37,7 +36,7 @@ Rectangle {
         Label {
             objectName: "recoveryDetails"
             Layout.alignment: Qt.AlignHCenter
-            color: "#c5c5c5"
+            color: Qt.alpha(overlay.palette.windowText, 0.75)
             text: {
                 if (overlay.expired)
                     return qsTr("请检查网络和对端状态后重试。")

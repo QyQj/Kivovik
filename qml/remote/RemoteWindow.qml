@@ -232,9 +232,28 @@ ApplicationWindow {
         anchors.top: parent.top
         anchors.horizontalCenter: parent.horizontalCenter
         width: floatingBar.width
-        height: 5
-        enabled: remoteWindow.fullScreen && !remoteWindow.bridge.gameMouse
+        height: 8
+        visible: remoteWindow.fullScreen && !remoteWindow.recovering && !remoteWindow.bridge.gameMouse
         HoverHandler { id: topEdge }
+        FloatingPanel {
+            id: hint
+            objectName: "fullScreenHint"
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: 46
+            height: parent.height
+            visible: !floatingBar.visible
+            topLeftRadius: 0
+            topRightRadius: 0
+            radius: 6
+            Accessible.ignored: true
+            Rectangle {
+                anchors.centerIn: parent
+                width: 20
+                height: 2
+                radius: 1
+                color: Qt.alpha(hint.foreground, 0.75)
+            }
+        }
     }
     FullScreenBar {
         id: floatingBar

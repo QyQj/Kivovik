@@ -11,8 +11,8 @@ ToolButton {
     required property int severity
     required property bool dark
     readonly property string severityLabel: ["", qsTr("轻度"), qsTr("中度"), qsTr("重度")][severity]
-    readonly property color darkInk: ["transparent", "#ffe067", "#ff983f", "#ff626e"][severity]
-    readonly property color ink: dark ? darkInk : ["transparent", "#846100", "#b44b00", "#bd132b"][severity]
+    readonly property color ink: dark ? ["transparent", "#ffe067", "#ff983f", "#ff626e"][severity]
+                                      : ["transparent", "#846100", "#a84400", "#bd132b"][severity]
     visible: severity > 0
 
     implicitWidth: 28

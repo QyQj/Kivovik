@@ -3,7 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.FluentWinUI3
 
-Rectangle {
+FloatingPanel {
     id: bar
 
     required property int elapsedSeconds
@@ -19,8 +19,6 @@ Rectangle {
     required property bool expanded
     signal toggleRequested()
 
-    readonly property bool dark: floating || signalButton.palette.window.hslLightness < 0.5
-    readonly property color foreground: floating ? "#f4f7fb" : signalButton.palette.windowText
     readonly property real latency: rttMs < 1 ? rttMs : Math.round(rttMs)
     readonly property int level: latency < 0 ? 0 : latency <= 30 ? 4 : latency <= 60 ? 3 : latency < 100 ? 2 : 1
     readonly property string quality: [qsTr("等待测量"), qsTr("信号差"), qsTr("信号一般"), qsTr("信号良好"), qsTr("信号优")][level]
@@ -28,7 +26,7 @@ Rectangle {
         switch (level) {
         case 4: return dark ? "#50e2aa" : "#06734d"
         case 3: return dark ? "#67cfff" : "#00689a"
-        case 2: return dark ? "#ffca68" : "#925100"
+        case 2: return warningText
         case 1: return dark ? "#ff827c" : "#b42324"
         default: return Qt.alpha(foreground, 0.55)
         }
@@ -37,10 +35,8 @@ Rectangle {
 
     implicitWidth: indicators.implicitWidth + (floating ? 8 : 0)
     implicitHeight: indicators.implicitHeight + (floating ? 8 : 0)
-    color: floating ? "#ec141b25" : "transparent"
-    radius: 9
+    color: floating ? palette.window : "transparent"
     border.width: floating ? 1 : 0
-    border.color: "#32ffffff"
 
     function grade(value: real, mild: real, moderate: real, severe: real): int {
         return value >= severe ? 3 : value >= moderate ? 2 : value >= mild ? 1 : 0

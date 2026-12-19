@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(Kivovik VERSION 0.5.53 LANGUAGES C CXX)
+project(Kivovik VERSION 0.5.54 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_GENERATOR MATCHES "^Ninja")
     message(FATAL_ERROR "Kivovik requires Windows, MSVC and Ninja.")
@@ -145,6 +145,7 @@ qt_add_qml_module(Kivovik
         qml/remote/ConnectionAlertButton.qml
         qml/remote/ConnectionDetails.qml
         qml/remote/RecoveryOverlay.qml
+        qml/remote/FloatingPanel.qml
         qml/remote/FullScreenBar.qml
         qml/remote/FileWindow.qml
         qml/remote/FilePane.qml

@@ -3,7 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.FluentWinUI3
 
-Rectangle {
+FloatingPanel {
     id: details
 
     required property string stats
@@ -16,9 +16,6 @@ Rectangle {
     signal closeRequested()
 
     implicitHeight: 54 + body.implicitHeight
-    color: "#f2141b25"
-    radius: 10
-    border.color: "#38ffffff"
 
     MouseArea {
         anchors.fill: parent
@@ -41,7 +38,7 @@ Rectangle {
         height: 42
         verticalAlignment: Text.AlignVCenter
         text: qsTr("连接信息 · %1").arg(details.quality)
-        color: "#ffffff"
+        color: details.foreground
         font.pixelSize: 15
         font.weight: Font.DemiBold
     }
@@ -62,15 +59,15 @@ Rectangle {
             text: "\ue8bb"
             font.family: "Segoe Fluent Icons"
             font.pixelSize: 11
-            color: "#ffffff"
+            color: details.foreground
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
         }
         background: Rectangle {
             radius: 5
-            color: closeButton.down ? "#44ffffff" : closeButton.hovered ? "#26ffffff" : "transparent"
+            color: Qt.alpha(details.foreground, closeButton.down ? 0.18 : closeButton.hovered ? 0.10 : 0)
             border.width: closeButton.visualFocus ? 2 : 0
-            border.color: "#ffffff"
+            border.color: details.foreground
         }
     }
 
@@ -78,7 +75,7 @@ Rectangle {
         y: 41
         height: 1
         width: parent.width
-        color: "#24ffffff"
+        color: Qt.alpha(details.foreground, 0.14)
     }
 
     ScrollView {
@@ -107,7 +104,7 @@ Rectangle {
                     text: modelData.Accessible.name
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
-                    color: modelData.darkInk
+                    color: modelData.ink
                     font.pixelSize: 13
                     font.weight: Font.DemiBold
                 }
@@ -120,7 +117,7 @@ Rectangle {
                 text: details.stats || qsTr("正在等待串流统计…")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
-                color: "#f2f6fc"
+                color: details.foreground
                 font.family: "Consolas"
                 font.pixelSize: 13
                 lineHeight: 1.25
@@ -133,7 +130,7 @@ Rectangle {
                 visible: text.length > 0
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
-                color: "#ffca68"
+                color: details.warningText
                 font.pixelSize: 13
             }
 
@@ -141,7 +138,7 @@ Rectangle {
                 x: 14
                 visible: details.capturing
                 text: details.gameMouse ? qsTr("游戏鼠标") : qsTr("桌面指针")
-                color: "#b6c6db"
+                color: Qt.alpha(details.foreground, 0.75)
                 font.pixelSize: 13
             }
         }
