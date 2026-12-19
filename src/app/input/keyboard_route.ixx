@@ -13,6 +13,7 @@ public:
     bool begin(const std::bitset<256>& down);
     bool localHold(unsigned vk, bool down);
     bool held() const;
+    bool pasteShortcut() const;
     static int scanFor(unsigned vk, unsigned scan, bool extended);
     std::pair<KeyRoute, int> decide(unsigned vk, unsigned scan, bool extended, bool down, bool active);
 };

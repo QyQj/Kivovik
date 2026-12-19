@@ -49,7 +49,7 @@ ApplicationWindow {
     Connections {
         target: window.files
         function onUploaded() {
-            if (window.controlling)
+            if (window.controlling && window.visible)
                 window.files.listRemote(window.files.remotePath)
         }
         function onExternalFiles(paths) { window.confirmUpload(paths) }
@@ -95,6 +95,7 @@ ApplicationWindow {
                 from: 1
                 to: 1000
                 value: 8
+                onValueModified: window.files.limitMbps = value
                 editable: true
                 enabled: !window.busy
                 Accessible.name: qsTr("传输限速")
@@ -157,52 +158,11 @@ ApplicationWindow {
         onAccepted: if (window.canUpload && window.visible)
             window.files.transfer(true, Array.from(selectedFiles, url => window.files.localName(url)), limit.value, true)
     }
-    Dialog {
+    UploadConfirmation {
         id: confirm
-        objectName: "confirmUpload"
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(window.width - 64, 540)
-        modal: true
-        title: qsTr("确认上传 %1 项").arg(window.incoming.length)
-        contentItem: ColumnLayout {
-            spacing: 12
-            SharedPathView {
-                Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(60, contentHeight)
-                text: qsTr("上传到 %1 的 %2").arg(window.bridge.peerName).arg(window.files.remotePath)
-            }
-            ListView {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                Layout.minimumHeight: 48
-                Layout.preferredHeight: Math.min(220, Math.max(48, count * 32))
-                clip: true
-                model: window.incoming
-                ScrollBar.vertical: ScrollBar {}
-                delegate: Label {
-                    required property string modelData
-                    width: ListView.view.width - 14
-                    text: modelData
-                    wrapMode: Text.WrapAnywhere
-                    textFormat: Text.PlainText
-                    bottomPadding: 4
-                }
-            }
-        }
-        footer: DialogButtonBox {
-            Button {
-                objectName: "confirmFiles"
-                text: qsTr("上传")
-                highlighted: true
-                enabled: window.canUpload && window.incoming.length > 0
-                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
-            }
-            Button {
-                text: qsTr("取消")
-                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
-            }
-        }
+        paths: window.incoming
+        destination: qsTr("上传到 %1 的 %2").arg(window.bridge.peerName).arg(window.files.remotePath)
+        canUpload: window.canUpload
         onAccepted: if (window.canUpload) window.files.transfer(true, window.incoming, limit.value, true)
         onClosed: window.incoming = []
     }

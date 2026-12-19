@@ -1,4 +1,7 @@
 module;
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QSslSocket>
 #include <QtEndian>
 
@@ -19,6 +22,7 @@ bool validClipboardSize(ClipboardFormat format, std::size_t bytes)
     if (!bytes) return false;
     switch (format) {
     case ClipboardFormat::text: return bytes <= maxClipboardTextBytes;
+    case ClipboardFormat::files: return bytes <= maxClipboardPngBytes;
     case ClipboardFormat::png: return bytes <= maxClipboardPngBytes;
     default: return false;
     }
@@ -29,7 +33,23 @@ bool Session::sendClipboard(std::uint64_t session, ClipboardContent content)
 {
     auto& s = *impl;
     if (!session || session != s.view.clipboardSession || s.view.recovery != RecoveryStage::none
-        || !validClipboardSize(content.format, content.bytes.size())) return false;
+        || (content.format == ClipboardFormat::files && !s.view.directFiles)) return false;
+    if (content.format == ClipboardFormat::files) {
+        // An empty array tells the host a local selection replaced its clipboard.
+        // The host cannot initiate a request for files on the controller.
+        if (s.incoming == content.files.empty() || content.files.size() > 50000) return false;
+        QJsonArray names;
+        std::size_t chars = 0;
+        for (const auto& path : content.files) {
+            if ((chars += path.size()) > 8 * 1024 * 1024) return false;
+            const QFileInfo info(QString::fromStdWString(path));
+            if (!info.isAbsolute() || info.fileName().isEmpty()) return false;
+            names.append(info.fileName());
+        }
+        content.bytes = QJsonDocument(names).toJson(QJsonDocument::Compact).toStdString();
+    } else if (!content.files.empty()) return false;
+    if (!validClipboardSize(content.format, content.bytes.size())) return false;
+    s.clipboardSources = std::move(content.files);
 
     // Advance the shared logical clock. The controller wins simultaneous copies.
     content.revision = (s.view.clipboardRevision / 2 + 1) * 2 + (s.incoming ? 0 : 1);
@@ -88,7 +108,8 @@ bool session_detail::Context::readClipboard()
     const auto revision = qFromBigEndian<quint64>(header.constData() + 2);
     const auto total = qFromBigEndian<quint32>(header.constData() + 10);
     const auto offset = qFromBigEndian<quint32>(header.constData() + 14);
-    if (!validClipboardSize(format, total) || offset >= total || revision < 2 || revision >= (1ull << 63)
+    if ((format == ClipboardFormat::files && !view.directFiles)
+        || !validClipboardSize(format, total) || offset >= total || revision < 2 || revision >= (1ull << 63)
         || (revision & 1) != incoming
         || (offset && (!receivingClipboard || receivingClipboard->format != format
             || receivingClipboard->revision != revision || clipboardExpected != total
@@ -112,6 +133,26 @@ bool session_detail::Context::readClipboard()
     }
     if (bytes.size() == total) {
         if (revision > view.clipboardRevision && view.recovery == RecoveryStage::none) {
+            if (format == ClipboardFormat::files) {
+                const auto json = QJsonDocument::fromJson(QByteArray::fromRawData(bytes.data(), bytes.size()));
+                const auto names = json.array();
+                if (!json.isArray() || incoming != names.isEmpty() || names.size() > 50000) {
+                    finish(L"文件剪贴板清单无效。");
+                    return false;
+                }
+                std::size_t chars = 0;
+                for (const auto& entry : names) {
+                    const auto name = entry.toString();
+                    if (name.isEmpty() || name.size() > 255 || name.contains('/') || name.contains('\\')
+                        || name.contains(QChar::Null) || (chars += name.size()) > 8 * 1024 * 1024) {
+                        finish(L"文件剪贴板名称无效。");
+                        return false;
+                    }
+                    receivingClipboard->files.push_back(name.toStdWString());
+                }
+                bytes.clear();
+            }
+            clipboardSources.clear();
             view.clipboardRevision = revision;
             sendingClipboard.reset();
             receivedClipboard = std::move(receivingClipboard);

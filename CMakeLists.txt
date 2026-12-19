@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(Kivovik VERSION 0.5.54 LANGUAGES C CXX)
+project(Kivovik VERSION 0.5.55 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_GENERATOR MATCHES "^Ninja")
     message(FATAL_ERROR "Kivovik requires Windows, MSVC and Ninja.")
@@ -103,7 +103,7 @@ target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES src/settings.ixx
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
-target_link_libraries(kivovik_core PRIVATE Qt6::Network VPL kcp advapi32 avrt bcrypt crypt32 d3d11 dnsapi dxgi gdi32 ncrypt ole32 oleaut32 runtimeobject user32 winmm ws2_32)
+target_link_libraries(kivovik_core PRIVATE Qt6::Network VPL kcp advapi32 avrt bcrypt crypt32 d3d11 dnsapi dxgi gdi32 ncrypt ole32 oleaut32 runtimeobject shell32 user32 winmm ws2_32)
 
 set(KIVOVIK_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/Kivovik.ico")
 configure_file(src/app/version.rc.in Kivovik.rc @ONLY)
@@ -148,6 +148,8 @@ qt_add_qml_module(Kivovik
         qml/remote/FloatingPanel.qml
         qml/remote/FullScreenBar.qml
         qml/remote/FileWindow.qml
+        qml/remote/RemoteFileDrop.qml
+        qml/remote/UploadConfirmation.qml
         qml/remote/FilePane.qml
         qml/remote/SharedPathView.qml
         qml/remote/TransferRow.qml

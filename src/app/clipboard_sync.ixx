@@ -6,7 +6,8 @@ import kivovik.session;
 namespace kivovik {
 export class ClipboardSync {
 public:
-    explicit ClipboardSync(SessionService& service);
+    ClipboardSync(SessionService& service, std::function<void(FileRequest)> transfer);
+    bool pasteFiles();
     ~ClipboardSync();
 
     void setSession(const SessionStatus& status);

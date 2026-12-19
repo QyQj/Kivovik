@@ -84,6 +84,12 @@ Item {
         })
         property QtObject files: QtObject {
             property bool opening: false
+            property string directNotice: ""
+            property int limitMbps: 8
+            property var dropped: []
+            signal desktopFiles(var paths, real x, real y)
+            function observeDesktopDrop(window, pane) {}
+            function dropFiles(paths, x, y) { dropped = [paths[0], x, y] }
             property var targetWindow: null
             property bool busy: false
             property var task: ({})
@@ -219,10 +225,41 @@ Item {
             compare(notice.visible, false)
             verify(!findChild(main, "shareSystemAudio"))
         }
+        function test_desktopDrop() {
+            connectAs(true)
+            const area = findChild(remote, "remoteFileDrop")
+            verify(!!area, "Object exists")
+            bridge.files.dropped = []
+            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
+            bridge.desktopChanged()
+            tryVerify(() => area.enabled && area.width > 50 && area.height > 50)
+            const paths = ["C:/example/文件.bin", "C:/example/资料"]
+            bridge.files.desktopFiles(paths, -1, 20)
+            compare(area.confirming, false)
+            bridge.files.desktopFiles(paths, area.width - 1, 0)
+            tryCompare(area, "confirming", true)
+            compare(bridge.files.dropped.length, 0)
+            tryCompare(bridge.inputArea, "enabled", false)
+            const dialog = findChild(area, "confirmUpload")
+            verify(!!dialog, "Object exists")
+            tryCompare(dialog, "opened", true)
+            mouseClick(findChild(dialog, "confirmFiles"))
+            tryCompare(bridge.files, "dropped", [paths[0], 65535, 0])
+            tryCompare(area, "confirming", false)
+            bridge.files.desktopFiles(paths, 12, 12)
+            tryCompare(area, "confirming", true)
+            bridge.recoveryStage = "waiting"
+            bridge.statusChanged()
+            tryCompare(area, "confirming", false)
+            tryCompare(area, "paths", [])
+            compare(bridge.files.dropped, [paths[0], 65535, 0])
+        }
         function test_mouseAfterFocusChange() {
             connectAs(true)
             tryCompare(remote, "active", true)
             const area = bridge.inputArea
+            tryCompare(remote, "visibility", Window.Maximized)
+            waitForRendering(remote.contentItem)
             mouseMove(remote.contentItem, remote.width / 2, remote.height / 2)
             bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
             bridge.desktopChanged()

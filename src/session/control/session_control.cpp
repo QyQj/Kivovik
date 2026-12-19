@@ -120,7 +120,7 @@ void session_detail::Context::encrypted()
     }
     lastControlRead = Clock::now();
     QJsonObject hello{{"type", "hello"}, {"version", streamSessionVersion},
-                      {"name", QString::fromStdWString(localName)}, {"canReconnect", true}, {"clipboard", 1},
+                      {"name", QString::fromStdWString(localName)}, {"canReconnect", true}, {"clipboard", 1}, {"directFiles", 1},
                       {"commit", hexField(commitment(localFingerprint, localSecret))}};
     if (soundDevices) {
         hello.insert("systemAudio", 1);
@@ -247,6 +247,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
             return false;
         peerCanReconnect = message.value("canReconnect").toBool();
         peerClipboard = message.value("clipboard").toInt() == 1;
+        peerDirectFiles = peerClipboard && message.value("directFiles").toInt() == 1;
         view.audioSupported = soundDevices && message.value("systemAudio").toInt() == 1;
         view.adaptiveAudio = view.audioSupported && message.value("audioRecovery").toInt() == 1;
         peerAudioClock = view.adaptiveAudio && message.value("audioClock").toInt() == 1;
@@ -280,6 +281,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         view.message = incoming ? L"请核对配对码。允许远控后，对端可控制键鼠、浏览本机固定磁盘并传输文件。"
                                 : L"请在两台电脑上核对本次配对码。";
         if (peerClipboard) view.message += L" 远控期间会双向同步新复制的文字和图片。";
+        if (peerDirectFiles) view.message += L" 复制文件会共享选择信息，粘贴时传输。";
         if (store.contains(peerGroup() + "name")) confirmPairing(true);
         return true;
     }
@@ -338,6 +340,7 @@ void session_detail::Context::checkApprovals()
     view.state = SessionState::authorizing;
     view.message = L"对端请求查看主显示器、控制键鼠并传输文件。";
     if (peerClipboard) view.message += L" 双方新复制的文字和图片会自动同步。";
+    if (peerDirectFiles) view.message += L" 复制文件会共享选择信息，粘贴时传输。";
     const auto grant = store.value(peerGroup() + desktopPermission);
     if (grant.toBool() || (authorizationPolicy == AuthorizationPolicy::automatic && !grant.isValid()))
         authorize(true);

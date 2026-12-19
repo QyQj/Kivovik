@@ -350,6 +350,7 @@ void session_detail::Context::startActiveSession()
     view.message = incoming ? L"正在共享主显示器，对端可控制键鼠并传输文件。" : L"已连接。";
     if (peerClipboard) {
         view.clipboardSession = nextClipboardSession++;
+        view.directFiles = peerDirectFiles;
         view.message += L" 正在同步剪贴板文字和图片。";
     }
     if (!incoming) {

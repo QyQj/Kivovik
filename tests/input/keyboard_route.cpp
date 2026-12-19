@@ -50,6 +50,19 @@ void checkKeyboardRoute()
     require(press(VK_LCONTROL, 0x1d) == std::pair{KeyRoute::remote, 0x1d}
             && press('C').first == KeyRoute::remote && up('C').first == KeyRoute::remote
             && up(VK_LCONTROL).second == 0x1d, "Handle a virtual Ctrl+C with no scan and a hardware modifier");
+    for (const auto ctrl : {VK_LCONTROL, VK_RCONTROL}) {
+        press(ctrl);
+        require(press('V').first == KeyRoute::remote && keys.pasteShortcut(),
+                "Recognize Ctrl+V from captured modifiers even when Windows did not receive Ctrl");
+        for (const auto modifier : {VK_LSHIFT, VK_RMENU, VK_LWIN}) {
+            press(modifier);
+            require(!keys.pasteShortcut(), "Leave modified paste combinations unchanged");
+            up(modifier);
+        }
+        up('V');
+        require(!keys.pasteShortcut(), "Do not repeat a file paste at key-up");
+        up(ctrl);
+    }
     for (auto key : {VK_F11, VK_ESCAPE, VK_TAB, VK_F4, VK_LWIN, VK_RWIN}) {
         require(press(key).first == KeyRoute::remote && up(key).first == KeyRoute::remote, "Pass regular system keys");
     }

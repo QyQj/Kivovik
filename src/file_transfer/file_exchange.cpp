@@ -31,7 +31,10 @@ void hostExchange(FileStream& stream, FileRequest request)
 {
     const auto path = stream.text();
     if (request.operation == FileOperation::upload) {
-        receiveFiles(stream, Directory(path), {});
+        receiveFiles(stream, Directory(request.target == FileTarget::directory
+            ? path : QString::fromStdWString(request.remoteDirectory)), {});
+    } else if (request.clipboardRevision) {
+        sendFiles(stream, request, nullptr);
     } else if (request.operation == FileOperation::download) {
         const Directory source(path);
         const auto count = stream.number(maxEntries);
@@ -71,11 +74,13 @@ void clientExchange(FileStream& stream, const FileRequest& request)
         sendFiles(stream, request, nullptr);
     } else if (request.operation == FileOperation::download) {
         Directory destination(QString::fromStdWString(request.localDirectory));
-        stream.put(request.names.size());
-        for (const auto& input : request.names) {
-            const auto name = QString::fromStdWString(input);
-            validateName(name);
-            stream.text(name);
+        if (!request.clipboardRevision) {
+            stream.put(request.names.size());
+            for (const auto& input : request.names) {
+                const auto name = QString::fromStdWString(input);
+                validateName(name);
+                stream.text(name);
+            }
         }
         receiveFiles(stream, destination, request.names);
     } else {

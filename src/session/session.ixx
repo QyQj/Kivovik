@@ -64,12 +64,14 @@ struct PresentationTiming {
 
 std::wstring streamLogDirectory();
 
-enum class ClipboardFormat : std::uint8_t { text = 1, png = 2 };
+enum class ClipboardFormat : std::uint8_t { text = 1, png = 2, files = 3 };
 
 struct ClipboardContent {
     ClipboardFormat format;
     std::string bytes;
     std::uint64_t revision = 0;
+    // The host offers absolute local sources. Only their leaf names cross the wire.
+    std::vector<std::wstring> files;
 };
 
 inline constexpr std::size_t maxClipboardTextBytes = 1024 * 1024;
@@ -98,6 +100,7 @@ struct SessionStatus {
     int audioBufferMs{}, audioCorrectionPpm{};
     unsigned audioWireKbps{};
     std::uint64_t audioSettled{}, audioMissing{}, audioRecovered{}, audioPlcMs{}, audioLate{}, audioUnderruns{};
+    bool directFiles = false;
     std::uint64_t clipboardSession = 0;
     std::uint64_t clipboardRevision = 0;
     std::wstring peerName;

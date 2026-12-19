@@ -57,6 +57,8 @@ struct Context : QObject {
     unsigned deviceRetries{};
     audio::Quality hostAudioTarget = audio::Quality::standard;
     bool peerClipboard = false;
+    bool peerDirectFiles = false;
+    std::vector<std::wstring> clipboardSources;
     std::uint64_t nextClipboardSession = 1;
     std::optional<ClipboardContent> sendingClipboard;
     std::size_t clipboardSent = 0;

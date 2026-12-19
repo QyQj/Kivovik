@@ -109,7 +109,8 @@ public:
         }
         shortcutSetting = std::clamp(preferences.value("input/shortcutMode", 0).toInt(), 0, 2);
         input.setShortcutMode(shortcutSetting);
-        input.setLocalActions([this] { emit inputReleased(); }, [this] { emit toggleFullScreenRequested(); });
+        input.setLocalActions([this] { emit inputReleased(); }, [this] { emit toggleFullScreenRequested(); },
+                              [this] { return clipboard.pasteFiles(); });
         bool validSpeed = false;
         const int speedPercent = preferences.value("input/gameMouseSpeedPercent", 100).toInt(&validSpeed);
         if (validSpeed) input.setGameMouseSpeedPercent(speedPercent);
@@ -515,7 +516,7 @@ private:
     bool trustedRefreshPending = false;
     SessionService session;
     SessionStatus view;
-    ClipboardSync clipboard{session};
+    ClipboardSync clipboard{session, [this](FileRequest request) { startDirectTransfer(filePanel, std::move(request)); }};
     QObject* filePanel = createFilePanel(session, view, this);
     std::string hostCaptureError;
     std::optional<VideoCapabilities> previousVideoCapabilities;

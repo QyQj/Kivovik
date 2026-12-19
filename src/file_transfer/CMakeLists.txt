@@ -1,6 +1,9 @@
 target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES
         files.ixx
+        shell_folder.ixx
+    PRIVATE
+        shell_folder.cpp
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES FILES
         file_channel.cpp
         file_exchange.cpp

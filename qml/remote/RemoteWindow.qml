@@ -64,8 +64,10 @@ ApplicationWindow {
         onActivated: remoteWindow.toggleFullScreen()
     }
 
-    Component.onCompleted: bridge.observeDisplay(remoteWindow, surface.inputTarget,
-                                                 titleBar.dragRegion, titleBar.maximizeButton)
+    Component.onCompleted: {
+        bridge.observeDisplay(remoteWindow, surface.inputTarget, titleBar.dragRegion, titleBar.maximizeButton)
+        bridge.files.observeDesktopDrop(remoteWindow, surface.dropTarget)
+    }
     onVisibilityChanged: function(current) {
         const previous = lastVisibility
         lastVisibility = current
@@ -173,7 +175,8 @@ ApplicationWindow {
             Layout.maximumWidth: remoteWindow.visibility === Window.Maximized ? remoteWindow.screen.width : -1
             Layout.alignment: Qt.AlignHCenter
             bridge: remoteWindow.bridge
-            inputAvailable: remoteWindow.sessionShown && !remoteWindow.recovering && remoteWindow.active
+            inputAvailable: dropAvailable && remoteWindow.active
+            dropAvailable: remoteWindow.sessionShown && !remoteWindow.recovering
                             && remoteWindow.visibility !== Window.Minimized
                             && !remoteWindow.controlCenterVisible && !remoteWindow.switching
                             && !remoteWindow.bridge.files.opening && !floatingBar.visible

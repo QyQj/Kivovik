@@ -42,6 +42,7 @@ void checkFileTransfer()
     host.setAudioSharing(false);
     connectAndAuthorize(controller, host, port, true);
     require(!host.startFiles({}), "Only the controlling endpoint can request files");
+    require(host.status().directFiles && controller.status().directFiles, "Negotiate direct file transfer");
     const auto local = listLocalFiles(path("local"));
     require(local.size() == 2 && local.front().directory && local.front().name == L"资料", "Local browsing lists ordinary directories first");
     auto finish = [&](bool success = true, const char* input = "") {
@@ -99,6 +100,45 @@ void checkFileTransfer()
     finish();
     same("download/资料/内容.bin", data);
     same("download/empty", "old");
+    {
+        require(root.mkpath("paste"), "Prepare an independent paste destination");
+        const auto hostSession = host.status().clipboardSession;
+        const auto controllerSession = controller.status().clipboardSession;
+        require(!controller.sendClipboard(controllerSession, {.format = ClipboardFormat::files,
+                    .files = {path("local/empty")}}), "Do not disclose controller paths to the host");
+        require(controller.sendClipboard(controllerSession, {.format = ClipboardFormat::files}),
+                "Offer a controller selection without source paths");
+        std::optional<ClipboardContent> item;
+        waitFor(controller, host, [&] { item = host.takeClipboard(); return item.has_value(); }, "Get file marker");
+        require(item->format == ClipboardFormat::files && item->files.empty() && item->bytes.empty(),
+                "A local copy does not send file content or names");
+        require(host.sendClipboard(hostSession, {.format = ClipboardFormat::files,
+                    .files = {path("host/资料"), path("host/empty"), path("local/empty"), path("local/资料")}}),
+                "Copy files and a directory from multiple folders");
+        waitFor(controller, host, [&] { item = controller.takeClipboard(); return item.has_value(); }, "Get file list");
+        require(item->files == std::vector<std::wstring>{L"资料", L"empty", L"empty", L"资料"} && item->bytes.empty()
+                && !root.exists("paste/资料"), "Offer only base names until paste");
+        FileRequest paste{.operation = FileOperation::download, .localDirectory = path("paste"),
+                          .names = item->files, .clipboardRevision = item->revision};
+        require(controller.startFiles(paste) && !controller.startFiles(paste), "Paste through the single file channel");
+        finish();
+        same("paste/资料/内容.bin", data);
+        same("paste/empty", "old");
+        same("paste/empty (2)", {});
+        same("paste/资料 (2)/内容.bin", data);
+        require(root.exists("paste/资料/空目录"), "Preserve empty subdirectories on paste");
+        require(controller.startFiles(paste), "Allow a second paste of the same selection");
+        finish();
+        same("paste/资料 (3)/内容.bin", data);
+        require(host.sendClipboard(hostSession, {ClipboardFormat::text, "new"}), "Supersede copied files");
+        waitFor(controller, host, [&] { return controller.takeClipboard().has_value(); }, "Observe new clipboard");
+        require(!controller.startFiles(paste), "An old file clipboard cannot be pasted");
+        require(!controller.startFiles({.operation = FileOperation::upload, .names = {path("local/empty")},
+                    .target = FileTarget::drop, .dropX = 65536, .dropY = 0})
+                && !controller.startFiles({.operation = FileOperation::upload, .remoteDirectory = path("host"),
+                    .names = {path("local/empty")}, .target = FileTarget::foreground}),
+                "Reject out-of-frame drops and ambiguous destinations");
+    }
     require(CreateHardLinkW(path("host/linked.bin").c_str(), path("local/资料/内容.bin").c_str(), nullptr),
             "Create hard link inside isolated test directories");
     require(controller.startFiles({FileOperation::download, path("host"), path("download"), {L"linked.bin"}}), "Request hard link");

@@ -18,6 +18,19 @@ class KeyboardCapture : public QObject {
 public:
     std::function<void(InputEvent)> forward;
     std::function<void(bool)> local;
+    std::function<bool()> pasteFiles;
+    bool pasting = false;
+
+    bool handlePaste(unsigned vk, bool down, bool shortcut)
+    {
+        if (vk != 'V') return false;
+        if (pasting) {
+            pasting = down;
+            return true;
+        }
+        pasting = down && shortcut && pasteFiles();
+        return pasting;
+    }
     int mode = 0;
 
     ~KeyboardCapture() override { detach(); }
@@ -30,6 +43,7 @@ public:
     void release()
     {
         armed = false;
+        pasting = false;
         ++generation;
         activeWindow = nullptr;
         if (!held()) detach();
@@ -93,8 +107,10 @@ private:
             }, Qt::QueuedConnection);
             return true;
         }
-        QMetaObject::invokeMethod(this, [this, scan, down, epoch = generation] {
-            if (epoch == generation && armed && GetForegroundWindow() == activeWindow)
+        const auto vk = key.vkCode;
+        const bool paste = vk == 'V' && keys.pasteShortcut();
+        QMetaObject::invokeMethod(this, [this, vk, paste, scan, down, epoch = generation] {
+            if (epoch == generation && armed && GetForegroundWindow() == activeWindow && !handlePaste(vk, down, paste))
                 forward({down ? InputKind::keyDown : InputKind::keyUp, scan});
         }, Qt::QueuedConnection);
         return true;

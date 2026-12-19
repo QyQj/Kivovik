@@ -17,6 +17,7 @@ target_sources(Kivovik
     PRIVATE FILE_SET CXX_MODULES FILES
         app.ixx
         clipboard_sync.ixx
+        files/file_paste.cpp
         display/desktop_images.ixx
         display/desktop_presentation.ixx
         display/video_worker.cpp

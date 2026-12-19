@@ -2,7 +2,6 @@ module;
 #include <QHash>
 #include <QString>
 #include <QStringList>
-#include <QSet>
 
 module kivovik.session:file_receiver;
 
@@ -22,8 +21,8 @@ void receiveFiles(FileStream& stream, const Directory& destination, const std::v
     stream.progress.begin(total, true);
     std::uint64_t done = 0;
     QHash<QString, QString> created;
-    QSet<QString> expected;
-    for (const auto& name : selected) expected.insert(QString::fromStdWString(name));
+    QHash<QString, int> expected;
+    for (const auto& name : selected) ++expected[QString::fromStdWString(name)];
     std::size_t pathBytes = 0;
     for (std::uint64_t index = 1; index <= count; ++index) {
         check(stream.number(count) == index, "文件编号不连续。");
@@ -33,8 +32,14 @@ void receiveFiles(FileStream& stream, const Directory& destination, const std::v
         check(!parts.empty() && pathBytes <= 16 * 1024 * 1024, "无效的文件清单。");
         const auto name = parts.takeLast();
         const auto parentPath = parts.join('/');
-        if (!selected.empty() && parentPath.isEmpty())
-            check(expected.remove(name), "收到未选择的文件。");
+        // The sender walks each selected root depth-first. Two roots from different
+        // directories can have the same name and must never share child mappings.
+        if (parentPath.isEmpty()) created.clear();
+        if (!selected.empty() && parentPath.isEmpty()) {
+            auto entry = expected.find(name);
+            check(entry != expected.end(), "收到未选择的文件。");
+            if (!--entry.value()) expected.erase(entry);
+        }
         check(parentPath.isEmpty() || created.contains(parentPath), "目标不属于本任务的目录。");
         const auto folder = stream.number(1);
         const auto size = stream.number(total - done);

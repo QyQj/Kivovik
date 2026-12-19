@@ -5,6 +5,8 @@ Rectangle {
     id: surface
     required property QtObject bridge
     required property bool inputAvailable
+    required property bool dropAvailable
+    property alias dropTarget: dropArea
     property alias inputTarget: inputArea
     color: desktop.visible ? "black" : palette.window
 
@@ -36,8 +38,17 @@ Rectangle {
         width: 300
         lines: [
             surface.bridge.inputNotice,
+            surface.bridge.files.directNotice,
             surface.bridge.videoSettingsPending ? qsTr("正在应用画面设置…") : surface.bridge.videoSettingsNotice
         ].join("\n").split("\n").filter(line => line.length > 0)
+    }
+
+    RemoteFileDrop {
+        id: dropArea
+        objectName: "remoteFileDrop"
+        anchors.fill: inputArea
+        bridge: surface.bridge
+        enabled: surface.dropAvailable && desktop.visible && !surface.bridge.files.busy
     }
 
     MouseArea {
@@ -45,7 +56,7 @@ Rectangle {
         anchors.centerIn: parent
         width: desktop.paintedWidth
         height: desktop.paintedHeight
-        enabled: surface.inputAvailable && desktop.visible
+        enabled: surface.inputAvailable && desktop.visible && !dropArea.confirming && !dropArea.containsDrag
         hoverEnabled: true
         readonly property bool pointerInVideo: enabled && containsMouse
         readonly property bool capturing: surface.bridge.capturing

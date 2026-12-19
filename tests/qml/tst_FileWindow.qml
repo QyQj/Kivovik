@@ -16,6 +16,7 @@ Item {
             : [{name: "远端.txt", folder: false, size: "4 B"}, {name: "资料", folder: true, size: ""}]
         property string requestedPath: ""
         property bool busy: false
+        property int limitMbps: 8
         property var task: ({})
         property string error: ""
         property var sent: []

@@ -256,6 +256,8 @@ bool RemoteInput::Impl::nativeEventFilter(const QByteArray& eventType, void* mes
             if (event.wParam == VK_LWIN || event.wParam == VK_RWIN || held(VK_LWIN) || held(VK_RWIN)
                 || (held(VK_MENU) && (event.wParam == VK_F4 || event.wParam == VK_TAB))
                 || (held(VK_CONTROL) && event.wParam == VK_ESCAPE)) return false;
+            if (keyboard.handlePaste(unsigned(event.wParam), down, held(VK_CONTROL) && !held(VK_MENU)
+                && !held(VK_SHIFT))) return true;
             const auto raw = unsigned((static_cast<std::uintptr_t>(event.lParam) >> 16) & 0x1ff);
             const auto scan = KeyboardRoute::scanFor(unsigned(event.wParam), raw & 0xff, raw & 0x100);
             if (scan) sendInput({down ? InputKind::keyDown : InputKind::keyUp, scan});
@@ -405,8 +407,10 @@ RemoteInput::~RemoteInput() = default;
 
 QAbstractNativeEventFilter* RemoteInput::eventFilter() const { return impl.get(); }
 void RemoteInput::setShortcutMode(int mode) { impl->keyboard.mode = mode; }
-void RemoteInput::setLocalActions(std::function<void()> released, std::function<void()> toggleFullScreen)
+void RemoteInput::setLocalActions(std::function<void()> released, std::function<void()> toggleFullScreen,
+                                  std::function<bool()> pasteFiles)
 {
+    impl->keyboard.pasteFiles = std::move(pasteFiles);
     impl->keyboard.forward = [this](InputEvent event) { impl->session.sendInput(event); };
     impl->keyboard.local = [this, released = std::move(released), toggle = std::move(toggleFullScreen)](bool full) {
         release();

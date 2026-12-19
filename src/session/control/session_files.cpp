@@ -12,9 +12,17 @@ import :file_progress;
 import :file_stream;
 import :file_paths;
 import :listener;
+import kivovik.shell_folder;
 import std;
 
 namespace kivovik {
+namespace {
+bool validDrop(FileTarget target, int x, int y)
+{
+    if (target == FileTarget::drop) return x >= 0 && x <= 65535 && y >= 0 && y <= 65535;
+    return (target == FileTarget::directory || target == FileTarget::foreground) && x == -1 && y == -1;
+}
+}
 std::vector<FileEntry> listLocalFiles(const std::wstring& directory)
 {
     const files::Progress progress(FileOperation::list);
@@ -27,15 +35,36 @@ bool Session::startFiles(FileRequest request)
     if (s.view.state != SessionState::controlling || s.reconnect || s.transfer.busy()
         || request.operation > FileOperation::download || request.limitMbps < 1 || request.limitMbps > 1000
         || (request.openDesktop && (request.operation != FileOperation::list || !request.remoteDirectory.empty()))
-        || request.names.size() > 50000
-        || (request.operation != FileOperation::list && (request.names.empty() || request.remoteDirectory.empty()))) return false;
+        || request.names.size() > 50000 || !validDrop(request.target, request.dropX, request.dropY)
+        || (request.operation != FileOperation::list && request.names.empty())) return false;
+    const bool direct = request.target != FileTarget::directory || request.clipboardRevision;
+    std::uintptr_t destination = 0;
+    if (direct) {
+        if (!s.view.directFiles || !s.view.clipboardSession || s.view.recovery != RecoveryStage::none
+            || !request.remoteDirectory.empty() || request.operation == FileOperation::list) return false;
+        if (request.operation == FileOperation::download) {
+            if (!request.clipboardRevision || request.clipboardRevision != s.view.clipboardRevision
+                || request.target == FileTarget::drop) return false;
+            if (request.target == FileTarget::foreground) {
+                destination = files::shellWindow();
+                if (!destination) return false;
+            }
+        } else if (request.clipboardRevision) return false;
+    } else if (request.operation != FileOperation::list && request.remoteDirectory.empty()) return false;
     const auto id = secureRandom(16);
     if (id.isEmpty()) return false;
-    s.transfer.prepare(std::move(request), id);
+    s.transfer.prepare(std::move(request), id, destination);
     const auto& task = s.transfer.request;
-    s.sendControl({{"type", "fileOpen"}, {"id", s.hexField(id)}, {"op", int(task.operation)},
-                   {"limit", int(task.limitMbps)}, {"desktop", task.openDesktop},
-                   {"receipt", task.operation == FileOperation::upload}});
+    QJsonObject message{{"type", "fileOpen"}, {"id", s.hexField(id)}, {"op", int(task.operation)},
+                        {"limit", int(task.limitMbps)}, {"desktop", task.openDesktop},
+                        {"receipt", task.operation == FileOperation::upload}};
+    if (direct) {
+        message.insert("target", int(task.target));
+        message.insert("x", task.dropX);
+        message.insert("y", task.dropY);
+        message.insert("selection", qint64(task.clipboardRevision));
+    }
+    s.sendControl(std::move(message));
     return true;
 }
 
@@ -74,7 +103,33 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
             return true;
         }
         const bool desktop = operation == FileOperation::list && message.value("desktop").toBool();
-        transfer.prepare({.operation = operation, .limitMbps = unsigned(limit), .openDesktop = desktop}, id);
+        FileRequest request{.operation = operation, .limitMbps = unsigned(limit), .openDesktop = desktop};
+        std::uintptr_t destination = 0;
+        if (message.contains("target")) {
+            const auto target = FileTarget(message.value("target").toInt(-1));
+            const auto x = message.value("x").toInt(-2), y = message.value("y").toInt(-2);
+            const auto revision = message.value("selection").toInteger(-1);
+            if (!view.directFiles || !view.clipboardSession || !validDrop(target, x, y)
+                || operation == FileOperation::list || revision < 0) return false;
+            const auto reject = [&](const char* reason) {
+                sendControl({{"type", "fileReject"}, {"id", hexField(id)}, {"reason", reason}, {"retained", 0}});
+                return true;
+            };
+            if (view.recovery != RecoveryStage::none) return reject("正在恢复远控连接。");
+            if (operation == FileOperation::upload) {
+                if (target == FileTarget::directory || revision) return false;
+                destination = files::shellWindow(x, y);
+                if (!destination) return reject("请将文件粘贴或拖到被控端桌面或资源管理器目录。");
+                request.target = target;
+            } else {
+                if (target == FileTarget::drop || !revision) return false;
+                if (clipboardSources.empty() || std::uint64_t(revision) != view.clipboardRevision)
+                    return reject("剪贴板已更新，请重新复制文件。");
+                request.names = clipboardSources;
+                request.clipboardRevision = revision;
+            }
+        }
+        transfer.prepare(std::move(request), id, destination);
         transfer.uploadReceipt = operation == FileOperation::upload && message.value("receipt").toBool();
         transfer.token = secureRandom(32);
         transfer.listener.acceptConnection = [this](qintptr descriptor) {

@@ -9,5 +9,6 @@ template<class T> class QList;
 }
 
 namespace kivovik {
-export void enableShellDrop(QQuickWindow* window, QQuickItem* pane, std::function<void(QList<QString>)> action);
+export std::vector<std::wstring> clipboardFiles();
+export void enableShellDrop(QQuickWindow* window, QQuickItem* pane, std::function<void(QList<QString>, double, double)> action);
 }

@@ -20,7 +20,8 @@ public:
     QAbstractNativeEventFilter* eventFilter() const;
 
     void setShortcutMode(int mode);
-    void setLocalActions(std::function<void()> released, std::function<void()> toggleFullScreen);
+    void setLocalActions(std::function<void()> released, std::function<void()> toggleFullScreen,
+                         std::function<bool()> pasteFiles);
     void setSurface(QQuickItem* area);
     void enterSurface();
     void release();

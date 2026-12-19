@@ -28,11 +28,18 @@ class FilePanel final : public QObject {
     Q_PROPERTY(bool busy READ busy NOTIFY taskChanged)
     Q_PROPERTY(bool opening MEMBER opening NOTIFY openingChanged)
     Q_PROPERTY(QString error READ currentError NOTIFY taskChanged)
+    Q_PROPERTY(int limitMbps MEMBER limitMbps)
+    Q_PROPERTY(QString directNotice MEMBER directNotice NOTIFY taskChanged)
 
 public:
     FilePanel(SessionService& service, const SessionStatus& view, QObject* parent)
         : QObject(parent), service(service), view(view)
     {
+        noticeTimer.setSingleShot(true);
+        connect(&noticeTimer, &QTimer::timeout, this, [this] {
+            directNotice.clear();
+            emit taskChanged();
+        });
         connect(&timer, &QTimer::timeout, this, [this] {
             if (polling) return;
             polling = true;
@@ -78,15 +85,44 @@ public:
 
     Q_INVOKABLE void observeDrop(QQuickWindow* window, QQuickItem* target)
     {
-        enableShellDrop(window, target, [this](QStringList paths) {
+        enableShellDrop(window, target, [this](QStringList paths, double, double) {
             if (!busy()) emit externalFiles(paths);
         });
+    }
+
+    Q_INVOKABLE void observeDesktopDrop(QQuickWindow* window, QQuickItem* target)
+    {
+        enableShellDrop(window, target, [this](QStringList paths, double x, double y) {
+            if (!busy()) emit desktopFiles(paths, x, y);
+        });
+    }
+
+    Q_INVOKABLE void dropFiles(const QStringList& paths, int x, int y)
+    {
+        FileRequest next{.operation = FileOperation::upload, .target = FileTarget::drop, .dropX = x, .dropY = y};
+        for (const auto& path : paths) next.names.push_back(path.toStdWString());
+        direct(std::move(next));
+    }
+
+    void direct(FileRequest next)
+    {
+        if (view.state != SessionState::controlling || view.recovery != RecoveryStage::none) return;
+        if (!view.directFiles || busy()) {
+            directNotice = busy() ? tr("有文件任务正在进行，请稍后重试。") : tr("请更新被控端或使用文件传输窗口。");
+            noticeTimer.start(5000);
+            emit taskChanged();
+            return;
+        }
+        next.limitMbps = unsigned(limitMbps);
+        start(std::move(next));
     }
 
     Q_INVOKABLE void reset()
     {
         ++serial;
         timer.stop();
+        noticeTimer.stop();
+        directNotice.clear();
         remotePath.clear();
         remote.clear();
         request = {};
@@ -160,12 +196,15 @@ signals:
     void remoteChanged();
     void taskChanged();
     void externalFiles(QStringList paths);
+    void desktopFiles(QStringList paths, double x, double y);
     void uploaded();
 
 private:
     SessionService& service;
     const SessionStatus& view;
-    QTimer timer;
+    QTimer timer, noticeTimer;
+    QString directNotice;
+    int limitMbps = 8;
     QThreadPool localWorker;
     // The engine destroys its windows before their bridge and the device it owns.
     std::optional<FileWindowDevice> graphics;
@@ -205,6 +244,11 @@ private:
         service.call([&, trace = view.traceId](Session& s) {
             if (trace == s.status().traceId) accepted = s.startFiles(next);
         });
+        if (next.target != FileTarget::directory) {
+            directNotice = accepted ? tr("正在连接文件通道…") : tr("无法开始传输，请检查剪贴板和目标目录。");
+            if (accepted) noticeTimer.stop();
+            else noticeTimer.start(5000);
+        }
         if (!accepted) {
             error = tr("无法启动传输，请检查远控连接或稍后重试。");
         } else {
@@ -245,17 +289,28 @@ private:
                 : value.state == FileState::cancelled ? tr("已取消") : value.state == FileState::failed ? tr("失败")
                 : value.state == FileState::connecting ? tr("正在连接") : tr("传输中");
             task = {{"name", name}, {"operation", value.operation == FileOperation::upload ? tr("上传") : tr("下载")},
-                    {"paused", paused}, {"running", value.busy()}, {"retry", !complete && !value.busy()},
+                    {"paused", paused}, {"running", value.busy()}, {"retry", !complete && !value.busy() && request.target == FileTarget::directory},
                     {"retained", value.retainedKnown ? int(value.retained) : -1},
                     {"percent", complete ? 1.0 : value.total ? double(value.done) / value.total : 0.0},
                     {"size", QLocale().formattedDataSize(value.total)}, {"speed", QLocale().formattedDataSize(rate)},
                     {"remaining", rate ? tr("剩余 %1 秒").arg(remaining) : tr("估算中")}, {"state", state}};
-            if (complete && value.operation == FileOperation::download) listLocal(localPath);
+            if (request.target != FileTarget::directory) {
+                const auto percent = int(100 * task.value("percent").toDouble());
+                directNotice = error.isEmpty() ? tr("%1%2 %3% · %4").arg(task.value("operation").toString(), state)
+                    .arg(percent).arg(name) : error;
+                if (!value.busy()) noticeTimer.start(6000);
+            }
+            if (complete && value.operation == FileOperation::download && !localPath.isEmpty()) listLocal(localPath);
             if (complete && value.operation == FileOperation::upload) emit uploaded();
         }
         emit taskChanged();
     }
 };
+
+void startDirectTransfer(QObject* panel, FileRequest request)
+{
+    static_cast<FilePanel*>(panel)->direct(std::move(request));
+}
 
 QObject* createFilePanel(SessionService& session, const SessionStatus& view, QObject* parent)
 {

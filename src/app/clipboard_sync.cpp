@@ -15,6 +15,8 @@ module kivovik.clipboard_sync;
 
 import std;
 import kivovik.session;
+import kivovik.shell_drop;
+import :file_paste;
 
 namespace kivovik {
 namespace {
@@ -48,8 +50,9 @@ QImage decodePng(const std::string& bytes)
 }
 
 struct ClipboardSync::Impl : QObject {
-    explicit Impl(SessionService& service) : service(service)
+    Impl(SessionService& service, std::function<void(FileRequest)> transfer) : service(service)
     {
+        paste.start = std::move(transfer);
         images.setMaxThreadCount(1);
         readTimer.setSingleShot(true);
         connect(&readTimer, &QTimer::timeout, this, [this] { readLocal(); });
@@ -66,6 +69,8 @@ struct ClipboardSync::Impl : QObject {
         const auto active = status.recovery == RecoveryStage::none ? status.clipboardSession : 0;
         if (active == session) return;
         session = active;
+        directFiles = status.directFiles;
+        controller = status.state == SessionState::controlling;
         invalidate();
         disconnect(changes);
         if (!session) return;
@@ -84,6 +89,8 @@ struct ClipboardSync::Impl : QObject {
     void invalidate()
     {
         ++generation;
+        paste.clear();
+        localFiles.clear();
         readTimer.stop();
         images.clear();
     }
@@ -98,8 +105,18 @@ struct ClipboardSync::Impl : QObject {
 
     void readLocal()
     {
-        if (!session || sequence != GetClipboardSequenceNumber() || IsClipboardFormatAvailable(CF_HDROP)) return;
+        if (!session || sequence != GetClipboardSequenceNumber()) return;
         const auto ticket = generation;
+        if (IsClipboardFormatAvailable(CF_HDROP)) {
+            if (!directFiles) return;
+            auto paths = clipboardFiles();
+            if (ticket != generation || sequence != GetClipboardSequenceNumber() || paths.empty()) return;
+            if (controller) localFiles = std::exchange(paths, {});
+            service.post([id = session, paths = std::move(paths)](Session& current) mutable {
+                current.sendClipboard(id, {.format = ClipboardFormat::files, .files = std::move(paths)});
+            });
+            return;
+        }
         const auto* data = QGuiApplication::clipboard()->mimeData();
         if (!data || data->hasFormat("application/x-qt-windows-mime;value=\"FileGroupDescriptorW\"")
             || (data->hasUrls() && std::ranges::any_of(data->urls(), &QUrl::isLocalFile))) return;
@@ -121,6 +138,19 @@ struct ClipboardSync::Impl : QObject {
         }
     }
 
+    bool pasteFiles()
+    {
+        if (!session || !directFiles || !controller || sequence != GetClipboardSequenceNumber()
+            || !IsClipboardFormatAvailable(CF_HDROP)) return false;
+        if (readTimer.isActive()) {
+            readTimer.stop();
+            readLocal();
+        }
+        if (localFiles.empty()) return false;
+        paste.start({.operation = FileOperation::upload, .names = localFiles, .target = FileTarget::foreground});
+        return true;
+    }
+
     void write(auto apply)
     {
         if (sequence != GetClipboardSequenceNumber()) return;
@@ -133,7 +163,18 @@ struct ClipboardSync::Impl : QObject {
     {
         if (!session || readTimer.isActive()) return;
         invalidate();
-        if (content.format == ClipboardFormat::text) {
+        if (content.format == ClipboardFormat::files) {
+            if (!directFiles || sequence != GetClipboardSequenceNumber()) return;
+            // Never expose a remote path as a local URL, or paste the previous clipboard by accident.
+            write([](QClipboard& clipboard) {
+                auto* marker = new QMimeData;
+                marker->setData("application/x-kivovik-files", "1");
+                clipboard.setMimeData(marker);
+            });
+            if (controller && QGuiApplication::clipboard()->ownsClipboard()
+                && !paste.listen(std::move(content), sequence))
+                qWarning("Cannot enable clipboard file paste");
+        } else if (content.format == ClipboardFormat::text) {
             const QByteArrayView text(content.bytes.data(), content.bytes.size());
             if (text.isValidUtf8() && !text.contains('\0'))
                 write([&](QClipboard& clipboard) { clipboard.setText(QString::fromUtf8(text)); });
@@ -149,6 +190,10 @@ struct ClipboardSync::Impl : QObject {
     }
 
     SessionService& service;
+    FilePaste paste;
+    std::vector<std::wstring> localFiles;
+    bool directFiles = false;
+    bool controller = false;
     QMetaObject::Connection changes;
     QTimer readTimer;
     QThreadPool images;
@@ -158,7 +203,9 @@ struct ClipboardSync::Impl : QObject {
     bool writing = false;
 };
 
-ClipboardSync::ClipboardSync(SessionService& service) : impl(std::make_unique<Impl>(service)) {}
+ClipboardSync::ClipboardSync(SessionService& service, std::function<void(FileRequest)> transfer)
+    : impl(std::make_unique<Impl>(service, std::move(transfer))) {}
+bool ClipboardSync::pasteFiles() { return impl->pasteFiles(); }
 ClipboardSync::~ClipboardSync() = default;
 void ClipboardSync::setSession(const SessionStatus& status) { impl->setSession(status); }
 void ClipboardSync::receive(ClipboardContent content) { impl->receive(std::move(content)); }

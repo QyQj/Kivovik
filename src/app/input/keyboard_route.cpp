@@ -27,6 +27,14 @@ bool KeyboardRoute::held() const
     return std::ranges::any_of(pressed, [](int code) { return code != 0; });
 }
 
+bool KeyboardRoute::pasteShortcut() const
+{
+    // Captured modifiers never reach the local desktop's asynchronous key state.
+    return pressed['V'] && (pressed[VK_LCONTROL] || pressed[VK_RCONTROL])
+        && !pressed[VK_LSHIFT] && !pressed[VK_RSHIFT] && !pressed[VK_LMENU] && !pressed[VK_RMENU]
+        && !pressed[VK_LWIN] && !pressed[VK_RWIN];
+}
+
 int KeyboardRoute::scanFor(unsigned vk, unsigned scan, bool extended)
 {
     if (!vk || vk >= 256 || vk == VK_PACKET) return 0;

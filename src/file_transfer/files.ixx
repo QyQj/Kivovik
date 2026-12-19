@@ -4,6 +4,7 @@ import std;
 
 export namespace kivovik {
 enum class FileOperation { list, upload, download };
+enum class FileTarget { directory, foreground, drop };
 enum class FileState { idle, connecting, running, paused, complete, cancelled, failed };
 
 struct FileRequest {
@@ -15,6 +16,9 @@ struct FileRequest {
     std::vector<std::wstring> names;
     unsigned limitMbps = 8;
     bool openDesktop = false;
+    FileTarget target = FileTarget::directory;
+    int dropX = -1, dropY = -1; // Primary display, normalized to 0..65535.
+    std::uint64_t clipboardRevision = 0; // Downloads use the host's current selection only.
 };
 
 struct FileEntry {
