@@ -35,6 +35,7 @@ struct DesktopPresentation::Impl : QObject {
     bool usesLocalCursor() const { return displayedLocalCursor; }
     QSize sourceSize() const { return displayedSourceSize; }
     QString source() const;
+    QString loadingStage() const;
     const QString& message() const { return frameMessage; }
     const QString& diagnostics() const { return diagnosticText; }
     const QString& stats() const { return videoStats; }
@@ -259,6 +260,7 @@ bool DesktopPresentation::Impl::setMinimized(bool minimized)
         lastFpsSample = VideoClock::now();
         decodedThisSecond = 0;
     }
+    if (controlling() && displayedSourceSize.isEmpty()) notify(DesktopEvent::status);
     return true;
 }
 
@@ -266,6 +268,20 @@ QString DesktopPresentation::Impl::source() const
 {
     if (desktopImages.size().isEmpty()) return {};
     return QStringLiteral("image://desktop/") + QString::number(frameNumber);
+}
+
+QString DesktopPresentation::Impl::loadingStage() const
+{
+    if (!controlling() || view.recovery != RecoveryStage::none || !displayedSourceSize.isEmpty()) return {};
+    if (!displayReady) return QStringLiteral("display");
+    if (queuedPresent) return QStringLiteral("present");
+    if (videoBusy) return QStringLiteral("decode");
+    if (view.videoReceiveState == VideoReceiveState::inactive) return QStringLiteral("decoders");
+    if (view.videoReceiveState == VideoReceiveState::connecting) return QStringLiteral("channel");
+    if (!view.videoCapabilities) return QStringLiteral("negotiate");
+    if (view.expectedFrameBytes > 0) return QStringLiteral("receive");
+    if (view.videoSettingsPending) return QStringLiteral("settings");
+    return QStringLiteral("wait");
 }
 
 void DesktopPresentation::Impl::requestNextFrame()
@@ -331,6 +347,7 @@ void DesktopPresentation::Impl::setDisplayDevice(ComPtr<ID3D11Device> device, bo
         change.frame.number = lastReceivedNumber;
         reportFrame(change, !ready ? "display_unavailable" : replaced ? "display_replaced" : "display_ready");
         resetVideo();
+        notify(DesktopEvent::status);
     }
 }
 
@@ -403,6 +420,7 @@ void DesktopPresentation::Impl::pumpPresentation()
     }
     if (!videoBusy && !queuedPresent && !presentationQueue.empty()) startDecode();
     requestNextFrame();
+    if (displayedSourceSize.isEmpty()) notify(DesktopEvent::status);
 }
 
 void DesktopPresentation::Impl::startDecode()
@@ -732,6 +750,7 @@ bool DesktopPresentation::hasFrame() const { return impl->hasFrame(); }
 bool DesktopPresentation::usesLocalCursor() const { return impl->usesLocalCursor(); }
 QSize DesktopPresentation::sourceSize() const { return impl->sourceSize(); }
 QString DesktopPresentation::source() const { return impl->source(); }
+QString DesktopPresentation::loadingStage() const { return impl->loadingStage(); }
 const QString& DesktopPresentation::message() const { return impl->message(); }
 const QString& DesktopPresentation::diagnostics() const { return impl->diagnostics(); }
 const QString& DesktopPresentation::stats() const { return impl->stats(); }

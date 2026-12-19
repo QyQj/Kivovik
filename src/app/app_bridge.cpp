@@ -61,6 +61,7 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString initialAddress READ initialAddress CONSTANT)
     Q_PROPERTY(QString desktopSource READ desktopSource NOTIFY desktopChanged)
     Q_PROPERTY(QString desktopMessage READ desktopMessage NOTIFY desktopChanged)
+    Q_PROPERTY(QString desktopLoadingStage READ desktopLoadingStage NOTIFY statusChanged)
     Q_PROPERTY(QString streamDiagnostic READ streamDiagnostic NOTIFY streamDiagnosticChanged)
     Q_PROPERTY(QString desktopStats READ desktopStats NOTIFY desktopStatsChanged)
     Q_PROPERTY(int connectionSeconds READ connectionSeconds NOTIFY connectionMetricsChanged)
@@ -239,6 +240,7 @@ public:
     int cursorRendering() const { return view.videoSettings.localCursor ? 1 : 0; }
     QString initialAddress() const { return savedAddress; }
     QString desktopMessage() const { return presentation.message(); }
+    QString desktopLoadingStage() const { return presentation.loadingStage(); }
     QString streamDiagnostic() const { return presentation.diagnostics(); }
     Q_INVOKABLE void openStreamLogs()
     {
@@ -632,7 +634,7 @@ private:
                              authorizing(), connected(), controlAvailable(), capturing(), inputEngaged(),
                              audioAllowed(), audioRequested(), audioStatus(),
                              adaptiveAudio(), audioPreference(),
-                             recoveryStage(), reconnectAttempts(), recoverySeconds(),
+                             recoveryStage(), reconnectAttempts(), recoverySeconds(), desktopLoadingStage(),
                              gameMouse(), cursorRendering(), inputNotice(), videoSettingsPending(), videoSettingsNotice()};
         if (previousVideoCapabilities != view.videoCapabilities || previousVideoSettings != view.videoSettings
             || previousVideoEncrypted != view.videoEncrypted) {

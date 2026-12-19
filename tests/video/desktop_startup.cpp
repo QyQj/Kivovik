@@ -45,6 +45,8 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
             paired = true;
         }
         if (!displayReady && controller.status().state == SessionState::controlling) {
+            require(controller.status().videoReceiveState == VideoReceiveState::inactive,
+                    "Wait for the display device before opening the video channel");
             if (settings.preference != EncoderPreference::software) {
                 openDisplay();
                 hardware = availableHardwareVideoDecoders(displayDevice.Get());
@@ -133,6 +135,8 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
         }
         std::this_thread::sleep_for(1ms);
     }
+    require(controller.status().videoReceiveState == VideoReceiveState::ready,
+            "Report an established video channel while receiving desktop frames");
     require(frames.size() == (refreshSettings ? 2 : 3), "Receive the expected desktop frames before the startup deadline");
     const bool hardwareDecode = refreshSettings ? settings.preference == EncoderPreference::hardware
         : settings.preference != EncoderPreference::software && (hardware.codecs & codecBit(frames.front().codec));
@@ -245,5 +249,6 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
         std::cout << "AMD ROI, cursor, preference, WGC, DXGI and bitrate switches decoded successfully.\n";
     }
     controller.disconnect();
+    require(controller.status().videoReceiveState == VideoReceiveState::inactive, "Clear the video channel on disconnect");
 }
 }

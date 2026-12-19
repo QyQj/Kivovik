@@ -62,6 +62,7 @@ Item {
         property real peakEncodeMs: 0
         property real peakDecodeMs: 0
         property string desktopMessage: ""
+        property string desktopLoadingStage: "display"
         property string inputNotice: ""
         property string streamDiagnostic: ""
         property string videoSettingsNotice: ""
@@ -167,6 +168,8 @@ Item {
             bridge.listening = false
             bridge.statusText = ""
             bridge.desktopSource = ""
+            bridge.desktopMessage = ""
+            bridge.desktopLoadingStage = "display"
             bridge.desktopStats = ""
             bridge.audioPlaying = bridge.mouseActive = bridge.keyboardActive = false
             bridge.connectionSeconds = 0
@@ -230,6 +233,62 @@ Item {
             tryCompare(session, "visible", true)
             compare(notice.visible, false)
             verify(!findChild(main, "shareSystemAudio"))
+        }
+        function test_desktopLoading() {
+            connectAs(true)
+            const spinner = findChild(remote, "desktopLoadingIndicator")
+            const label = findChild(remote, "desktopLoadingText")
+            const drop = findChild(remote, "remoteFileDrop")
+            verify(!!spinner && !!label && !!drop, "Object exists")
+            tryCompare(spinner, "running", true)
+            compare(label.visible, true)
+            compare(label.text, qsTr("正在初始化显示设备…"))
+            compare(drop.enabled, false)
+            remote.showMinimized()
+            tryCompare(spinner, "running", false)
+            remote.showMaximized()
+            tryCompare(spinner, "running", true)
+            for (const [stage, message] of [
+                ["decoders", qsTr("正在检测本机解码能力…")],
+                ["channel", qsTr("正在建立视频通道…")],
+                ["negotiate", qsTr("正在协商画面格式…")],
+                ["settings", qsTr("正在应用画面设置…")],
+                ["wait", qsTr("正在等待远端画面…")],
+                ["receive", qsTr("正在接收远端画面…")],
+                ["decode", qsTr("正在解码远端画面…")],
+                ["present", qsTr("正在显示远端画面…")]
+            ]) {
+                bridge.desktopLoadingStage = stage
+                compare(label.text, message)
+                compare(spinner.running, true)
+            }
+            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
+            bridge.desktopChanged()
+            tryCompare(label, "visible", false)
+            compare(spinner.running, false)
+            tryCompare(drop, "enabled", true)
+        }
+        function test_desktopLoadingErrorAndRecovery() {
+            connectAs(true)
+            const spinner = findChild(remote, "desktopLoadingIndicator")
+            const label = findChild(remote, "desktopLoadingText")
+            verify(!!spinner && !!label, "Object exists")
+            tryCompare(spinner, "running", true)
+            bridge.desktopMessage = qsTr("远端画面暂不可用。")
+            compare(label.text, bridge.desktopMessage)
+            compare(label.visible, true)
+            compare(spinner.running, false)
+            bridge.desktopMessage = ""
+            compare(spinner.running, true)
+            bridge.recoveryStage = "waiting"
+            bridge.statusChanged()
+            compare(label.visible, false)
+            compare(spinner.running, false)
+            bridge.recoveryStage = ""
+            bridge.controlling = bridge.connected = false
+            bridge.statusChanged()
+            tryCompare(remote, "visible", false)
+            compare(spinner.running, false)
         }
         function test_desktopDrop() {
             connectAs(true)

@@ -17,18 +17,53 @@ Rectangle {
         fillMode: Image.PreserveAspectFit
         cache: false
         retainWhileLoading: true
-        visible: source.toString().length > 0
+        visible: status === Image.Ready
         Accessible.role: Accessible.Graphic
         Accessible.name: qsTr("远端主显示器")
     }
 
-    Label {
+    Column {
+        id: loading
         anchors.centerIn: parent
         width: parent.width - 32
-        visible: !desktop.visible
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.Wrap
-        text: surface.bridge.desktopMessage || qsTr("正在等待远端画面…")
+        spacing: 16
+        visible: !desktop.visible && surface.bridge.controlling && !surface.bridge.recoveryStage
+        readonly property string errorMessage: surface.bridge.desktopMessage
+            || (desktop.status === Image.Error ? qsTr("无法显示远端画面。") : "")
+
+        BusyIndicator {
+            objectName: "desktopLoadingIndicator"
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: 44
+            height: 44
+            visible: !loading.errorMessage
+            running: visible && Window.visibility !== Window.Minimized && Window.visibility !== Window.Hidden
+            Accessible.ignored: true
+        }
+        Label {
+            objectName: "desktopLoadingText"
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            font.pixelSize: 18
+            font.weight: Font.Medium
+            text: {
+                if (loading.errorMessage) return loading.errorMessage
+                if (desktop.status === Image.Loading) return qsTr("正在显示远端画面…")
+                switch (surface.bridge.desktopLoadingStage) {
+                case "display": return qsTr("正在初始化显示设备…")
+                case "decoders": return qsTr("正在检测本机解码能力…")
+                case "channel": return qsTr("正在建立视频通道…")
+                case "negotiate": return qsTr("正在协商画面格式…")
+                case "settings": return qsTr("正在应用画面设置…")
+                case "receive": return qsTr("正在接收远端画面…")
+                case "decode": return qsTr("正在解码远端画面…")
+                case "present": return qsTr("正在显示远端画面…")
+                default: return qsTr("正在等待远端画面…")
+                }
+            }
+        }
     }
 
     StreamDebugPanel {
@@ -39,7 +74,9 @@ Rectangle {
         lines: [
             surface.bridge.inputNotice,
             surface.bridge.files.directNotice,
-            surface.bridge.videoSettingsPending ? qsTr("正在应用画面设置…") : surface.bridge.videoSettingsNotice
+            surface.bridge.videoSettingsPending
+                ? (desktop.visible ? qsTr("正在应用画面设置…") : "")
+                : surface.bridge.videoSettingsNotice
         ].join("\n").split("\n").filter(line => line.length > 0)
     }
 

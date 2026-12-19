@@ -39,6 +39,8 @@ void session_detail::Context::sampleVideo(Clock::time_point now)
 bool session_detail::Context::updateVideoTransport(Clock::time_point now)
 {
     videoReady = videoSender ? videoSender->videoReady() : videoReceiver && videoReceiver->videoReady();
+    if (videoReceiver)
+        view.videoReceiveState = videoReady ? VideoReceiveState::ready : VideoReceiveState::connecting;
     if (desktopStarted && !videoReady && now >= videoSetupDeadline) {
         transportLost(L"视频 UDP 连接超时，请检查两端防火墙。");
         return false;

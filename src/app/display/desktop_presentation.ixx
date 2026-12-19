@@ -30,6 +30,7 @@ public:
     bool usesLocalCursor() const;
     QSize sourceSize() const;
     QString source() const;
+    QString loadingStage() const;
     const QString& message() const;
     const QString& diagnostics() const;
     const QString& stats() const;

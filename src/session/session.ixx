@@ -12,6 +12,7 @@ namespace kivovik::session_detail { struct Context; }
 
 export namespace kivovik {
 enum class SessionState { idle, connecting, pairing, authorizing, negotiating, hosting, controlling };
+enum class VideoReceiveState { inactive, connecting, ready };
 enum class RecoveryStage { none, grace, waiting, reconnecting, restoring, expired };
 enum class CaptureState { released, acquiring, captured, releasing };
 enum class AuthorizationPolicy { automatic, explicitApproval };
@@ -111,6 +112,7 @@ struct SessionStatus {
     std::wstring message;
     std::wstring inputMessage;
     MouseMode mode = MouseMode::desktop;
+    VideoReceiveState videoReceiveState = VideoReceiveState::inactive;
     VideoSettings videoSettings;
     std::optional<VideoCapabilities> videoCapabilities;
     bool videoEncrypted = true;
