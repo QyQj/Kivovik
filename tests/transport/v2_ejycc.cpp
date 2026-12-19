@@ -126,6 +126,47 @@ void updateConfigPreservesRateAndRampsOnCapRaise()
               << " Mbps preserved.\n";
 }
 
+void policerBelowUserCapOnly()
+{
+    for (const auto estimate : {8 * mbps, 11.89 * mbps}) {
+        EjyCc cc({.userCapBps = 8 * mbps, .initialBps = 8 * mbps});
+        auto loss = sample(estimate, 25ms);
+        loss.lostPackets = loss.maxLossRun = 8;
+        cc.onFeedback(25ms, loss, sending(cc));
+        const auto reduced = cc.decision();
+        require(!reduced.policerDetected && reduced.policerCeilingBps >= 8 * mbps
+            && reduced.signal == CongestionSignal::LossCongestion && near(reduced.currentBps, 5.6 * mbps),
+            "A quota at or above the cap preserves ordinary congestion handling");
+
+        const Traffic light{.sentBps = 100'000, .appLimited = true};
+        for (auto now = 50ms; now <= 4s; now += 25ms)
+            cc.onFeedback(now, sample(light.sentBps, 25ms), light);
+        require(near(cc.decision().wireTargetBps, 8 * mbps) && cc.burstBudget(true, 100'000, 10'000).burstCapBytes > 0,
+            "An inactive quota allows idle budget recovery and keyframe bursts");
+        auto scattered = sample(light.sentBps, 25ms);
+        scattered.lostPackets = scattered.maxLossRun = 1;
+        cc.onFeedback(4025ms, scattered, light);
+        require(cc.decision().fecM > 0, "An inactive quota allows random-loss FEC");
+
+        cc.updateConfig(12 * mbps, 60, 4050ms);
+        require(cc.decision().policerDetected && !cc.decision().fecM
+            && cc.burstBudget(true, 100'000, 10'000).burstCapBytes == 0,
+            "Raising the cap above a remembered quota immediately applies protection");
+        cc.updateConfig(reduced.policerCeilingBps, 60, 4075ms);
+        require(!cc.decision().policerDetected && cc.burstBudget(true, 100'000, 10'000).burstCapBytes > 0,
+            "Lowering the cap to the quota immediately restores ordinary sending");
+
+        for (auto now = 4100ms; now <= 4250ms && cc.decision().state != State::Probe; now += 25ms)
+            cc.onFeedback(now, sample(cc.decision().pacingBps, 25ms), sending(cc));
+        const auto probe = cc.decision();
+        require(probe.state == State::Probe && probe.pacingBps > probe.currentBps,
+            "The ordinary probe starts without waiting for the quota recovery interval");
+        cc.updateConfig(12 * mbps, 60, 4250ms);
+        require(cc.decision().state == State::Cruise && near(cc.decision().pacingBps, probe.currentBps),
+            "Switching policy discards the unconfirmed probe rate");
+    }
+}
+
 void startupIgnoresStaleBurstPeak()
 {
     EjyCc cc({.userCapBps = 50 * mbps, .initialBps = 10 * mbps});
@@ -143,12 +184,78 @@ void startupIgnoresStaleBurstPeak()
     std::cout << "EjyCC Startup: 25 Mbps burst, 10 -> 15 Mbps; held 15 Mbps across 3 empty rounds\n";
 }
 
+void policerExpiry()
+{
+    constexpr Traffic idle{.appLimited = true, .awaitingAck = false};
+    for (const auto cap : {8 * mbps, 12 * mbps}) {
+        EjyCc cc({.userCapBps = cap, .initialBps = cap});
+        auto loss = sample(10 * mbps, 20ms, 20ms);
+        loss.lostPackets = loss.maxLossRun = 8;
+        cc.onFeedback(20ms, loss, sending(cc));
+        cc.tick(200ms, idle);
+        cc.tick(30'019ms, idle);
+        require(near(cc.decision().policerCeilingBps, 10 * mbps), "Keep the estimate just before expiry");
+        if (cap < 10 * mbps) cc.updateConfig(15 * mbps, 60, 30'020ms);
+        else cc.tick(30'020ms, idle);
+        require(!cc.decision().policerDetected && cc.decision().policerCeilingBps == 0,
+            "Both active and dormant estimates expire after 30 seconds without congestion");
+        cc.tick(30'045ms, idle);
+        cc.tick(33'045ms, idle);
+        require(cc.decision().wireTargetBps > cc.decision().currentBps,
+            "Idle budget recovery is available after expiry");
+    }
+
+    EjyCc cc({.userCapBps = 12 * mbps, .initialBps = 12 * mbps});
+    auto loss = sample(10 * mbps, 20ms, 20ms);
+    loss.lostPackets = loss.maxLossRun = 8;
+    cc.onFeedback(20ms, loss, sending(cc));
+    cc.tick(200ms, idle);
+    loss.lostPackets = loss.maxLossRun = 4;
+    cc.onFeedback(20s, loss, sending(cc));
+    cc.tick(49'999ms, idle);
+    require(cc.decision().policerDetected, "A new congestion event restarts the expiry interval");
+    cc.tick(50s, idle);
+    require(!cc.decision().policerDetected, "The renewed estimate also expires");
+}
+
+void policerProbeThreshold()
+{
+    for (const auto [delivered, losePacket] : {std::pair{4'999'600.0, false}, std::pair{5 * mbps, false},
+                                                 std::pair{5 * mbps, true}}) {
+        EjyCc cc({.userCapBps = 12 * mbps, .initialBps = 12 * mbps});
+        auto loss = sample(10 * mbps, 20ms, 20ms);
+        loss.lostPackets = loss.maxLossRun = 8;
+        auto now = 20ms;
+        cc.onFeedback(now, loss, sending(cc));
+        require(near(cc.decision().policerCeilingBps, 10 * mbps), "Establish a 10 Mbps quota");
+        while (cc.decision().state != State::Probe && now < 7s) {
+            now += 20ms;
+            cc.onFeedback(now, sample(cc.decision().pacingBps, 20ms, 20ms), sending(cc));
+        }
+        const auto before = cc.decision();
+        require(before.state == State::Probe, "Start a controlled quota probe");
+        now += 20ms;
+        cc.onFeedback(now, sample(delivered, 20ms, 20ms), sending(cc));
+        require(cc.decision().policerDetected, "Wait for the entire probe before clearing protection");
+        while (cc.decision().state == State::Probe && now < 8s) {
+            now += 20ms;
+            auto feedback = sample(4 * mbps, 20ms, 20ms);
+            if (losePacket) feedback.lostPackets = feedback.maxLossRun = 1;
+            cc.onFeedback(now, feedback, sending(cc));
+        }
+        const auto after = cc.decision();
+        require(after.state == State::Cruise && near(after.currentBps, before.currentBps),
+            "Releasing a quota cannot validate an unsupported rate increase");
+        require(near(after.policerCeilingBps, losePacket || delivered < 5 * mbps ? 10 * mbps : 0.0),
+            "Only delivery at or above half the quota clears the estimate");
+    }
+}
+
 void policer()
 {
     EjyCc cc({.userCapBps = 80 * mbps, .initialBps = 7 * mbps});
     Time now{};
     double cap = 9 * mbps;
-    int congestedProbes = 0;
     const auto step = [&] {
         const auto before = cc.decision();
         const auto traffic = sending(cc);
@@ -158,7 +265,6 @@ void policer()
             feedback.maxLossRun = 8;
             if (before.policerDetected) {
                 require(before.state == State::Probe, "EjyCC Policer loss must be confined to a controlled probe");
-                ++congestedProbes;
             }
         }
         now += 25ms;
@@ -175,26 +281,20 @@ void policer()
     const auto burst = cc.burstBudget(true, 200 * 1024, 10 * 1024);
     require(burst.burstCapBytes == 0 && near(burst.peakBps, 1.05 * detected.currentBps),
             "EjyCC Policer locks the burst peak at 1.05x");
-    while (now <= 71s) {
-        step();
-        require(cc.decision().policerDetected && cc.decision().fecM == 0
-                && cc.decision().policerCeilingBps == detected.policerCeilingBps,
-                "EjyCC never expires Policer detection blindly");
-    }
-    const auto beforeExpansion = now;
-    const auto probesAtOldQuota = congestedProbes;
-    cap = 15 * mbps;
-    while (cc.decision().policerDetected && now < beforeExpansion + 180s) step();
+    while (cc.decision().policerDetected && now < 8s) step();
     const auto released = cc.decision();
-    const auto releaseTime = now - beforeExpansion;
-    require(!released.policerDetected && released.deliveredBps > 1.20 * detected.policerCeilingBps,
-            "EjyCC removes Policer only with measured higher zero-loss delivery");
-    while (cc.decision().currentBps <= released.currentBps && now < beforeExpansion + 200s) step();
-    require(cc.decision().currentBps > released.currentBps, "EjyCC resumes upward probes after Policer release");
-    std::cout << "EjyCC Policer: initial " << detected.currentBps / mbps << " Mbps, ceiling "
-              << detected.policerCeilingBps / mbps << " Mbps, " << beforeExpansion / 1ms
-              << " ms held, rejected probes " << probesAtOldQuota << ", released after " << releaseTime / 1ms
-              << " ms at " << released.deliveredBps / mbps << " Mbps, then "
+    require(!released.policerDetected && released.policerCeilingBps == 0
+        && released.deliveredBps >= 0.50 * detected.policerCeilingBps && released.deliveredBps <= cap,
+        "A clean probe can clear the estimate without exceeding the actual quota");
+    while (!cc.decision().policerDetected && now < 12s) step();
+    require(cc.decision().policerDetected && cc.decision().signal == CongestionSignal::LossCongestion,
+        "A fresh burst loss can detect a still-constrained link again");
+    const auto beforeExpansion = now;
+    cap = 15 * mbps;
+    while (cc.decision().currentBps <= 9 * mbps && now < beforeExpansion + 15s) step();
+    require(!cc.decision().policerDetected && cc.decision().currentBps > 9 * mbps,
+        "Ordinary probes resume after the path expands");
+    std::cout << "EjyCC Policer: learned, released, detected again and recovered to "
               << cc.decision().currentBps / mbps << " Mbps\n";
 }
 
@@ -224,8 +324,8 @@ void policerAfterFeedbackTimeout()
         now += 25ms;
         cc.onFeedback(now, sample(traffic.sentBps, 25ms), traffic);
     }
-    require(cc.decision().currentBps >= 6.5 * mbps && now - restored < 15s && cc.decision().policerDetected,
-        "Recover Policer pacing without losing the measured quota");
+    require(cc.decision().currentBps >= 6.5 * mbps && now - restored < 15s && !cc.decision().policerDetected,
+        "Recovery clears the estimate after reaching half the measured quota");
     std::cout << "EjyCC Policer timeout: " << reduced.currentBps / mbps << " -> "
         << cc.decision().currentBps / mbps << " Mbps in " << (now - restored) / 1ms << " ms\n";
 }
@@ -278,15 +378,19 @@ void policerTokenBucketRecalibration()
     double minRate = calibrated.currentBps;
     double maxRate = calibrated.currentBps;
     auto lastProbe = now;
+    auto lastFailure = now;
     const auto stableUntil = now + 35s;
     while (now < stableUntil) {
         const auto before = cc.decision();
         if (step()) {
             require(before.state == State::Probe, "EjyCC token bucket steady loss is confined to probes");
+            require(now - lastFailure >= 3s && cc.decision().policerDetected,
+                "A renewed quota loss must re-enable protection without rapid probe retries");
+            lastFailure = now;
             ++failedProbes;
         }
         const auto after = cc.decision();
-        if (before.state != State::Probe && after.state == State::Probe) {
+        if (after.policerDetected && before.state != State::Probe && after.state == State::Probe) {
             const auto minGap = after.currentBps >= 0.90 * after.policerCeilingBps - 1.0 ? 6s : 3s;
             require(now - lastProbe >= minGap, "EjyCC token bucket stays in controlled probing after recalibration");
             lastProbe = now;
@@ -294,7 +398,7 @@ void policerTokenBucketRecalibration()
         minRate = std::min(minRate, after.currentBps);
         maxRate = std::max(maxRate, after.currentBps);
     }
-    require(failedProbes <= 3 && minRate >= 8.5 * mbps && maxRate <= 11.5 * mbps,
+    require(failedProbes > 0 && minRate >= 8.5 * mbps && maxRate <= sustainedCap,
             "EjyCC token bucket stays stable for 35 s without fast recovery loss cycles");
     std::cout << "EjyCC token bucket: ceiling " << inflated.policerCeilingBps / mbps << " -> "
               << calibrated.policerCeilingBps / mbps << " Mbps, immediate rate " << calibrated.currentBps / mbps
@@ -367,12 +471,14 @@ void policerQuotaShrink()
     const auto stableUntil = now + 15s;
     while (now < stableUntil) {
         const bool loss = sending(cc).sentBps > quota;
+        require(!loss || cc.decision().state == State::Probe, "Only a probe may exceed the shrunken quota");
         feed(quota, loss);
-        require(!loss && cc.decision().signal == CongestionSignal::None, "Stay below the new quota for 15 seconds");
+        require(cc.decision().currentBps <= quota && (!loss || cc.decision().policerDetected),
+            "Remain below the new quota and recognize fresh probe losses");
     }
     std::cout << "EjyCC quota shrink: ceiling " << before.policerCeilingBps / mbps << " -> "
               << firstLoss.policerCeilingBps / mbps << " (10 repeated reports) -> " << calibrated.policerCeilingBps / mbps
-              << " Mbps after " << recalibrationDelay / 1ms << " ms, then 15 s loss-free\n";
+              << " Mbps after " << recalibrationDelay / 1ms << " ms, then 15 s below quota outside probes\n";
 }
 
 constexpr auto framePeriod30Fps = 33'333us;
@@ -452,7 +558,7 @@ void raiseCapOnTokenBucketStaysStable()
         if (constrained) {
             require(repeated == 10 && sentAtWindowEnd < sentAtLoss && peakPacing < 20 * mbps
                 && stableMin >= 9 * mbps && stableMin <= quota
-                && cc.decision().policerCeilingBps == initialCeiling, "The 11.5 Mbps link recovers to a usable steady rate");
+                && cc.decision().currentBps <= quota, "The 11.5 Mbps link recovers to a usable steady rate");
             std::cout << "EjyCC 11.5 Mbps token bucket: 14.5 Mbps burst, probe " << wallRate / mbps
                       << " -> " << rolledBack / mbps << " Mbps, ceiling " << initialCeiling / mbps
                       << " Mbps over 10 repeated reports, rolling send " << sentAtLoss / mbps << " -> "
@@ -508,37 +614,22 @@ void probeDrivenByEncoderBudget()
     require(near(policed.decision().policerCeilingBps, oldQuota), "EjyCC learns the old 1.08 Mbps quota");
 
     now = 25ms;
-    Time probeStart{}, crossedQuotaAt{};
-    bool recovered = false, slowProbe = false, escaped = false;
-    while (policed.decision().policerDetected && now < 110s) {
-        const auto before = policed.decision();
-        auto traffic = encodedTraffic(policed);
-        traffic.awaitingAck = false;
+    while (policed.decision().state != State::Probe && now < 2s) {
+        const auto traffic = encodedTraffic(policed);
         now += framePeriod30Fps;
         policed.onFeedback(now, sample(traffic.sentBps, 35ms, framePeriod30Fps), traffic);
-        const auto after = policed.decision();
-        if (before.state != State::Probe && after.state == State::Probe) {
-            probeStart = now;
-            if (after.currentBps < 0.80 * oldQuota) recovered = near(after.pacingBps, 1.12 * after.currentBps);
-            else if (after.currentBps < 0.90 * oldQuota - 1.0)
-                recovered |= near(after.pacingBps, std::min(0.90 * oldQuota, 1.08 * after.currentBps));
-            else if (after.currentBps < oldQuota) slowProbe = near(after.pacingBps, 1.06 * after.currentBps);
-            else if (crossedQuotaAt != 0us && !escaped) {
-                escaped = near(after.pacingBps, 1.12 * after.currentBps)
-                    && now - crossedQuotaAt >= 2s && now - crossedQuotaAt < 2200ms;
-            }
-        }
-        if (before.state == State::Probe && after.state == State::Cruise) {
-            require(near(after.currentBps, before.pacingBps) && after.currentBps > before.currentBps
-                && now - probeStart >= 9 * framePeriod30Fps, "EjyCC accepts a full encoder-driven probe after nine frames");
-            if (crossedQuotaAt == 0us && after.currentBps >= oldQuota) crossedQuotaAt = now;
-            if (!after.policerDetected)
-                require(after.currentBps > 1.20 * oldQuota && now - probeStart >= 75ms,
-                    "EjyCC only releases a policer above its measured 20 percent margin");
-        }
     }
-    require(recovered && slowProbe && escaped && !policed.decision().policerDetected,
-        "EjyCC encoder-driven probes restore 0.78 Mbps, accelerate above 1.08 Mbps, and release the old quota");
+    const auto probe = policed.decision();
+    require(probe.state == State::Probe && near(probe.pacingBps, 1.12 * probe.currentBps),
+        "The encoder starts a quota recovery probe at 1.12x");
+    const auto probeStart = now;
+    while (policed.decision().state == State::Probe && now - probeStart < 1s) {
+        const auto traffic = encodedTraffic(policed);
+        now += framePeriod30Fps;
+        policed.onFeedback(now, sample(traffic.sentBps, 35ms, framePeriod30Fps), traffic);
+    }
+    require(!policed.decision().policerDetected && near(policed.decision().currentBps, probe.pacingBps)
+        && now - probeStart >= 9 * framePeriod30Fps, "A clean nine-frame probe releases the old quota at 30 FPS");
     std::cout << "EjyCC encoder-driven probes: 0.78 -> " << policed.decision().currentBps / mbps
               << " Mbps with policer released in " << now / 1ms << " ms\n";
 }
@@ -1961,8 +2052,7 @@ void jitteryTunnelWithPolicer()
                       {.sentBps = sent, .sustainedSentBps = sustained, .appLimited = trough,
                        .drsAtLowestTier = lowestTier});
         const auto after = cc.decision();
-        require(after.pacingBps <= quota && after.policerDetected,
-            "Policer recovery stays below the 9.8 Mbps quota and retains policer detection");
+        require(after.pacingBps <= quota, "Recovery stays below the 9.8 Mbps quota");
         if (before.state == State::Probe && lowestTier && after.captureInterval < before.captureInterval)
             probeEasedInterval = true;
     }
@@ -2083,7 +2173,7 @@ void appLimitedLossAndRandomLossFloor()
     paused.onFeedback(pt, polHit, sending(paused));
     require(paused.decision().policerDetected && near(paused.decision().policerCeilingBps, 4.9 * mbps),
         "Establish a 4.9 Mbps policer to test intermittent slow-probe progress");
-    // Alternate 3 s active motion and 1.5 s idle pause: must still climb past 4.9 Mbps and release policer within 40 s.
+    // Alternate 3 s active motion and 1.5 s idle pause: a clean probe should release the estimate before expiry.
     const auto pauseStart = pt;
     while (paused.decision().policerDetected && pt - pauseStart < 40s) {
         for (int i = 0; i < 150 && paused.decision().policerDetected; ++i) {
@@ -2097,45 +2187,29 @@ void appLimitedLossAndRandomLossFloor()
                 {.sentBps = 200'000, .sustainedSentBps = 200'000, .appLimited = true});
         }
     }
-    require(!paused.decision().policerDetected && paused.decision().currentBps > 5.8 * mbps,
+    require(!paused.decision().policerDetected && paused.decision().currentBps >= 0.50 * 4.9 * mbps && pt - pauseStart < 10s,
         "Policer slow probe accumulates active time across brief idle pauses and escapes an outdated ceiling");
 
-    // 6. Repeatedly breaching the real 90%~100% policer wall backs off the wall-probe wait (6 s -> 15 s -> 30 s)
-    // while keeping <90% recovery fast.
-    EjyCc wall({.userCapBps = 14 * mbps, .initialBps = 10 * mbps});
-    Time wt{};
-    for (int i = 0; i < 15; ++i) {
-        wt += 20ms;
-        wall.onFeedback(wt, sample(10.8 * mbps, 27ms, 20ms),
-                        {.sentBps = 10.8 * mbps, .sustainedSentBps = 10.8 * mbps, .appLimited = false});
-    }
-    wt += 20ms;
-    auto wallLoss = sample(10.8 * mbps, 27ms, 20ms);
-    wallLoss.lostPackets = 12;
-    wallLoss.maxLossRun = 8;
-    wall.onFeedback(wt, wallLoss, {.sentBps = 10.8 * mbps, .sustainedSentBps = 10.8 * mbps, .appLimited = false});
-    require(wall.decision().policerDetected && wall.decision().policerCeilingBps >= 10.0 * mbps,
-        "Establish a 10.8 Mbps policer ceiling before wall backoff check");
-    // Simulate a real 10.0 Mbps ceiling: whenever pacing > 10.0 Mbps, fail the probe with policer loss.
+    // A loss near the quota must still back off if the next probe loses packets too.
+    EjyCc wall({.userCapBps = 12 * mbps, .initialBps = 12 * mbps});
+    auto wt = 20ms;
+    auto wallLoss = sample(8.5 * mbps, 27ms, 20ms);
+    wallLoss.lostPackets = wallLoss.maxLossRun = 8;
+    wall.onFeedback(wt, wallLoss, {.sentBps = 6 * mbps, .appLimited = true});
+    require(near(wall.decision().policerCeilingBps, 8.5 * mbps) && near(wall.decision().currentBps, 8.4 * mbps),
+        "Start just below the measured quota without an intervening successful probe");
     std::vector<Time> wallProbes;
-    for (int i = 0; i < 3000; ++i) {
+    while (wt < 29s && wallProbes.size() < 2) {
         wt += 20ms;
         const auto before = wall.decision();
-        const double sentRate = before.pacingBps;
-        auto fb = sample(std::min(sentRate, 10.0 * mbps), 27ms, 20ms);
-        if (before.state == State::Probe && sentRate > 10.0 * mbps) {
-            fb.lostPackets = 10;
-            fb.maxLossRun = 8;
-        }
-        wall.onFeedback(wt, fb, {.sentBps = sentRate, .sustainedSentBps = sentRate, .appLimited = false});
+        auto fb = sample(before.pacingBps, 27ms, 20ms);
+        if (before.state == State::Probe) fb = wallLoss;
+        wall.onFeedback(wt, fb, sending(wall));
         const auto after = wall.decision();
-        if (before.state != State::Probe && after.state == State::Probe
-            && after.currentBps >= 0.90 * after.policerCeilingBps - 1.0) {
-            wallProbes.push_back(wt);
-        }
+        require(after.policerDetected, "A lossy probe must retain the quota");
+        if (before.state != State::Probe && after.state == State::Probe) wallProbes.push_back(wt);
     }
-    require(wallProbes.size() >= 2 && wallProbes.size() <= 4
-        && wallProbes[1] - wallProbes[0] >= 15s,
+    require(wallProbes.size() == 2 && wallProbes[0] >= 6s && wallProbes[1] - wallProbes[0] >= 15s,
         "Policer wall probes back off to >= 15 s after hitting the real quota wall");
 
     std::cout << "EjyCC loss hardening: post-idle cut " << afterIdleCut.currentBps / mbps
@@ -2310,6 +2384,9 @@ void checkV2EjyCc()
     idleBurstAndPacingRecovery();
     idleBudgetRecovery();
     idleBudgetInterruptions();
+    policerBelowUserCapOnly();
+    policerExpiry();
+    policerProbeThreshold();
     ordinaryProbeBackoff();
     ordinaryProbeLossWindow();
     lossThresholdAndInterval();

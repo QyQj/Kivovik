@@ -20,7 +20,8 @@ struct EjyCc::Impl {
     std::optional<Time> activeSince, lastReduction, lastLoss, lowRateSince, lastTimeoutReduction;
     std::optional<Time> saturatedSince, underfilledSince, appLimitedSince, lastAppLimitedAt, lastBlackoutAt;
     std::optional<Time> policerSlowIdleSince;
-    std::optional<Time> overPolicerSince, lastOverPolicerSample, lastPolicerCalibrated;
+    std::optional<Time> lastPolicerCalibrated;
+    Time policerExpiresAt{};
     std::optional<std::uint32_t> latestHighestSentSeq, lossCutFenceSeq, rejectedProbeLossSeq;
     Time policerSlowProgress{};
     Time lastOrdinaryFailure{}, ordinaryRetryDelay{}, fecProbeAfter{};
@@ -30,7 +31,7 @@ struct EjyCc::Impl {
     double debt{}, intervalUs{};
     int stagnantRounds{}, debtFrames{}, cleanProbes{}, policerWallHits{};
     unsigned fec{};
-    bool probeSawLoss{}, policer{};
+    bool probeSawLoss{};
 
     Impl(Config settings, Time start)
         : config(settings), now(start), stateSince(start), lastStartupRound(start), lastFeedback(start),
@@ -57,6 +58,27 @@ struct EjyCc::Impl {
     }
 
     double minimumRate() const { return std::min(config.minEncoderBps, config.userCapBps); }
+
+    bool policerActive() const { return policerCeiling > 0 && policerCeiling < config.userCapBps; }
+
+    void clearPolicer()
+    {
+        if (policerActive()) {
+            cleanProbes = 0;
+            if (state == State::Cruise) resetDemand();
+        }
+        policerCeiling = 0;
+        policerWallHits = 0;
+        lastPolicerCalibrated.reset();
+    }
+
+    void expirePolicer(Time time)
+    {
+        if (policerCeiling <= 0 || time < policerExpiresAt) return;
+        now = std::max(now, time);
+        if (policerActive() && state == State::Probe) enter(State::Cruise);
+        clearPolicer();
+    }
 
     bool nearPolicerCeiling() const { return policerCeiling > 0 && current >= 0.80 * policerCeiling; }
 
@@ -95,7 +117,7 @@ struct EjyCc::Impl {
     void rejectCongestedProbe()
     {
         cleanProbes = 0;
-        if (policer) return;
+        if (policerActive()) return;
         lastOrdinaryFailure = now;
         ordinaryRetryDelay = std::clamp(2 * ordinaryRetryDelay, 500'000us, 3'000'000us);
     }
@@ -186,7 +208,7 @@ struct EjyCc::Impl {
         if (damagedDelivery) sampler.expireDelivery(now);
         const auto sample = damagedDelivery ? 0.0 : sampler.updateDelivery(now, feedback.delivery, traffic.appLimited);
         // Remember only rates supported by active delivery before a cut. Never learn from idle ACKs.
-        if (!policer && !anyLoss && !postBlackout && !queueOverload && !delayOveruse
+        if (!policerActive() && !anyLoss && !postBlackout && !queueOverload && !delayOveruse
             && !traffic.appLimited && state != State::Drain && sampler.queueDelay() < lowQueueLimit()
             && effectiveSentBps() >= 0.60 * current && sample >= 0.85 * current)
             recoveryCeiling = std::max(recoveryCeiling, std::min(current, sample));
@@ -206,7 +228,7 @@ struct EjyCc::Impl {
         const auto policerCooldown = std::max(2 * sampler.srtt() + 200'000us, 300'000us);
         const bool inBlackoutTail = lastBlackoutAt && now - *lastBlackoutAt < policerCooldown;
         if (lossCongestion && lossReductionDue() && priorQueue < 10ms && !damagedDelivery
-            && !(policer && (postBlackout || inBlackoutTail))) {
+            && !(policerActive() && (postBlackout || inBlackoutTail))) {
             const auto delivered = sampler.deliveredBps();
             const auto sent = traffic.sentBps > 0 ? traffic.sentBps : current;
             const bool burstLoss = feedback.maxLossRun >= 6;
@@ -216,14 +238,13 @@ struct EjyCc::Impl {
             const auto observedCap = probing ? probeRate : sent;
             const auto fallback = !probing && delivered == 0 ? 0.75 * sent : 0.95 * observedCap;
             const auto boundedDelivery = delivered > 0 && delivered < observedCap ? delivered : fallback;
-            if (!policer && burstLoss) {
+            if (!policerActive() && burstLoss) {
                 const auto candidate = probing ? boundedDelivery : (delivered > 0 ? delivered : 0.75 * sent);
                 policerCeiling = std::max(minimumRate(), candidate);
-                policer = true;
-                ordinaryRetryDelay = 0us;
+                if (policerActive()) ordinaryRetryDelay = 0us;
                 policerWallHits = 0;
                 lastPolicerCalibrated = now;
-            } else if (policer && canRecalibrate
+            } else if (policerActive() && canRecalibrate
                        && (probing ? !nearPolicerCeiling() || probeRate <= policerCeiling : burstLoss)) {
                 const auto tightened = std::min(policerCeiling, std::max(minimumRate(), boundedDelivery));
                 if (tightened < 0.90 * policerCeiling) policerWallHits = 0;
@@ -232,19 +253,15 @@ struct EjyCc::Impl {
             }
         }
 
-        scatteredRandomLoss = !policer && feedback.maxLossRun <= 2 && priorQueue <= lowQueueLimit();
-        if (policer || (lossCongestion && !scatteredRandomLoss)) fec = 0;
+        scatteredRandomLoss = !policerActive() && feedback.maxLossRun <= 2 && priorQueue <= lowQueueLimit();
+        if (policerActive() || (lossCongestion && !scatteredRandomLoss)) fec = 0;
         else if (scatteredRandomLoss && loss >= 0.002) fec = loss > 0.05 ? 3 : (loss > 0.015 ? 2 : 1);
 
         if (state == State::Probe) {
             probeSawLoss |= anyLoss;
             if (sample > 0 && !traffic.appLimited) {
                 sampler.sampleProbe(now, sample, probeRate, probeDuration() / 3);
-                if (policer) policerProbePeak = std::max(policerProbePeak, sample);
-                if (policer && sample > 1.20 * policerCeiling && !probeSawLoss) {
-                    if (!overPolicerSince) overPolicerSince = now;
-                    lastOverPolicerSample = now;
-                } else overPolicerSince.reset();
+                if (policerActive()) policerProbePeak = std::max(policerProbePeak, sample);
             }
         }
         const bool verifiedBelowDelivery = scatteredRandomLoss && state != State::Probe && !damagedDelivery
@@ -260,6 +277,7 @@ struct EjyCc::Impl {
         if (time < now) return;
         const auto elapsed = time - now;
         now = time;
+        expirePolicer(now);
         traffic = activity;
         if (traffic.appLimited || !traffic.awaitingAck) activeSince.reset();
         else if (!activeSince) activeSince = now;
@@ -269,7 +287,7 @@ struct EjyCc::Impl {
             lastAppLimitedAt = now;
         }
         if (traffic.inBurstDrainWindow) sampler.resetQueueTimer();
-        const bool wasPolicer = policer;
+        const bool wasPolicer = policerActive();
         const auto previousPolicerCeiling = policerCeiling;
         signal = CongestionSignal::None;
         // Include the receiver's feedback aggregation period, observed path jitter, and slow-rate packet spacing.
@@ -297,7 +315,8 @@ struct EjyCc::Impl {
         if (lastLoss && now - *lastLoss >= 5s && feedback) fec = 0;
 
         if (signal != CongestionSignal::None) {
-            const bool policerRecalibrated = policerCeiling < previousPolicerCeiling;
+            if (policerCeiling > 0) policerExpiresAt = now + 30s;
+            const bool policerRecalibrated = wasPolicer && policerCeiling < previousPolicerCeiling;
             const bool majorPolicerTighten = wasPolicer && policerCeiling < 0.90 * previousPolicerCeiling;
             drain(signal, policerRecalibrated, majorPolicerTighten, wasPolicer,
                   damagedDelivery, scatteredRandomLoss, feedbackTimeout);
@@ -320,7 +339,7 @@ struct EjyCc::Impl {
             break;
         }
 
-        const bool clean = state != State::Drain && !policer && !traffic.videoPaused
+        const bool clean = state != State::Drain && !policerActive() && !traffic.videoPaused
             && current < config.userCapBps && signal == CongestionSignal::None
             && lastLoss != now && sampler.queueDelay() < lowQueueLimit();
         if (clean) {
@@ -329,7 +348,7 @@ struct EjyCc::Impl {
                                         current, config.userCapBps, recoveryCeiling);
         } else idleBudget.reset();
 
-        if (sampler.queueDelay() < 5ms && traffic.pending <= 12ms && !policer) {
+        if (sampler.queueDelay() < 5ms && traffic.pending <= 12ms && !policerActive()) {
             debt = 0;
             debtFrames = 0;
         }
@@ -367,7 +386,7 @@ struct EjyCc::Impl {
 
     bool shortWindowDip() const
     {
-        return (!policer || !nearPolicerCeiling()) && traffic.sentBps > 0
+        return (!policerActive() || !nearPolicerCeiling()) && traffic.sentBps > 0
             && traffic.sustainedSentBps >= 0.60 * current;
     }
 
@@ -441,7 +460,7 @@ struct EjyCc::Impl {
 
     void cruise(Time elapsed)
     {
-        if (policer) {
+        if (policerActive()) {
             if (!preparePolicerProbe(elapsed)) return;
         } else {
             if (!sustainedDemand() || probeBackoffRemaining() > 0us) return;
@@ -454,8 +473,6 @@ struct EjyCc::Impl {
         sampler.beginProbe(now, effectiveSentBps());
         policerProbePeak = 0;
         probeSawLoss = false;
-        overPolicerSince.reset();
-        lastOverPolicerSample.reset();
         enter(State::Probe);
     }
 
@@ -474,18 +491,6 @@ struct EjyCc::Impl {
             cleanProbes = 0;
         } else {
             cleanProbes = 0;
-            return;
-        }
-
-        if (overPolicerSince && lastOverPolicerSample
-            && *lastOverPolicerSample - *overPolicerSince >= std::max(sampler.srtt(), 75'000us)
-            && now - *lastOverPolicerSample <= std::max(sampler.srtt(), 25'000us)) {
-            policer = false;
-            lastPolicerCalibrated.reset();
-            policerCeiling = 0;
-            policerWallHits = 0;
-            cleanProbes = 0;
-            burstCeiling = std::max(burstCeiling, policerProbePeak);
         }
     }
 
@@ -526,8 +531,14 @@ struct EjyCc::Impl {
             // Abort the trial without discarding earlier validated rounds on a single trough.
             if (shortWindowDip()) pauseOnDip = true;
             else cleanProbes = 0;
-        } else if (policer) acceptPolicerProbe(duration);
+        } else if (policerActive()) acceptPolicerProbe(duration);
         else acceptOrdinaryProbe(duration);
+
+        // Releasing the estimate does not validate a pacing increase.
+        if (policerActive() && now - stateSince >= duration && policerProbePeak >= 0.50 * policerCeiling) {
+            burstCeiling = std::max(burstCeiling, policerProbePeak);
+            clearPolicer();
+        }
         enter(State::Cruise);
         if (pauseOnDip) underfilledSince = now;
     }
@@ -595,6 +606,8 @@ void EjyCc::updateConfig(double userCapBps, unsigned targetFps, Time now)
         throw std::invalid_argument("Invalid EjyCC session configuration");
 
     auto& d = *impl_;
+    d.expirePolicer(now);
+    const bool wasPolicer = d.policerActive();
     const auto previousCap = d.config.userCapBps;
     const auto previousFps = d.config.targetFps;
     d.config.userCapBps = userCapBps;
@@ -604,24 +617,30 @@ void EjyCc::updateConfig(double userCapBps, unsigned targetFps, Time now)
         d.intervalUs = std::clamp(d.intervalUs * previousFps / targetFps, nominalUs, 1.5 * nominalUs);
     }
 
-    if (userCapBps != previousCap) d.idleBudget.reset();
-    if (userCapBps < previousCap) {
+    if (userCapBps == previousCap) return;
+    d.idleBudget.reset();
+    const bool policyChanged = wasPolicer != d.policerActive();
+    if (policyChanged) {
+        d.policerWallHits = 0;
+        d.ordinaryRetryDelay = 0us;
+        if (d.policerActive()) d.fec = 0;
+    }
+    if (userCapBps < previousCap || policyChanged || !d.policerActive()) {
+        if (userCapBps > previousCap) d.now = std::max(d.now, now);
         d.cleanProbes = 0;
         d.resetDemand();
         d.policerSlowProgress = 0us;
         d.policerSlowIdleSince.reset();
-        if (d.policer && userCapBps < d.policerCeiling) d.policerWallHits = 0;
+    }
+    if (userCapBps < previousCap) {
         d.recoveryCeiling = std::min(d.recoveryCeiling, userCapBps);
         d.current = std::min(d.current, userCapBps);
-        if ((d.state == State::Probe && d.probeRate > userCapBps)
-            || (d.state == State::Startup && d.current >= userCapBps)) {
-            d.now = std::max(d.now, now);
-            d.enter(State::Cruise);
-        }
-    } else if (userCapBps > previousCap && !d.policer) {
+    }
+    // A probe must be evaluated under the same policy that started it.
+    if ((d.state == State::Probe && (policyChanged || d.probeRate > userCapBps))
+        || (d.state == State::Startup && d.current >= userCapBps)) {
         d.now = std::max(d.now, now);
-        d.resetDemand();
-        d.cleanProbes = 0;
+        d.enter(State::Cruise);
     }
 }
 
@@ -635,7 +654,7 @@ RateDecision EjyCc::decision() const
 {
     const auto& d = *impl_;
     return {d.state, d.signal, d.current, d.pacingBps(), d.sampler.deliveredBps(), d.burstCeiling,
-            d.policerCeiling, d.sampler.minRtt(), d.sampler.srtt(), d.sampler.queueDelay(), d.policer,
+            d.policerCeiling, d.sampler.minRtt(), d.sampler.srtt(), d.sampler.queueDelay(), d.policerActive(),
             10, d.fec, d.wireTarget(), d.encoderBps(), d.debt, d.alphaPayback(),
             Time{static_cast<Time::rep>(d.intervalUs)}, d.probeBackoffRemaining()};
 }
@@ -644,7 +663,7 @@ BurstBudget EjyCc::burstBudget(bool idr, std::size_t frameWireBytes, double avgF
 {
     const auto& d = *impl_;
     if (d.state == State::Probe) return {0, d.probeRate};
-    if (d.policer) return {0, 1.05 * d.current};
+    if (d.policerActive()) return {0, 1.05 * d.current};
     if (d.state == State::Drain || d.sampler.queueDelay() >= 8ms
         || (!idr && frameWireBytes <= 1.5 * avgFrameWireBytes)) return {0, d.pacingBps()};
 
@@ -660,7 +679,7 @@ void EjyCc::recordBurst(std::size_t excessWireBytes)
 {
     auto& d = *impl_;
     if (d.state == State::Drain || excessWireBytes == 0) return;
-    if (d.sampler.queueDelay() >= 6ms || d.traffic.pending > 15ms || d.policer) {
+    if (d.sampler.queueDelay() >= 6ms || d.traffic.pending > 15ms || d.policerActive()) {
         d.debt += excessWireBytes;
         d.debtFrames = 5;
     }
