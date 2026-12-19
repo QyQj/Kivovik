@@ -51,7 +51,7 @@ public:
     void start(std::wstring profile, Playback::Submit submit)
     {
         session.emplace(std::move(profile), std::move(submit));
-        session->setDecoderCapabilities(availableVideoDecoders(), availableHardwareVideoDecoders());
+        session->setDecoderCapabilities(availableVideoDecoders());
         if (auto handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE)) {
             highRateTick.emplace(handle);
             highRateTick->setEnabled(false);

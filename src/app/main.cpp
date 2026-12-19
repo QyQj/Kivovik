@@ -14,7 +14,8 @@ using kivovik::DesktopVideo;
 
 int main(int argc, char** argv)
 {
-    if (argc == 2 && std::string_view(argv[1]) == "--probe-video-hardware") return DesktopVideo::probeHardware();
+    if (argc >= 2 && std::string_view(argv[1]) == "--probe-video-hardware")
+        return DesktopVideo::probeHardware(argc == 3 ? argv[2] : "capture");
 
     const auto instance = CreateMutexW(nullptr, FALSE, L"Global\\Kivovik.Application");
     const auto instanceError = GetLastError();

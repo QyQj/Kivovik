@@ -135,7 +135,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
 
 void session_detail::Context::update()
 {
-    if (chromaConfirmationDeadline != Clock::time_point{} && Clock::now() >= chromaConfirmationDeadline) {
+    if (!videoPaused && chromaConfirmationDeadline != Clock::time_point{} && Clock::now() >= chromaConfirmationDeadline) {
         chromaPresentation = L"等待首个完整画面超时。";
         completeChromaSwitch();
     }
@@ -149,6 +149,10 @@ void session_detail::Context::update()
         return;
     }
     if (phase != Phase::input) return;
+    if (view.state == SessionState::controlling && !desktopStarted && now >= videoSetupDeadline) {
+        startDesktop();
+        if (!transport) return;
+    }
     updateFiles(now);
     if (sendingClipboard) {
         writeClipboard();
@@ -224,7 +228,7 @@ void Session::connect(Endpoint endpoint, std::string expectedDevice, VideoSettin
     }
     if (validVideoSettings(initialSettings)) {
         impl->initialVideo = initialSettings;
-        if (automaticCodec) impl->automaticCodecDecoders = impl->hardwareDecoders.codecs;
+        if (automaticCodec) impl->automaticCodecDecoders = 0;
     }
     impl->expectedDevice = std::move(expectedDevice);
     impl->target = std::move(endpoint);

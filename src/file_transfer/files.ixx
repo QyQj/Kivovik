@@ -30,6 +30,8 @@ struct FileProgress {
     std::wstring error;
     std::uint64_t done = 0, total = 0;
     unsigned bytesPerSecond = 0;
+    unsigned retained = 0;
+    bool retainedKnown = false;
     std::wstring remoteDirectory;
     std::shared_ptr<const std::vector<FileEntry>> entries;
     bool busy() const { return state == FileState::connecting || state == FileState::running || state == FileState::paused; }

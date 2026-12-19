@@ -208,9 +208,14 @@ void checkChromaSession()
     const auto reconnect = [&](bool nativeEncoder, bool nativeDecoder) {
         controller.disconnect();
         waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "End the prior session");
+        controller.setDecoderCapabilities(allVideoCodecs, {.nativeHevc444 = !nativeDecoder});
+        controller.awaitDisplayDevice();
+        controller.connect({"127.0.0.1", port}, host.deviceId(), settings, false);
+        waitFor(controller, host, [&] { return controller.status().state == SessionState::controlling; },
+                "Establish control before the display adapter is known");
+        require(!host.needsInitialCapabilities(), "Do not negotiate the old display adapter");
         controller.setDecoderCapabilities(allVideoCodecs,
             {.paired444Codecs = codecBit(VideoCodec::hevc), .nativeHevc444 = nativeDecoder});
-        controller.connect({"127.0.0.1", port}, host.deviceId(), settings, false);
         waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Reconnect with saved HEVC 4:4:4");
         capabilities.nativeHevc444 = nativeEncoder;
         host.publishVideoCapabilities(capabilities);
@@ -228,6 +233,15 @@ void checkChromaSession()
         host.resolveVideoSettings(true);
         controller.confirmVideoChroma(settings.codec, true, expected.nativeHevc444);
         waitFor(controller, host, [&] { return controller.status().videoSettings == expected; }, "Confirm the startup path");
+        if (expected.nativeHevc444) {
+            controller.setDecoderCapabilities(allVideoCodecs, {.paired444Codecs = codecBit(VideoCodec::hevc)});
+            waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; },
+                    "Switch to paired HEVC when a replacement display loses native decoding");
+            host.resolveVideoSettings(true);
+            controller.confirmVideoChroma(settings.codec, true);
+            waitFor(controller, host, [&] { return controller.status().videoSettings == settings; },
+                    "Present HEVC on the replacement display");
+        }
     }
     reconnect(true, true);
     host.resolveVideoSettings(false, "Cannot encode the requested size");

@@ -15,6 +15,7 @@ target_sources(kivovik_core
         capture/encoded_frame_queue.cpp
         capture/frame_slab_pool.cpp
         capture/graphics_capture.cpp
+        capture/hardware_probe.cpp
         capture/ltr_tracker.cpp
         capture/pipeline_recovery.cpp
         capture/primary_display.cpp

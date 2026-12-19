@@ -293,9 +293,16 @@ void checkDrsFrameHeader()
 
 int main(int argc, char** argv)
 {
-    if (argc == 2 && std::string_view(argv[1]) == "--probe-video-hardware") {
-        if (qEnvironmentVariableIsSet("KIVOVIK_TEST_STALLED_HARDWARE")) std::this_thread::sleep_for(15s);
-        return DesktopVideo::probeHardware();
+    if (argc >= 2 && std::string_view(argv[1]) == "--probe-video-hardware") {
+        const std::string_view stage = argc == 3 ? argv[2] : "capture";
+        const auto stall = qgetenv("KIVOVIK_TEST_STALLED_HARDWARE");
+        if (stall == "1" || (stall == "av1" && stage == "av1")) std::this_thread::sleep_for(15s);
+        if (stall == "av1") {
+            // Simulate a pending first image, two valid encoders and a hung optional backend.
+            if (stage == "capture") return 0x100 | 1 | 2 | 4 | 32;
+            return 0x100 | int(stage == "h264" || stage == "hevc");
+        }
+        return DesktopVideo::probeHardware(stage);
     }
     if (argc == 2 && std::string_view(argv[1]) == "--v2-hw-codecs") {
         qputenv("QT_FORCE_STDERR_LOGGING", "1");
@@ -331,6 +338,16 @@ int main(int argc, char** argv)
         checkKeyboardRoute();
         const bool softwareOnly = app.arguments().contains("--software-only");
         if (softwareOnly) checkPresentationQueue();
+        if (softwareOnly && !app.arguments().contains("--startup-desktop")) {
+            qputenv("KIVOVIK_TEST_STALLED_HARDWARE", "av1");
+            std::string error;
+            const auto caps = DesktopVideo{}.capabilities(error);
+            qunsetenv("KIVOVIK_TEST_STALLED_HARDWARE");
+            require(error.empty() && caps.canUseDxgi && caps.canRenderLocalCursor
+                    && caps.hardwareCodecs == (codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc))
+                    && caps.paired444Codecs == caps.hardwareCodecs,
+                    "A slow optional encoder must not discard working capture or codecs");
+        }
         if (app.arguments().contains("--startup-desktop")) {
             const bool av1 = app.arguments().contains("--av1");
             const bool hevc = app.arguments().contains("--hevc");

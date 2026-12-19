@@ -9,6 +9,7 @@ import :state;
 import :identity;
 import :file_channel;
 import :file_progress;
+import :file_stream;
 import :file_paths;
 import :listener;
 import std;
@@ -33,7 +34,8 @@ bool Session::startFiles(FileRequest request)
     s.transfer.prepare(std::move(request), id);
     const auto& task = s.transfer.request;
     s.sendControl({{"type", "fileOpen"}, {"id", s.hexField(id)}, {"op", int(task.operation)},
-                   {"limit", int(task.limitMbps)}, {"desktop", task.openDesktop}});
+                   {"limit", int(task.limitMbps)}, {"desktop", task.openDesktop},
+                   {"receipt", task.operation == FileOperation::upload}});
     return true;
 }
 
@@ -73,6 +75,7 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
         }
         const bool desktop = operation == FileOperation::list && message.value("desktop").toBool();
         transfer.prepare({.operation = operation, .limitMbps = unsigned(limit), .openDesktop = desktop}, id);
+        transfer.uploadReceipt = operation == FileOperation::upload && message.value("receipt").toBool();
         transfer.token = secureRandom(32);
         transfer.listener.acceptConnection = [this](qintptr descriptor) {
             transfer.listener.close();
@@ -83,21 +86,26 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
             return true;
         }
         sendControl({{"type", "filePort"}, {"id", hexField(id)}, {"port", transfer.listener.serverPort()},
-                     {"token", hexField(transfer.token)}, {"desktop", desktop}});
+                     {"token", hexField(transfer.token)}, {"desktop", desktop}, {"receipt", transfer.uploadReceipt}});
         return true;
     }
-    if (transfer.id != id || !transfer.busy()) return true;
+    if (transfer.id != id) return true;
+    if (type == "fileReject" && !incoming) {
+        const int retained = message.value("retained").toInt(-1);
+        if (retained > int(files::maxEntries)) return false;
+        transfer.reject(message.value("reason").toString("对端正在处理其他文件任务。").left(256).toStdWString(), retained);
+        return true;
+    }
+    if (!transfer.busy()) return true;
     if (type == "fileCancel") transfer.cancel();
     else if (type == "filePause" && incoming) transfer.progress->paused = message.value("paused").toBool();
-    else if (type == "fileReject" && !incoming) {
-        transfer.listener.close();
-        transfer.progress->reject(message.value("reason").toString("对端正在处理其他文件任务。").left(256).toStdWString());
-    } else if (type == "filePort" && !incoming && transfer.token.isEmpty()) {
+    else if (type == "filePort" && !incoming && transfer.token.isEmpty()) {
         const auto port = message.value("port").toInt();
         transfer.token = decodeHex(message, "token", 32);
         if (port < 1 || port > 65535 || transfer.token.isEmpty()) return false;
         // Older v21 hosts only return entries for the requested path.
         transfer.request.openDesktop = transfer.request.openDesktop && message.value("desktop").toBool();
+        transfer.uploadReceipt = transfer.request.operation == FileOperation::upload && message.value("receipt").toBool();
         transfer.run(transport, quint16(port));
     } else return false;
     return true;
@@ -115,9 +123,12 @@ void session_detail::Context::updateFiles(Clock::time_point now)
     const auto status = transfer.progress->snapshot();
     if (!status.busy()) {
         transfer.reported = true;
-        if (incoming && status.state == FileState::failed)
-            sendControl({{"type", "fileReject"}, {"id", hexField(transfer.id)},
-                         {"reason", QString::fromStdWString(status.error).left(256)}});
+        if (incoming && (status.state == FileState::failed || (transfer.uploadReceipt && status.state == FileState::cancelled))) {
+            QJsonObject rejection{{"type", "fileReject"}, {"id", hexField(transfer.id)},
+                                  {"reason", QString::fromStdWString(status.error).left(256)}};
+            if (transfer.uploadReceipt) rejection.insert("retained", int(status.retained));
+            sendControl(std::move(rejection));
+        }
         return;
     }
     auto& budget = transfer.progress->networkKbps;

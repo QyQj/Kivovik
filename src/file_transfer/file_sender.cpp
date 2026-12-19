@@ -102,6 +102,7 @@ void sendFiles(FileStream& stream, const FileRequest& request, const Directory* 
         }
         verify();
         stream.put(index);
+        if (index < manifest.size()) stream.flush();
     }
     check(stream.number(maxTransfer) == total, "接收方未确认完整写入。");
 }

@@ -142,6 +142,7 @@ public:
     void releaseInput();
     void chooseMode(MouseMode mode);
     void sendInput(InputEvent event);
+    void awaitDisplayDevice();
     void setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapabilities hardware = {});
     bool needsInitialCapabilities() const;
     void publishVideoCapabilities(VideoCapabilities capabilities);

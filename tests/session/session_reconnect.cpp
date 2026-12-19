@@ -116,7 +116,16 @@ void checkSessionReconnect()
     const auto received = receive();
     controller.confirmRecoveryFrame(previous, received);
     require(controller.status().recovery == RecoveryStage::restoring, "Ignore obsolete display callbacks");
+    controller.setVideoPaused(true);
+    waitFor(controller, host, [&] { return !host.needsDesktopFrame(); }, "Pause the reconnected host");
+    require(controller.status().recoverySeconds > 55, "Healthy paused control releases the prior outage deadline");
     controller.confirmRecoveryFrame(current, received);
+    require(controller.status().recovery == RecoveryStage::restoring, "A paused window cannot confirm a queued frame");
+    controller.setVideoPaused(false);
+    controller.confirmRecoveryFrame(current, received);
+    require(controller.status().recovery == RecoveryStage::restoring, "Ignore frames received before the window resumed");
+    waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Resume capture before submitting the new frame");
+    controller.confirmRecoveryFrame(current, receive());
     require(controller.status().clipboardSession != clipboard
             && !controller.sendClipboard(clipboard, {ClipboardFormat::text, "stale"})
             && !host.takeClipboard(), "A previous clipboard callback cannot cross a reconnect");

@@ -126,7 +126,18 @@ QString uniqueName(const QString& name, int index, bool directory)
     if (!index) return name;
     const auto dot = directory ? -1 : name.lastIndexOf('.');
     const auto suffix = QStringLiteral(" (%1)").arg(index + 1);
-    return dot > 0 ? name.left(dot) + suffix + name.mid(dot) : name + suffix;
+    const auto prefix = [](const QString& text, qsizetype length) {
+        if (length < text.size() && length > 0 && text.at(length - 1).isHighSurrogate()) --length;
+        return text.left(length);
+    };
+    const auto budget = 255 - suffix.size();
+    if (dot <= 0) return prefix(name, budget) + suffix;
+
+    // Keep at least the first complete character of the stem, even for a very long extension.
+    const auto minimum = name.front().isHighSurrogate() ? 2 : 1;
+    auto extension = prefix(name.mid(dot), budget - minimum);
+    while (extension.endsWith(' ') || extension.endsWith('.')) extension.chop(1);
+    return prefix(name.left(dot), budget - extension.size()) + suffix + extension;
 }
 
 QString createFolder(const Directory& parent, const QString& name, Progress& progress)

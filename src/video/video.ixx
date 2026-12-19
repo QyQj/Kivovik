@@ -359,7 +359,9 @@ struct HardwareDecoderCapabilities {
     std::uint32_t paired444Codecs = 0;
     bool nativeHevc444 = false;
 };
+EncodedVideoFrame hevc444DecoderSample(bool keyFrame);
 HardwareDecoderCapabilities availableHardwareVideoDecoders();
+HardwareDecoderCapabilities availableHardwareVideoDecoders(void* d3d11DisplayDevice);
 
 struct CapturePickup {
     std::chrono::steady_clock::time_point pickedAt;
@@ -394,7 +396,7 @@ class DesktopVideo {
 public:
     DesktopVideo();
     ~DesktopVideo();
-    static int probeHardware();
+    static int probeHardware(std::string_view stage);
     VideoCapabilities capabilities(std::string& error);
     bool capturedNewImage() const;
     std::optional<CapturePipelineStats> pipelineStats() const;

@@ -5,6 +5,7 @@ module;
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <windows.h>
+#include <winioctl.h>
 
 module kivovik.tests;
 
@@ -130,6 +131,25 @@ void checkFileTransfer()
     require(controller.startFiles({FileOperation::list, path("other")}), "Open a sibling without changing permissions");
     finish();
     require(controller.fileProgress().entries && controller.fileProgress().entries->empty(), "List an empty sibling");
+    const auto emoji = QString::fromUtf8("🌍");
+    const auto stem = QString(246, 'a') + emoji + "xyz";
+    const auto longFile = stem + ".txt";
+    const auto longExtension = "z." + QString(253, 'b');
+    const auto longFolder = QString(255, 'd');
+    for (const auto& name : {longFile, longExtension}) {
+        create("local/" + name, "new");
+        create("host/" + name, "original");
+    }
+    require(root.mkdir("local/" + longFolder) && root.mkdir("host/" + longFolder), "Create maximum-length folders");
+    require(controller.startFiles({FileOperation::upload, path("host"), {},
+        {path("local/" + longFile), path("local/" + longExtension), path("local/" + longFolder)}}),
+        "Transfer colliding 255-unit names");
+    finish();
+    same("host/" + longFile, "original");
+    same("host/" + QString(246, 'a') + " (2).txt", "new");
+    same("host/z (2)." + QString(249, 'b'), "new");
+    require(root.exists("host/" + QString(251, 'd') + " (2)"), "Reserve the collision suffix for a folder");
+
     upload.names = {path("local/资料/内容.bin")};
     upload.limitMbps = 2;
     const auto beforeUpload = std::chrono::steady_clock::now();
@@ -170,6 +190,24 @@ void checkFileTransfer()
     finish(false);
     require(!root.exists("host/changed.bin") && clean("host"), "Reject a changed source before committing it");
 
+    require(controller.fileProgress().retainedKnown && controller.fileProgress().retained == 1
+            && host.fileProgress().retained == 1, "Report the first committed item after a second source changes");
+    same("host/内容 (3).bin", data);
+    require(controller.startFiles(upload), "Retry the entire changed selection");
+    finish();
+    same("host/内容 (3).bin", data);
+    same("host/内容 (4).bin", data);
+    same("host/changed.bin", "oldnew");
+
+    upload.names = {path("local/changed.bin"), path("local/资料/内容.bin")};
+    require(controller.startFiles(upload), "Cancel an upload after the first commit");
+    waitFor(controller, host, [&] { return host.fileProgress().retained == 1; }, "Commit one file before cancellation");
+    controller.cancelFiles();
+    finish(false);
+    require(controller.fileProgress().state == FileState::cancelled && controller.fileProgress().retainedKnown
+            && controller.fileProgress().retained == 1 && clean("host"), "Cancellation includes a receiver receipt");
+    same("host/changed (2).bin", "oldnew");
+
     const auto batch = QStringLiteral("千项");
     require(root.mkpath("local/" + batch), "Prepare small files");
     for (int i = 0; i < 1000; ++i) create("local/" + batch + "/" + QString::number(i), QByteArray::number(i));
@@ -195,7 +233,8 @@ void checkFileTransfer()
     host.revoke(controller.deviceId());
     waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; }, "Revoke control during upload");
     require(!controller.startFiles({}) && !controller.startFiles(upload), "Revocation ends file access");
-    require(!root.exists("host/资料/内容 (2).bin") && clean("host/资料"), "Revocation discards the unfinished upload");
+    waitFor(controller, host, [&] { return clean("host/资料"); }, "Retired upload releases its temporary file");
+    require(!root.exists("host/资料/内容 (2).bin"), "Revocation discards the unfinished upload");
     same("host/资料/内容.bin", data);
     Session second(L"files-controller-second");
     connectAndAuthorize(second, host, port, true);
@@ -221,8 +260,44 @@ void checkFileTransfer()
     waitFor(controller, host, [&] { return controller.fileProgress().done > 0; }, "Receive before disconnect");
     host.disconnect();
     waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; }, "Discard in-flight file on disconnect");
-    require(!root.exists("download/内容 (2).bin") && clean("download"), "Do not leave a half file on disconnect");
+    waitFor(controller, host, [&] { return clean("download"); }, "Retired download releases its temporary file");
+    require(!root.exists("download/内容 (2).bin"), "Do not leave a half file on disconnect");
     require(!controller.startFiles({}), "A disconnected controller cannot browse");
+    controller.connect({"127.0.0.1", port}, host.deviceId());
+    waitFor(controller, host, [&] { return controller.status().state == SessionState::controlling; },
+            "Reconnect for a blocked disk read");
+    const auto blocked = CreateFileW(path("host/empty").c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    require(blocked != INVALID_HANDLE_VALUE, "Open the source for an exclusive oplock");
+    OVERLAPPED pending{};
+    pending.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    DWORD bytes = 0;
+    const bool locked = !DeviceIoControl(blocked, FSCTL_REQUEST_OPLOCK_LEVEL_1, nullptr, 0,
+        nullptr, 0, &bytes, &pending) && GetLastError() == ERROR_IO_PENDING;
+    if (locked) {
+        require(controller.startFiles({FileOperation::download, path("host"), path("download"), {L"empty"}}),
+                "Read an oplocked file");
+        waitFor(controller, host, [&] { return WaitForSingleObject(pending.hEvent, 0) == WAIT_OBJECT_0; },
+                "Block the file worker in Windows until the oplock is released");
+        std::jthread release([blocked] {
+            std::this_thread::sleep_for(1500ms);
+            CloseHandle(blocked);
+        });
+        const auto start = std::chrono::steady_clock::now();
+        host.revoke(controller.deviceId());
+        require(std::chrono::steady_clock::now() - start < 800ms && host.status().state == SessionState::idle,
+                "Revocation must not wait for the blocked file worker");
+        waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; }, "Observe revocation");
+        connectAndAuthorize(controller, host, port, false);
+        require(controller.startFiles({FileOperation::list, path("other")}), "Browse during old worker cleanup");
+        finish();
+        release.join();
+        require(controller.fileProgress().remoteDirectory == path("other"), "The retired worker cannot publish into a new task");
+    } else {
+        CloseHandle(blocked);
+        std::cout << "File TLS: oplocks unavailable on this volume.\n";
+    }
+    CloseHandle(pending.hEvent);
     host.forget(controller.deviceId());
     require(host.trustedDevices().empty(), "Forget the last paired device");
     std::cout << "File TLS: revocation, reconnect and disconnect cleanup passed.\n";

@@ -126,6 +126,7 @@ struct Context : QObject {
     qint64 outstandingVideoPing = 0;
     std::uint32_t decoderFormats = codecBit(VideoCodec::h264);
     std::uint32_t peerDecoderFormats = codecBit(VideoCodec::h264);
+    std::optional<HardwareDecoderCapabilities> displayDecoders{HardwareDecoderCapabilities{}};
     HardwareDecoderCapabilities hardwareDecoders;
     std::uint32_t peerDecoder444 = 0;
     bool peerNativeHevc444 = false;
@@ -187,6 +188,7 @@ struct Context : QObject {
     bool readCursor();
 
     void startActiveSession();
+    void startDesktop();
     bool handleVideoControl(const QString& type, const QJsonObject& message);
     static void setHostTimerResolution(bool hosting);
     void finishVideoSettings(bool applied, std::wstring reason = {});

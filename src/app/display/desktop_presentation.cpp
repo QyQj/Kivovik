@@ -171,6 +171,7 @@ DesktopPresentation::Impl::~Impl()
 void DesktopPresentation::Impl::observeWindow(QQuickWindow* window)
 {
     remoteDisplay = window;
+    session.post([](Session& current) { current.awaitDisplayDevice(); });
     connect(window, &QQuickWindow::beforeSynchronizing, this, [this] {
         std::lock_guard lock(swapMutex);
         if (!syncingSwap) syncingSwap = std::move(pendingSwap);
@@ -298,6 +299,18 @@ void DesktopPresentation::Impl::setDisplayDevice(ComPtr<ID3D11Device> device, bo
     const bool replaced = displayReady && ready;
     displayDevice = std::move(device);
     displayReady = ready;
+    if (!ready) {
+        session.post([](Session& current) { current.awaitDisplayDevice(); });
+    } else {
+        // Probe the very device used by Qt. Retain it while decoding and discard obsolete results.
+        QMetaObject::invokeMethod(videoWorker, [this, target = displayDevice] {
+            const auto caps = availableHardwareVideoDecoders(target.Get());
+            QMetaObject::invokeMethod(this, [this, target, caps] {
+                if (!displayReady || displayDevice.Get() != target.Get()) return;
+                session.post([caps](Session& current) { current.setDecoderCapabilities(availableVideoDecoders(), caps); });
+            }, Qt::QueuedConnection);
+        }, Qt::QueuedConnection);
+    }
     if (controlling()) {
         PresentationTiming change;
         change.frame.number = lastReceivedNumber;

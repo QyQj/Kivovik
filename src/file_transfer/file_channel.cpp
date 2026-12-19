@@ -3,7 +3,7 @@ module;
 #include <QNetworkProxy>
 #include <QSslSocket>
 #include <QSslConfiguration>
-#include <QThread>
+#include <QThreadPool>
 
 module kivovik.session:file_channel;
 
@@ -16,7 +16,7 @@ import std;
 
 namespace kivovik::files {
 class Channel {
-    std::unique_ptr<QThread> thread;
+    bool workerStarted = false;
 
 public:
     Listener listener;
@@ -25,6 +25,7 @@ public:
     QByteArray id, token;
     std::chrono::steady_clock::time_point deadline{}, nextSample{};
     bool reported = false;
+    bool uploadReceipt = false;
 
     Channel() { listener.setProxy(QNetworkProxy(QNetworkProxy::NoProxy)); }
     ~Channel() { close(); }
@@ -33,10 +34,7 @@ public:
     {
         listener.close();
         if (progress) progress->cancel();
-        if (thread) {
-            thread->wait();
-            thread.reset();
-        }
+        workerStarted = false;
         progress.reset();
         id.clear();
         token.clear();
@@ -54,6 +52,7 @@ public:
         deadline = std::chrono::steady_clock::now() + 10s;
         nextSample = {};
         reported = false;
+        uploadReceipt = false;
     }
 
     void cancel()
@@ -61,15 +60,24 @@ public:
         listener.close();
         if (!progress) return;
         progress->cancel();
-        if (!thread) progress->finish(FileState::cancelled);
+        if (!workerStarted) progress->finish(FileState::cancelled);
+    }
+
+    void reject(std::wstring reason, int retained)
+    {
+        listener.close();
+        progress->reject(std::move(reason), retained);
+        if (!workerStarted) progress->finish(FileState::failed);
     }
 
     void run(QSslSocket* control, quint16 port, qintptr descriptor = -1)
     {
         deadline = {};
-        thread.reset(QThread::create([job = progress, task = std::move(request),
-                                      secret = token, port, descriptor, address = control->peerAddress(),
-                                      config = control->sslConfiguration(), cert = control->peerCertificate()] {
+        // Each generation owns its socket and progress until its last blocking I/O returns.
+        workerStarted = true;
+        auto exchange = [job = progress, task = std::move(request), secret = token, port, descriptor,
+                         receipt = uploadReceipt, address = control->peerAddress(),
+                         config = control->sslConfiguration(), cert = control->peerCertificate()] {
             try {
                 FileStream stream(*job);
                 stream.connect(config, cert, address, port, descriptor, secret);
@@ -78,10 +86,12 @@ public:
                 else hostExchange(stream, task);
                 job->finish(FileState::complete);
             } catch (const std::exception& failure) {
-                job->finish(FileState::failed, QString::fromUtf8(failure.what()).toStdWString());
+                auto error = QString::fromUtf8(failure.what()).toStdWString();
+                if (receipt && descriptor == -1) job->awaitReceipt(error);
+                job->finish(FileState::failed, std::move(error));
             }
-        }));
-        thread->start();
+        };
+        QThreadPool::globalInstance()->start(std::move(exchange));
     }
 };
 }

@@ -19,8 +19,8 @@ constexpr HardwarePath hardwarePath(std::uint32_t vendor)
     return HardwarePath::compatibility;
 }
 
-VideoCapabilities encoderCapabilities(ID3D11Device* device, const EncoderSurface& surface = {},
-                                      HardwarePath* path = nullptr);
+VideoCapabilities softwareEncoderCapabilities();
+bool probeEncoderFeature(ID3D11Device& device, std::string_view stage);
 
 constexpr bool useCapturePipeline(const VideoSettings& settings, HardwarePath path)
 {

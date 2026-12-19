@@ -71,8 +71,12 @@ void session_detail::Context::updateRecovery(Clock::time_point now)
         if (view.capture == CaptureState::captured || view.capture == CaptureState::acquiring)
             stopSendingInput();
     }
+    const bool restoring = view.state == SessionState::controlling && view.recovery == RecoveryStage::restoring
+        && silence < ReconnectPlan::wait;
+    // A deliberately suspended display consumes neither the next outage's retry time nor frame time.
+    if (restoring && videoPaused) reconnect->started = lastControlRead;
     view.recoverySeconds = reconnect->remaining(now);
-    if (!view.recoverySeconds) {
+    if (!view.recoverySeconds && !restoring) {
         closeConnection(L"自动重连超时。", false);
         view.peerName = reconnect->name;
         view.recovery = RecoveryStage::expired;
@@ -120,7 +124,7 @@ void Session::retryConnection()
 void Session::confirmRecoveryFrame(std::string_view traceId, Clock::time_point receivedAt)
 {
     auto& s = *impl;
-    if (s.view.recovery != RecoveryStage::restoring || s.view.traceId != traceId
+    if (s.videoPaused || s.view.recovery != RecoveryStage::restoring || s.view.traceId != traceId
         || receivedAt < s.reconnect->awaitFrameSince || Clock::now() - s.lastControlRead >= ReconnectPlan::wait) return;
     recordStreamEvent(false, s.view.traceId, {{"event", "control_restored"}, {"attempts", s.view.reconnectAttempts}});
     s.reconnect.reset();

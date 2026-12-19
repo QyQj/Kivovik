@@ -6,6 +6,7 @@ extern "C" {
 #include <libavutil/hwcontext_d3d11va.h>
 }
 #include <wrl/client.h>
+#include <QByteArray>
 #include <QDebug>
 
 module kivovik.video;
@@ -226,13 +227,37 @@ struct VideoDecoder::Impl {
 VideoDecoder::VideoDecoder(void* d3d11DisplayDevice) : impl(std::make_unique<Impl>(d3d11DisplayDevice)) {}
 VideoDecoder::~VideoDecoder() = default;
 
+EncodedVideoFrame hevc444DecoderSample(bool keyFrame)
+{
+    // FFmpeg 8.1.4 libx265, two synthetic gray yuv444p frames at 640x384/60.
+    // ultrafast, zerolatency, info=0:repeat-headers=1:pools=none. Annex B IDR then P.
+    const auto data = QByteArray::fromHex(keyFrame
+        ? "0000000140010C01FFFF0408000003009E0800000300005ABA024000000001420101040800000300"
+          "9E0800000300005A9000A040302CB7494985E02D010000030001000003003C08000000014401C070"
+          "306011200000012801ADE0D117CE7322EEBAEDA718A0000003000003000003000003000003000003"
+          "000003000003000003000003000003000003000003000003000003000003000003000003027E"
+        : "000000010201D0097882709E8000000300000978");
+    const auto bytes = std::as_bytes(std::span(data.constData(), data.size()));
+    EncodedVideoFrame frame{640, 384, {bytes.begin(), bytes.end()}, keyFrame, VideoEncoder::hardware,
+                            keyFrame, VideoCodec::hevc, 0, false, 60};
+    frame.chroma444 = frame.nativeHevc444 = true;
+    return frame;
+}
+
 HardwareDecoderCapabilities availableHardwareVideoDecoders()
 {
-    HardwareDecoderCapabilities caps;
     ComPtr<ID3D11Device> device;
     if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-            D3D11_SDK_VERSION, &device, nullptr, nullptr))) return caps;
+            D3D11_SDK_VERSION, &device, nullptr, nullptr))) return {};
+    return availableHardwareVideoDecoders(device.Get());
+}
+
+HardwareDecoderCapabilities availableHardwareVideoDecoders(void* d3d11DisplayDevice)
+{
+    HardwareDecoderCapabilities caps;
+    ComPtr<ID3D11Device> device = static_cast<ID3D11Device*>(d3d11DisplayDevice);
+    if (!device) return caps;
 
     // A registered FFmpeg decoder can still fall back to the CPU on this adapter.
     constexpr int width = 640, height = 384;
@@ -261,14 +286,9 @@ HardwareDecoderCapabilities availableHardwareVideoDecoders()
     try {
         const auto vendor = adapterVendor(*device.Get());
         if (vendor != 0x10de && vendor != 0x8086) return caps;
-        SoftwareVideoEncoder encoder(width, height, {.codec = VideoCodec::hevc, .preference = EncoderPreference::hardware,
-                                                     .chroma444 = true, .nativeHevc444 = true});
         VideoDecoder decoder(device.Get());
-        for (int i = 0; i < 2; ++i) {
-            auto frame = encoder.encode(sample);
-            if (!frame || (!i && !frame->keyFrame)) return caps;
-            frame->encoder = VideoEncoder::hardware;
-            const auto image = decoder.decode(*frame);
+        for (const bool keyFrame : {true, false}) {
+            const auto image = decoder.decode(hevc444DecoderSample(keyFrame));
             if (!image || !image->hardwareDecoded || !image->d3d11RgbaTexture || image->pixels) return caps;
         }
         caps.nativeHevc444 = true;

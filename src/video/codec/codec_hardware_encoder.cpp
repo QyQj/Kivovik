@@ -81,36 +81,34 @@ bool checkHardwareCodec(VideoCodec codec, ID3D11Device& device, const EncoderSur
 }
 }
 
-VideoCapabilities encoderCapabilities(ID3D11Device* device, const EncoderSurface& surface, HardwarePath* path)
+VideoCapabilities softwareEncoderCapabilities()
 {
     VideoCapabilities caps;
     caps.softwareCodecs = 0;
-    const auto vendor = device ? adapterVendor(*device) : 0u;
-    if (path) *path = hardwarePath(vendor);
-    for (auto codec : videoCodecs) {
-        if (!device && softwareEncoder(codec) && (codec == VideoCodec::h264 || checkSoftwareCodec(codec)))
+    for (auto codec : videoCodecs)
+        if (softwareEncoder(codec) && (codec == VideoCodec::h264 || checkSoftwareCodec(codec)))
             caps.softwareCodecs |= codecBit(codec);
-        if (device && codec == VideoCodec::h264) {
-            caps.hardwareCodecs |= codecBit(codec); // The desktop startup check already encoded this format.
-        } else if (device) {
-            try {
-                if (checkHardwareCodec(codec, *device, surface, vendor))
-                    caps.hardwareCodecs |= codecBit(codec);
-            } catch (const std::runtime_error& e) {
-                qInfo("Hardware codec %u unavailable: %s", unsigned(codec), e.what());
-            }
-        }
-    }
-    if (device && canWriteNv12Planes(*device)) caps.paired444Codecs = caps.hardwareCodecs;
-    if (device && (caps.hardwareCodecs & codecBit(VideoCodec::hevc)) && hardwarePath(vendor) == HardwarePath::nativeGpu) {
-        try {
-            caps.nativeHevc444 = checkNativeHevc444(*device);
-        } catch (const std::runtime_error& e) {
-            qInfo("Native HEVC 4:4:4 encoder unavailable: %s", e.what());
-        }
-    }
-    caps.canUseAmfRoi = device && vendor == 0x1002 && amfRoiAvailable(*device);
     return caps;
+}
+
+bool probeEncoderFeature(ID3D11Device& device, std::string_view stage)
+{
+    const auto vendor = adapterVendor(device);
+    if (stage == "roi") return vendor == 0x1002 && amfRoiAvailable(device);
+    if (stage == "hevc444") return hardwarePath(vendor) == HardwarePath::nativeGpu && checkNativeHevc444(device);
+    if (stage != "h264" && stage != "hevc" && stage != "av1") return false;
+    const auto codec = stage == "h264" ? VideoCodec::h264 : stage == "hevc" ? VideoCodec::hevc : VideoCodec::av1;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = 640;
+    desc.Height = 384;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    const std::vector<std::uint8_t> gray(desc.Width * desc.Height * 3 / 2, 128);
+    D3D11_SUBRESOURCE_DATA data{gray.data(), desc.Width, 0};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    check(device.CreateTexture2D(&desc, &data, &texture), "Allocate NV12 encoder test texture");
+    EncoderSurface surface(texture.Detach(), [](ID3D11Texture2D* value) { value->Release(); });
+    return checkHardwareCodec(codec, device, surface, vendor);
 }
 
 struct HardwareVideoEncoder::Impl {

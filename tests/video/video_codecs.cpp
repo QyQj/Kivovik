@@ -50,6 +50,14 @@ void checkNeutralText(bool softwareOnly)
     }
     {
         constexpr auto codec = VideoCodec::hevc;
+        auto sampleReader = makeSoftwareDecoder(codec);
+        for (const bool key : {true, false}) {
+            const auto sample = hevc444DecoderSample(key);
+            require(sampleReader->decodePacket(sample.bytes, {.encodedWidth = sample.width, .encodedHeight = sample.height,
+                        .isKeyFrame = key, .codec = codec, .native444 = true})
+                    && sampleReader->presentLatest(sample.width, sample.height).pixels,
+                    "Decode both prebuilt RExt access units without creating an encoder");
+        }
         constexpr int w = 256, h = 144;
         std::vector<std::uint32_t> stripes(w * h);
         for (int i = 0; i < w * h; ++i) stripes[i] = i % 2 ? 0xffdc1840u : 0xff2040dcu;

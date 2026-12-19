@@ -246,6 +246,7 @@ private:
                 : value.state == FileState::connecting ? tr("正在连接") : tr("传输中");
             task = {{"name", name}, {"operation", value.operation == FileOperation::upload ? tr("上传") : tr("下载")},
                     {"paused", paused}, {"running", value.busy()}, {"retry", !complete && !value.busy()},
+                    {"retained", value.retainedKnown ? int(value.retained) : -1},
                     {"percent", complete ? 1.0 : value.total ? double(value.done) / value.total : 0.0},
                     {"size", QLocale().formattedDataSize(value.total)}, {"speed", QLocale().formattedDataSize(rate)},
                     {"remaining", rate ? tr("剩余 %1 秒").arg(remaining) : tr("估算中")}, {"state", state}};

@@ -26,7 +26,7 @@ Item {
             requestedPath = path
             busy = path !== remotePath
         }
-        function reset() { remotePath = ""; requestedPath = ""; sent = [] }
+        function reset() { task = ({}); remotePath = ""; requestedPath = ""; sent = [] }
         function observeDrop(window, item) {}
         function transfer(upload, names, limit, external) { sent = [upload, names[0], limit, external] }
     }
@@ -55,6 +55,17 @@ Item {
             comp.destroy()
         }
         function cleanup() { if (panel) panel.destroy() }
+        function test_retryNotice() {
+            const notice = findChild(panel, "retainedNotice")
+            verify(notice)
+            model.task = { name: "文件", retry: true, retained: 2 }
+            tryCompare(notice, "visible", true)
+            verify(notice.text.includes("已保留 2 项") && notice.text.includes("全部内容"))
+            model.task = { name: "文件", retry: true, retained: -1 }
+            verify(notice.text.includes("可能已保留"))
+            model.task = { name: "文件", running: true }
+            tryCompare(notice, "visible", false)
+        }
         function test_externalDropRequiresApproval() {
             const dialog = findChild(panel, "confirmUpload")
             verify(!!dialog, "Object exists")

@@ -19,7 +19,7 @@ void receiveFiles(FileStream& stream, const Directory& destination, const std::v
     const auto count = stream.number(maxEntries);
     const auto total = stream.number(maxTransfer);
     check(count > 0, "未收到文件清单。");
-    stream.progress.begin(total);
+    stream.progress.begin(total, true);
     std::uint64_t done = 0;
     QHash<QString, QString> created;
     QSet<QString> expected;
@@ -46,6 +46,7 @@ void receiveFiles(FileStream& stream, const Directory& destination, const std::v
             created.insert(relative, prefix + createFolder(parent, name, stream.progress));
             continue;
         }
+        stream.progress.checkpoint();
         IncomingFile file(parent);
         for (std::uint64_t offset = 0; offset < size;) {
             check(stream.number(count) == index && stream.number(size) == offset, "文件数据偏移不一致。");

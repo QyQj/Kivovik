@@ -40,6 +40,15 @@ ColumnLayout {
             onClicked: row.files.retry(row.limitMbps)
         }
     }
+    Label {
+        objectName: "retainedNotice"
+        Layout.fillWidth: true
+        visible: !!row.task.retry
+        wrapMode: Text.Wrap
+        text: row.task.retained >= 0
+            ? qsTr("目标端已保留 %1 项。重新开始会传输全部内容，同名项将自动改名。").arg(row.task.retained)
+            : qsTr("目标端可能已保留部分内容。重新开始会传输全部内容，同名项将自动改名。")
+    }
     ProgressBar {
         Layout.fillWidth: true
         visible: !!row.task.running

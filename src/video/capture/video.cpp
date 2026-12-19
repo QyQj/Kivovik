@@ -2,7 +2,6 @@ module;
 #include <windows.h>
 #include <d3d11_4.h>
 #include <winrt/base.h>
-#include <QCoreApplication>
 #include <QLoggingCategory>
 #include <QScopeGuard>
 #include <QSize>
@@ -14,20 +13,12 @@ import :pipeline_recovery;
 import :encoding_session;
 import :frame_payload;
 import :graphics_capture;
+import :hardware_probe;
 import :d3d11_encoder;
 import :desktop_cursor;
 import std;
 
 namespace kivovik {
-
-namespace {
-// The helper returns these capabilities in its Windows process exit code.
-constexpr int hardwareProbeOk = 0x100, probeCompatibilityHardware = 0x200;
-constexpr int probeDxgi = 0x10, probeCursor = 0x40, probeAmfRoi = 0x80;
-constexpr int chromaShift = 10;
-constexpr auto probeChroma444 = allVideoCodecs << chromaShift;
-constexpr int probeNativeHevc444 = 0x20, probeNativeGpu = 0x2000;
-}
 
 struct DesktopVideo::Impl {
     using Clock = std::chrono::steady_clock;
@@ -47,6 +38,7 @@ struct DesktopVideo::Impl {
     bool reopenGraphics = false;
     bool refreshRequested = false;
     bool hardwareStartupFailed = false;
+    std::uint32_t hardwareCodecs = allVideoCodecs;
     bool tryGraphics = true;
     bool retryGraphics = true;
     std::optional<GraphicsDesktop> graphics;
@@ -175,6 +167,8 @@ struct DesktopVideo::Impl {
 
     void setSettings(VideoSettings next)
     {
+        if (next.preference == EncoderPreference::automatic && !(hardwareCodecs & codecBit(next.codec)))
+            next.preference = EncoderPreference::software;
         if (settings == next) return;
         if (settings.display != next.display) display.change(next.display);
 
@@ -428,78 +422,24 @@ struct DesktopVideo::Impl {
 DesktopVideo::DesktopVideo() : impl(std::make_unique<Impl>()) {}
 DesktopVideo::~DesktopVideo() = default;
 
-int DesktopVideo::probeHardware()
+int DesktopVideo::probeHardware(std::string_view stage)
 {
-    try {
-        DesktopVideo desktop;
-        VideoSettings settings;
-        settings.preference = EncoderPreference::hardware;
-        desktop.setSettings(settings);
-        // Obtain a live NV12 texture for the per-format encoder checks.
-        desktop.impl->path = HardwarePath::compatibility;
-        std::optional<CapturePickup> pickup;
-        std::string error;
-        for (;;) {
-            const auto frame = desktop.capture(pickup, error);
-            if (!error.empty()) throw std::runtime_error(error);
-            if (frame && frame->keyFrame && !frame->bytesWithoutFiller().empty()) break;
-        }
-        const auto& graphics = *desktop.impl->graphics;
-        HardwarePath path{};
-        const auto caps = encoderCapabilities(&graphics.captureDeviceNative(), graphics.textures()[0], &path);
-        const auto dxgi = duplicationTarget(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY));
-        return hardwareProbeOk | int(caps.hardwareCodecs) | (dxgi.output ? probeDxgi : 0)
-            | (int(caps.paired444Codecs) << chromaShift) | (caps.nativeHevc444 ? probeNativeHevc444 : 0) | (graphics.canHideCursor() ? probeCursor : 0)
-            | (caps.canUseAmfRoi ? probeAmfRoi : 0) | (path == HardwarePath::compatibility ? probeCompatibilityHardware : 0)
-            | (path == HardwarePath::nativeGpu ? probeNativeGpu : 0);
-    } catch (const std::exception& error) {
-        qWarning("Hardware startup: %s", error.what());
-        return 1;
-    }
+    return probeVideoStage(stage);
 }
 
 VideoCapabilities DesktopVideo::capabilities(std::string& error)
 {
-    auto caps = encoderCapabilities(nullptr);
+    error.clear();
+    auto caps = softwareEncoderCapabilities();
     caps.display = impl->display.resolution();
     caps.resolutions = impl->display.resolutions();
-    const auto executable = QCoreApplication::applicationFilePath().toStdWString();
-    auto command = L"\"" + executable + L"\" --probe-video-hardware";
-    STARTUPINFOW startup{sizeof(STARTUPINFOW)};
-    PROCESS_INFORMATION child{};
-    if (CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                       nullptr, nullptr, &startup, &child)) {
-        const winrt::handle process{child.hProcess};
-        CloseHandle(child.hThread);
-        const DWORD wait = WaitForSingleObject(process.get(), 1500);
-        DWORD result = 0;
-        if (wait == WAIT_OBJECT_0 && GetExitCodeProcess(process.get(), &result)
-            && (result & ~(allVideoCodecs | probeDxgi | probeChroma444 | probeNativeHevc444 | probeCursor | probeAmfRoi | probeCompatibilityHardware | probeNativeGpu)) == hardwareProbeOk) {
-            impl->path = result & probeNativeGpu ? HardwarePath::nativeGpu
-                : result & probeCompatibilityHardware ? HardwarePath::compatibility : HardwarePath::amf;
-            caps.hardwareCodecs = result & allVideoCodecs;
-            caps.canUseDxgi = result & probeDxgi;
-            caps.paired444Codecs = (result >> chromaShift) & caps.hardwareCodecs;
-            caps.nativeHevc444 = result & probeNativeHevc444;
-            caps.canRenderLocalCursor = result & probeCursor;
-            caps.canUseAmfRoi = result & probeAmfRoi;
-            return caps;
-        }
-        if (wait != WAIT_OBJECT_0) {
-            // GPU driver cleanup can outlive termination. Do not wait for it on the capture thread.
-            TerminateProcess(process.get(), 1);
-            error = wait == WAIT_TIMEOUT ? "hardware startup exceeded 1500 ms" : "hardware startup wait failed";
-        } else {
-            error = std::format("hardware startup exited with 0x{:08X}", result);
-        }
-    } else {
-        error = std::format("cannot start hardware check (Windows error {})", GetLastError());
-    }
-    error += "; using GDI and FFmpeg software encoding";
-    impl->hardwareStartupFailed = true;
-    impl->tryGraphics = false;
+    impl->tryGraphics = probeVideoHardware(caps, impl->path, error);
+    impl->hardwareStartupFailed = !impl->tryGraphics;
+    impl->hardwareCodecs = caps.hardwareCodecs;
+    if (!impl->tryGraphics) error += "; using GDI and FFmpeg software encoding";
     return caps;
 }
+
 CaptureSetupTiming DesktopVideo::takeSetupTiming() { return std::exchange(impl->setup, {}); }
 bool DesktopVideo::capturedNewImage() const { return impl->newImage; }
 std::optional<CapturePipelineStats> DesktopVideo::pipelineStats() const

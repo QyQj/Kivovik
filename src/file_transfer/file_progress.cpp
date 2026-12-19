@@ -11,6 +11,7 @@ class Progress {
     mutable std::mutex mutex;
     std::condition_variable stopped;
     FileProgress status;
+    bool peerFailed = false;
     Clock::time_point sample{};
     std::uint64_t lastBytes = 0;
     Clock::time_point next{};
@@ -38,6 +39,10 @@ public:
     {
         std::lock_guard lock(mutex);
         if (!status.busy()) return;
+        if (peerFailed) {
+            status.state = FileState::failed;
+            return;
+        }
         status.state = cancelled ? FileState::cancelled : state;
         status.error = cancelled ? L"" : std::move(error);
     }
@@ -58,20 +63,36 @@ public:
         stopped.wait_for(lock, 1s, [this] { return cancelled.load(); });
     }
 
-    void reject(std::wstring reason)
+    void awaitReceipt(const std::wstring& failure)
+    {
+        std::unique_lock lock(mutex);
+        if (peerFailed) return;
+        // When our source failed first, keep its specific error as well as the peer's retained count.
+        stopped.wait_for(lock, 1s, [this] { return status.retainedKnown || peerFailed; });
+        if (peerFailed) status.error = failure;
+    }
+
+    void reject(std::wstring reason, int retained)
     {
         std::lock_guard lock(mutex);
         if (!status.busy()) return;
-        cancelled = true;
-        status.error = std::move(reason);
-        status.state = FileState::failed;
+        if (status.operation == FileOperation::upload && retained >= 0) {
+            status.retained = unsigned(retained);
+            status.retainedKnown = true;
+        }
+        if (!cancelled) {
+            cancelled = true;
+            peerFailed = true;
+            status.error = std::move(reason);
+        }
         stopped.notify_all();
     }
 
-    void begin(std::uint64_t total)
+    void begin(std::uint64_t total, bool receiving = false)
     {
         std::lock_guard lock(mutex);
         if (cancelled) throw std::runtime_error("已取消。");
+        status.retainedKnown = receiving;
         status.total = total;
         status.state = FileState::running;
         sample = Clock::now();
@@ -122,10 +143,14 @@ public:
     template<class Action> auto commit(Action action)
     {
         checkpoint();
-        // Serialize revocation with just one no-replace filesystem operation.
-        std::lock_guard lock(mutex);
-        if (cancelled) throw std::runtime_error("已取消。");
-        return action();
+        // The final cancellation check admits exactly one attempt. Its result still counts
+        // if cancellation arrives during the kernel call. Every collision needs fresh admission.
+        const auto error = action();
+        if (!error) {
+            std::lock_guard lock(mutex);
+            ++status.retained;
+        }
+        return error;
     }
 };
 }

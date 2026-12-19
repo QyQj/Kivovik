@@ -11,6 +11,7 @@ module;
 module kivovik.session;
 
 import :state;
+import :reconnect_plan;
 import :identity;
 import :stream_log;
 import kivovik.stream_transport;
@@ -348,37 +349,52 @@ void session_detail::Context::startActiveSession()
         view.message += L" 正在同步剪贴板文字和图片。";
     }
     if (!incoming) {
-        desktopStarted = true;
-        videoSampleStart = Clock::now();
         startTrace(QUuid::createUuid());
-        const auto key = secureRandom(mediaKeyBytes);
-        if (key.isEmpty()) {
-            finish(L"无法生成视频会话密钥。");
-            return;
-        }
-        const auto epoch = videoEpoch;
-        try {
-            videoReceiver.emplace(videoConfig(key), [this, epoch] {
-                QMetaObject::invokeMethod(this, [this, epoch] {
-                    if (epoch == videoEpoch && frameReady) frameReady();
-                }, Qt::QueuedConnection);
-            });
-        } catch (const std::runtime_error&) {
-            finish(L"无法创建 UDP 视频接收端。");
-            return;
-        }
-        videoSetupDeadline = Clock::now() + connectionTimeout;
-        QJsonObject start{{"type", "desktopStart"}, {"decoders", static_cast<int>(decoderFormats)},
-                          {"decode444", bool(hardwareDecoders.paired444Codecs & codecBit(VideoCodec::h264))},
-                     {"port", videoReceiver->localPort()}, {"mediaKeys", hexField(key)}, {"traceId", QString::fromStdString(view.traceId)}};
-        start.insert("decodePaired444", static_cast<int>(hardwareDecoders.paired444Codecs & extendedPairedCodecs));
-        start.insert("decodeHevc444Hardware", hardwareDecoders.nativeHevc444);
-        // Legacy hosts reject non-AVC 4:4:4 in preferences. Let them start normally and negotiate after the offer.
-        if (initialVideo) start.insert(initialVideo->chroma444 ? "preferences444" : "preferences",
-                                       videoSettingsJson(*initialVideo));
-        if (automaticCodecDecoders) start.insert("autoCodecDecoders", static_cast<int>(*automaticCodecDecoders));
-        sendControl(std::move(start));
+        if (displayDecoders) startDesktop();
+        else videoSetupDeadline = Clock::now() + std::chrono::seconds(3);
     }
+}
+
+void session_detail::Context::startDesktop()
+{
+    // Freeze the negotiated decoder mask for this stream, including packets already in transit.
+    hardwareDecoders = displayDecoders.value_or(HardwareDecoderCapabilities{});
+    if (automaticCodecDecoders) automaticCodecDecoders = hardwareDecoders.codecs;
+    desktopStarted = true;
+    videoSampleStart = Clock::now();
+    const auto key = secureRandom(mediaKeyBytes);
+    if (key.isEmpty()) {
+        finish(L"无法生成视频会话密钥。");
+        return;
+    }
+    const auto epoch = videoEpoch;
+    try {
+        videoReceiver.emplace(videoConfig(key), [this, epoch] {
+            QMetaObject::invokeMethod(this, [this, epoch] {
+                if (epoch == videoEpoch && frameReady) frameReady();
+            }, Qt::QueuedConnection);
+        });
+    } catch (const std::runtime_error&) {
+        finish(L"无法创建 UDP 视频接收端。");
+        return;
+    }
+    videoSetupDeadline = Clock::now() + connectionTimeout;
+    QJsonObject start{{"type", "desktopStart"}, {"decoders", static_cast<int>(decoderFormats)},
+                      {"decode444", bool(hardwareDecoders.paired444Codecs & codecBit(VideoCodec::h264))},
+                 {"port", videoReceiver->localPort()}, {"mediaKeys", hexField(key)}, {"traceId", QString::fromStdString(view.traceId)}};
+    start.insert("decodePaired444", static_cast<int>(hardwareDecoders.paired444Codecs & extendedPairedCodecs));
+    start.insert("decodeHevc444Hardware", hardwareDecoders.nativeHevc444);
+    // Legacy hosts reject non-AVC 4:4:4 in preferences. Let them start normally and negotiate after the offer.
+    if (initialVideo) start.insert(initialVideo->chroma444 ? "preferences444" : "preferences",
+                                   videoSettingsJson(*initialVideo));
+    if (automaticCodecDecoders) start.insert("autoCodecDecoders", static_cast<int>(*automaticCodecDecoders));
+    sendControl(std::move(start));
+    if (videoPaused) sendControl({{"type", "videoPause"}, {"paused", true}});
+}
+
+void Session::awaitDisplayDevice()
+{
+    impl->displayDecoders.reset();
 }
 
 void Session::setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapabilities hardware)
@@ -387,7 +403,21 @@ void Session::setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapab
     hardware.codecs &= impl->decoderFormats;
     hardware.paired444Codecs &= impl->decoderFormats;
     hardware.nativeHevc444 = hardware.nativeHevc444 && (impl->decoderFormats & codecBit(VideoCodec::hevc));
-    impl->hardwareDecoders = hardware;
+    impl->displayDecoders = hardware;
+    if (impl->view.state != SessionState::controlling) return;
+    if (!impl->desktopStarted) {
+        impl->startDesktop();
+        return;
+    }
+    // A recreated scene graph can lose support mid-stream. Downgrade within the existing offer.
+    auto& caps = impl->view.videoCapabilities;
+    if (!caps) return;
+    caps->nativeHevc444 &= hardware.nativeHevc444;
+    caps->paired444Codecs &= hardware.paired444Codecs;
+    caps->hardwareDecoders = hardware.codecs;
+    const auto current = impl->view.videoSettings;
+    if (current.chroma444 && !supportedVideoSettings(*caps, current))
+        requestVideoSettings(selectVideoPreferences(current, *caps));
 }
 
 bool Session::needsInitialCapabilities() const
@@ -496,8 +526,13 @@ void Session::resolveVideoSettings(bool applied, std::string error)
 
 void Session::setVideoPaused(bool paused)
 {
-    if (impl->view.state != SessionState::controlling || !impl->desktopStarted || impl->videoPaused == paused) return;
+    if (impl->view.state != SessionState::controlling || impl->videoPaused == paused) return;
     impl->videoPaused = paused;
+    if (!paused && impl->view.recovery == RecoveryStage::restoring)
+        impl->reconnect->awaitFrameSince = std::chrono::steady_clock::now();
+    if (!paused && impl->chromaConfirmationDeadline != std::chrono::steady_clock::time_point{})
+        impl->chromaConfirmationDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    if (!impl->desktopStarted) return;
     if (impl->videoReceiver) while (impl->videoReceiver->takeFrame()) {}
     impl->waitingForKey = true;
     impl->sendControl({{"type", "videoPause"}, {"paused", paused}});
