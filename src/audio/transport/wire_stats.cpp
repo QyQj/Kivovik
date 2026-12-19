@@ -35,11 +35,12 @@ public:
         bucket.bytes += bytes;
     }
 
-    void observe(stream::TransportTime at, std::uint64_t sample)
+    void observe(stream::TransportTime at, std::uint64_t sample, stream::TransportTime raw)
     {
         std::lock_guard lock(mutex_);
         metrics_.deviceTime = at;
         metrics_.deviceSample = sample;
+        metrics_.rawDeviceTime = raw;
     }
 
     void playback(stream::TransportTime at, std::uint64_t sample, int bufferMs, int ppm, const Report& report)

@@ -8,6 +8,7 @@ class Encoder {
 public:
     explicit Encoder(Quality quality = Quality::standard);
     ~Encoder();
+    unsigned delaySamples() const;
     Packet encode(const Frame& frame, const Frame* second = nullptr);
 
 private:

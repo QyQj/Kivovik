@@ -17,6 +17,8 @@ class Packetizer {
 public:
     explicit Packetizer(Quality quality) : format_(profile(quality)), encoder_(quality) {}
 
+    unsigned delaySamples() const { return encoder_.delaySamples(); }
+
     // The device always supplies 5 ms slices. A local gap invalidates both the
     // unfinished codec input and the FEC group, so the caller opens a new epoch.
     bool push(const Frame& frame, unsigned requested, auto&& send)

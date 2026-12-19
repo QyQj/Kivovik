@@ -39,6 +39,7 @@ struct Frame {
     // Local timing only. The capture and render devices belong to different clocks.
     std::chrono::steady_clock::time_point deviceTime{};
     int correctionPpm{};
+    std::chrono::steady_clock::time_point rawDeviceTime{};
 };
 
 struct Packet {

@@ -14,12 +14,12 @@ void session_detail::Context::sendAudioMark(const EncodedVideoFrame& frame, std:
 {
     if (now - lastAudioMark < 1s || !sound) return;
     auto captured = Clock::time_point{};
-    if (frame.pipelineTiming && !frame.pipelineTiming->reused && frame.pipelineTiming->sourceUs > 0)
+    if (frame.pipelineTiming && frame.pipelineTiming->reused) return;
+    if (frame.pipelineTiming && frame.pipelineTiming->sourceUs > 0)
         captured = Clock::time_point{std::chrono::microseconds(frame.pipelineTiming->sourceUs)};
     else if (frame.encodeTiming)
         captured = frame.encodeTiming->captured;
-    // Some drivers timestamp a loopback sample at its scheduled playback
-    // position, tens of milliseconds after the capture callback.
+    // Capture maps samples to this host's steady clock before they reach the session.
     const auto at = audioMetrics.deviceTime;
     if (at == Clock::time_point{} || captured == Clock::time_point{} || now - captured > 250ms
         || captured > now || std::chrono::abs(now - at) > 250ms) return;

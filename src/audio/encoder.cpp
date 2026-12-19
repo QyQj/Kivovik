@@ -34,6 +34,13 @@ struct Encoder::Impl {
 Encoder::Encoder(Quality quality) : impl_(std::make_unique<Impl>(quality)) {}
 Encoder::~Encoder() = default;
 
+unsigned Encoder::delaySamples() const
+{
+    opus_int32 delay{};
+    checkOpus(opus_encoder_ctl(impl_->codec.get(), OPUS_GET_LOOKAHEAD(&delay)));
+    return unsigned(delay);
+}
+
 Packet Encoder::encode(const Frame& frame, const Frame* second)
 {
     const auto format = impl_->format;

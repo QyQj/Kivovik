@@ -60,6 +60,8 @@ void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emp
         sample.insert("audioParity", int(s.audioMetrics.parity));
         if (s.incoming && s.audioMetrics.deviceTime != Clock::time_point{})
             sample.insert("audioCaptureAgeUs", qint64((now - s.audioMetrics.deviceTime) / std::chrono::microseconds(1)));
+        if (s.incoming && s.audioMetrics.rawDeviceTime != Clock::time_point{})
+            sample.insert("audioRawCaptureAgeUs", qint64((now - s.audioMetrics.rawDeviceTime) / std::chrono::microseconds(1)));
         if (s.incoming && s.lastAudioMark != Clock::time_point{})
             sample.insert("audioMarkAgeMs", streamElapsedMs(s.lastAudioMark, now));
         if (!s.incoming) {

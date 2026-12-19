@@ -11,6 +11,7 @@ target_sources(kivovik_core
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES FILES
         wasapi_apartment.cpp
         loopback_timeline.cpp
+        loopback_clock.cpp
         transport/recovery_group.cpp
         transport/packetizer.cpp
         transport/report_codec.cpp

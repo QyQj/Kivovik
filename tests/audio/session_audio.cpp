@@ -104,6 +104,10 @@ void checkAudioSessions()
             "Trim the buffer only on consistent video samples");
     require(!sync.measure(now + 4s, 196800, now + 4s) && sync.targetMs() == 30,
             "Expire stale offsets on a static desktop");
+    sync.mark(13, 196320, now + 4s);
+    sync.swapped(13, now + 4s + 20ms);
+    require(sync.measure(now + 4s + 20ms, 196800, now + 4s + 10ms) == -20,
+            "Negative skew means earlier audio");
     checkAudioNetwork();
     checkAudioPackets();
     checkAudioBudget();
@@ -123,7 +127,8 @@ void checkAudioSessions()
             frame.samples[2 * i] = float(.1 * std::sin(i * std::numbers::pi / 40));
         while (!stop.stop_requested()) {
             if (changeInput.exchange(false)) throw audio::DeviceChanged("capture");
-            frame.deviceTime = std::chrono::steady_clock::now() + 55ms;
+            frame.deviceTime = std::chrono::steady_clock::now() - 5ms;
+            frame.rawDeviceTime = frame.deviceTime + 275ms;
             if (!stall) consume(frame);
             frame.firstSample += 240;
             std::this_thread::sleep_for(5ms);
@@ -169,7 +174,7 @@ void checkAudioSessions()
     SoftwareVideoEncoder encoder(640, 360);
     auto keyFrame = encoder.encode(std::vector<std::uint32_t>(640 * 360, 0xff3280c0));
     require(keyFrame && keyFrame->keyFrame, "Encode a desktop frame for concurrent audio/video");
-    waitFor(controller, host, [&] { return rendered >= 16; }, "Accumulate audio before a future-dated capture stamp");
+    waitFor(controller, host, [&] { return rendered >= 16; }, "Accumulate audio before matching a calibrated capture stamp");
     const auto transferFrame = [&] {
         const auto now = std::chrono::steady_clock::now();
         keyFrame->encodeTiming = VideoEncodeTiming{now, now, now};
@@ -183,6 +188,12 @@ void checkAudioSessions()
         if (const auto sync = controller.status().audioSync)
             sync->swapped(std::uint32_t(received->timing.number), std::chrono::steady_clock::now());
     };
+    keyFrame->pipelineTiming.emplace();
+    keyFrame->pipelineTiming->reused = true;
+    transferFrame();
+    waitAudio();
+    require(!controller.status().audioOffsetMs, "A reused image has no new source timestamp");
+    keyFrame->pipelineTiming.reset();
     transferFrame();
     waitAudio();
     require(opened == 1, "Video encryption changes do not restart audio");
@@ -190,6 +201,7 @@ void checkAudioSessions()
         const auto& v = controller.status();
         return v.audioOffsetMs && v.audioSettled && v.audioBufferMs && v.audioWireKbps;
     }, "Match TLS audio time with an actually presented frame and publish playout counters");
+    require(std::abs(*controller.status().audioOffsetMs) < 150, "Keep raw loopback QPC out of audio marks");
     controller.setVideoPaused(true);
     waitStopped();
     controller.setVideoPaused(false);

@@ -14,9 +14,9 @@ using namespace std::chrono_literals;
 
 bool session_detail::Context::adjustAudio(Clock::time_point now)
 {
-    if (!view.adaptiveAudio) return congestionControl->reserveWireRate(view.audioReservedBps);
     const auto previous = audioMetrics.received.sequence;
     audioMetrics = sound->metrics();
+    if (!view.adaptiveAudio) return congestionControl->reserveWireRate(view.audioReservedBps);
     const auto& report = audioMetrics.received;
     const auto decision = congestionControl->decision();
     const auto current = audio::Allocation{view.audioQuality, view.audioParity};

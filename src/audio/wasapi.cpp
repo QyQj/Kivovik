@@ -11,6 +11,7 @@ module kivovik.audio;
 
 import :apartment;
 import :loopback_timeline;
+import :loopback_clock;
 import std;
 
 namespace kivovik::audio {
@@ -134,6 +135,7 @@ DeviceStats captureLoopback(std::stop_token stop, const std::function<void(const
     check(stream.client->Start(), "start loopback");
     auto lastPacket = Clock::now();
     LoopbackTimeline timeline(format.sampleRate, stream.capacity);
+    LoopbackClock clock(format.sampleRate);
     while (!stop.stop_requested()) {
         stream.wait(10);
         if (stop.stop_requested()) break;
@@ -149,39 +151,40 @@ DeviceStats captureLoopback(std::stop_token stop, const std::function<void(const
             DWORD flags{};
             UINT64 position{}, qpc100ns{};
             check(reader->GetBuffer(&data, &count, &flags, &position, &qpc100ns), "get loopback packet");
+            const auto read = Clock::now();
             if (!count) break;
             const auto values = std::size_t(count) * format.channels;
             const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
             if (values <= scratch.size() && !silent) std::memcpy(scratch.data(), data, values * sizeof(float));
             check(reader->ReleaseBuffer(count), "release loopback packet");
+            check(reader->GetNextPacketSize(&available), "advance capture packet");
             if (values > scratch.size()) throw std::runtime_error("Loopback packet exceeds device buffer");
 
             if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
                 if (!stats.deviceFrames) stats.firstPacketDiscontinuous = true;
                 else ++stats.discontinuities;
             }
-            const auto [gap, skip] = timeline.packet(position, count, !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR));
+            const bool valid = !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
+            const auto [gap, skip] = timeline.packet(position, count, valid);
+            const auto stamp = clock.packet(position, count, read, valid ? qpc100ns : 0,
+                !available && !gap && !skip && !(flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY));
             silence(gap);
             if (skip < count) {
                 if (silent) stats.silentFrames += count - skip;
                 const auto packet = (silent ? std::span(zeros) : std::span<const float>(scratch))
                     .first(values).subspan(skip * format.channels);
-                // QPC is in 100 ns units. Both MSVC steady_clock and graphics
-                // capture use this epoch. Include partial PCM and resampler delay.
-                auto at = Clock::time_point{std::chrono::nanoseconds(qpc100ns * 100)}
-                    + std::chrono::nanoseconds(skip * 1'000'000'000ll / format.sampleRate)
+                auto offset = std::chrono::nanoseconds(skip * 1'000'000'000ll / format.sampleRate)
                     - std::chrono::nanoseconds((converter.delay(48000) + frames.pendingSamples()) * 1'000'000'000ll / 48000);
-                const bool timed = qpc100ns && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
                 frames.append(converter.convert(packet), [&](const Frame& raw) {
                     auto frame = raw;
-                    if (timed) frame.deviceTime = at;
+                    if (stamp.calibrated != Clock::time_point{}) frame.deviceTime = stamp.calibrated + offset;
+                    if (stamp.raw != Clock::time_point{}) frame.rawDeviceTime = stamp.raw + offset;
                     consume(frame);
-                    at += std::chrono::milliseconds(5);
+                    offset += std::chrono::milliseconds(5);
                 });
             }
             lastPacket = Clock::now();
             stats.deviceFrames += count;
-            check(reader->GetNextPacketSize(&available), "advance capture packet");
         }
     }
     check(stream.client->Stop(), "stop loopback");

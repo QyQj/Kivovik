@@ -30,6 +30,7 @@ struct Metrics {
     double sentBps{}, sustainedBps{}, deliveredBps{};
     unsigned parity{};
     stream::TransportTime deviceTime{};
+    stream::TransportTime rawDeviceTime{};
     std::uint64_t deviceSample{};
     int bufferMs{}, correctionPpm{};
 };

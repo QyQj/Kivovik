@@ -63,17 +63,18 @@ struct Channel::Impl {
         endpoint.wake();
     }
 
-    void openDevice(bool sender, Devices devices)
+    void openDevice(bool sender, Devices devices, unsigned codecDelay = 0)
     {
         if (!sender) playout.emplace(quality, adaptive, endpoint.ipv6());
-        device = std::jthread([this, sender, devices = std::move(devices)] {
+        device = std::jthread([this, sender, codecDelay, devices = std::move(devices)] {
             const auto token = stop.get_token();
             if (token.stop_requested()) return;
             try {
                 if (sender) {
                     devices.capture(token, [&](const Frame& frame) {
                         if (token.stop_requested()) return;
-                        stats.observe(frame.deviceTime, frame.firstSample);
+                        // The matching sound occurs later in the decoded PCM timeline.
+                        stats.observe(frame.deviceTime, frame.firstSample + codecDelay, frame.rawDeviceTime);
                         {
                             std::lock_guard lock(captureMutex);
                             if (queued == captureQueue.size()) {
@@ -203,7 +204,7 @@ struct Channel::Impl {
                         encoder.emplace(quality);
                         connected = true;
                         state = LinkState::active;
-                        openDevice(true, std::move(devices));
+                        openDevice(true, std::move(devices), encoder->delaySamples());
                     }
                     expires = at + liveTimeout;
                 } else if (!sender && !connected && isSignal(*packet, ready)) {
