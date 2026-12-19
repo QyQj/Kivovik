@@ -23,7 +23,7 @@ void checkVideoPreferences(QSettings& ini)
     caps.hardwareDecoders = allVideoCodecs;
     caps.canUseDxgi = true;
     caps.paired444Codecs = h264;
-    caps.canUseAmfRoi = true;
+    caps.canUseH264Roi = true;
     const auto load = [&] {
         const auto p = readVideoPreferences(ini);
         return selectVideoPreferences(p.settings, caps, p.automaticCodec);
@@ -65,9 +65,17 @@ void checkVideoPreferences(QSettings& ini)
     auto roi = hardware;
     roi.roiEnabled = true;
     roi.preference = EncoderPreference::hardware;
+    caps.canUseHevcRoi = true;
+    writeVideoPreferences(ini, hardware, roi, VideoPreferenceChange::settings);
+    require(load() == roi, "HEVC ROI keeps the selected codec");
+    caps.canUseHevcRoi = false;
+    require(!load().roiEnabled && load().codec == VideoCodec::hevc && !supportedVideoSettings(caps, roi),
+            "H.264 ROI does not imply HEVC ROI on older hosts");
     roi.codec = VideoCodec::h264;
     writeVideoPreferences(ini, hardware, roi, VideoPreferenceChange::settings);
-    require(load() == roi && savedVideoCodec(ini) == VideoCodec::hevc, "ROI temporarily requires H.264");
+    require(load() == roi && savedVideoCodec(ini) == VideoCodec::hevc, "Save the ROI codec separately from the manual preference");
+    ini.remove("video/amfRoiCodec");
+    require(load() == roi, "Legacy ROI preferences still select H.264");
     writeVideoPreferences(ini, roi, hardware, VideoPreferenceChange::settings);
     writeVideoPreferences(ini, hardware, automatic, VideoPreferenceChange::automaticCodec);
     require(!ini.contains("video/codec") && load() == automatic, "Automatic selection clears the pinned codec");

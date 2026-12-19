@@ -192,7 +192,8 @@ struct DesktopVideo::Impl {
         if (settings.codec != next.codec || settings.preference != next.preference)
             softwareFallback->store(false);
         if (switchEncoderRate) pipeline->setFrameRate(next.frameRate);
-        else if (encoderFormatChanged(settings, next)) restartEncoder();
+        else if (encoderFormatChanged(settings, next)
+                 || (hardware && next.codec == VideoCodec::hevc && settings.roiEnabled != next.roiEnabled)) restartEncoder();
         else if (next.preference == EncoderPreference::software && hardware) resetHardware();
         else if (!pipeline && settings.bitrate != next.bitrate && !(encoder && settings.codec != VideoCodec::h264)) {
             const bool updated = hardware ? hardware->tryUpdateBitrate(next.bitrate)

@@ -404,19 +404,21 @@ private:
         const auto budgetBlocks = unmeasuredMotion ? (roi_.bypassed() ? roi_.lastDirtyCount() : blockCount) : dirtyCount;
         const double dirtyRatio = blockCount ? double(budgetBlocks) / blockCount : 1.0;
         bool guardApplied = false;
-        if (!reuseSurface && config_.codec == VideoCodec::h264) {
+        if (!reuseSurface && (config_.codec == VideoCodec::h264 || config_.codec == VideoCodec::hevc)) {
             const bool postIdle = !newEncoder && (stillFrames_ >= 3 || lowQpFrames_ >= 3 || (lastActiveDirtyAt_
                 && frame.capturedAt - *lastActiveDirtyAt_ >= std::chrono::milliseconds(250)));
             const double bpp = double(effectiveBitrate) / (double(frame.size.width) * frame.size.height * config_.frameRate);
             // ROI_DATA can override AMF's normal rate allocation on large or tightly budgeted changes.
-            if (enableRoi_ && !dirtyWords_.empty() && encoder_.caps().roiBlockSize == 16
+            const bool hevc = config_.codec == VideoCodec::hevc;
+            if (enableRoi_ && !dirtyWords_.empty() && encoder_.caps().roiBlockSize == (hevc ? 64 : 16)
                 && dirtyRatio <= 0.25 && bpp >= 0.04 && !(postIdle && dirtyRatio > 0.10)) {
                 const auto buildStart = Clock::now();
-                params.roiBlocks = roi_.select(dirtyWords_);
+                params.roiBlocks = hevc ? roi_.selectHevc(dirtyWords_, (frame.size.width + 15) / 16)
+                                        : roi_.select(dirtyWords_);
                 timing.roiBuild = Clock::now() - buildStart;
                 timing.roiBuilt = !params.roiBlocks.empty();
             }
-            if (!newEncoder && params.refMode != ReferenceMode::ForceKeyFrame) {
+            if (!hevc && !newEncoder && params.refMode != ReferenceMode::ForceKeyFrame) {
                 const double bytesPerDirtyBlock = budgetBlocks ? double(auBudgetBytes) / budgetBlocks : double(auBudgetBytes);
                 const auto guardMinQp = minQpForDirtyBlocks(postIdle, dirtyRatio, bytesPerDirtyBlock);
                 guardApplied = guardMinQp != 0;

@@ -100,11 +100,13 @@ void checkChromaSession()
     capabilities.paired444Codecs = allVideoCodecs;
     capabilities.nativeHevc444 = true;
     capabilities.canUseDxgi = true;
-    capabilities.canUseAmfRoi = true;
+    capabilities.canUseH264Roi = true;
+    capabilities.canUseHevcRoi = true;
     host.publishVideoCapabilities(capabilities);
     waitFor(controller, host, [&] {
         const auto caps = controller.status().videoCapabilities;
-        return caps && caps->paired444Codecs == allVideoCodecs && caps->nativeHevc444 && caps->canUseDxgi && caps->canUseAmfRoi;
+        return caps && caps->paired444Codecs == allVideoCodecs && caps->nativeHevc444 && caps->canUseDxgi
+            && caps->canUseH264Roi && caps->canUseHevcRoi;
     }, "Advertise paired 4:4:4 and native HEVC independently");
     const auto receive = [&] {
         std::optional<EncodedVideoFrame> frame;
@@ -122,9 +124,14 @@ void checkChromaSession()
     auto roi = original;
     roi.preference = EncoderPreference::hardware;
     roi.roiEnabled = true;
-    capabilities.canUseAmfRoi = false;
+    capabilities.canUseH264Roi = false;
     require(!supportedVideoSettings(capabilities, roi) && !selectVideoPreferences(roi, capabilities).roiEnabled,
             "Disable AMF ROI on hosts without support");
+    auto hevcRoi = roi;
+    hevcRoi.codec = VideoCodec::hevc;
+    require(supportedVideoSettings(capabilities, hevcRoi), "HEVC ROI is independent of AVC ROI");
+    request(hevcRoi);
+    waitFor(controller, host, [&] { return controller.status().videoSettings == hevcRoi; }, "Apply HEVC ROI");
     request(roi);
     waitFor(controller, host, [&] { return controller.status().videoSettings == roi; }, "Apply AMF ROI");
     auto dxgi = original;

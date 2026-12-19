@@ -10,6 +10,7 @@ module kivovik.video:amf_hevc;
 
 import kivovik.video;
 import :amf_output;
+import :amf_roi;
 import :frame_payload;
 import std;
 
@@ -40,11 +41,19 @@ public:
         setRate(config.bitrateBps);
         waitsForOutput_ = encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, amf_int64(2)) == AMF_OK;
         checkAmf(encoder_->Init(amf::AMF_SURFACE_NV12, config.width, config.height), L"Init HEVC encoder");
+        amf::AMFCapsPtr caps;
+        amf_bool roi = false;
+        if (!config.pairedChroma && encoder_->GetCaps(&caps) == AMF_OK && caps
+            && caps->GetProperty(AMF_VIDEO_ENCODER_HEVC_CAP_ROI, &roi) == AMF_OK && roi)
+            roi_.allocate(*context_, config, 64);
         ready_ = true;
     }
 
     ~AmfHevcEncoder() override { if (ready_) encoder_->Terminate(); }
-    EncoderBackendCaps caps() const noexcept override { return {.supportsLiveBitrate = true}; }
+    EncoderBackendCaps caps() const noexcept override
+    {
+        return {.roiBlockSize = roi_.blockSize(), .supportsLiveBitrate = true};
+    }
 
     std::optional<EncodeFrameResult> encode(const EncodeFrameInput& input, const EncodeFrameParams& params,
         std::span<std::byte> destination) override
@@ -63,6 +72,7 @@ public:
                 amf_int64(AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR)), L"Force HEVC IDR");
             checkAmf(surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true), L"Insert HEVC headers");
         }
+        const bool roiAttached = roi_.attach(*surface, AMF_VIDEO_ENCODER_HEVC_ROI_DATA, params.roiBlocks);
         amf::AMFDataPtr output;
         try {
             output = encodeSurface(*encoder_.GetPtr(), *surface.GetPtr(), waitsForOutput_);
@@ -83,7 +93,7 @@ public:
         std::memcpy(destination.data(), bytes.data(), bytes.size());
         const auto time = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
         return EncodeFrameResult{.payloadBytes = bytes.size(), .isKeyFrame = idr, .isHardware = true,
-            .encodeTimeUs = static_cast<unsigned>(time.count()), .appliedBitrateBps = bitrate_};
+            .encodeTimeUs = static_cast<unsigned>(time.count()), .appliedBitrateBps = bitrate_, .roiAttached = roiAttached};
     }
 
 private:
@@ -101,6 +111,7 @@ private:
 
     std::shared_ptr<amf::AMFContext> context_;
     amf::AMFComponentPtr encoder_;
+    AmfRoiMap roi_;
     int frameRate_;
     unsigned bitrate_ = 0;
     amf_pts sequence_ = 0;

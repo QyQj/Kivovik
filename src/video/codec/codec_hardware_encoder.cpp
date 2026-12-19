@@ -96,7 +96,8 @@ bool probeEncoderFeature(ID3D11Device& device, std::string_view stage)
     const auto vendor = adapterVendor(device);
     if (stage == "roi") return vendor == 0x1002 && amfRoiAvailable(device);
     if (stage == "hevc444") return hardwarePath(vendor) == HardwarePath::nativeGpu && checkNativeHevc444(device);
-    if (stage != "h264" && stage != "hevc" && stage != "av1") return false;
+    const bool hevcRoi = stage == "hevc-roi" && vendor == 0x1002;
+    if (!hevcRoi && stage != "h264" && stage != "hevc" && stage != "av1") return false;
     const auto codec = stage == "h264" ? VideoCodec::h264 : stage == "hevc" ? VideoCodec::hevc : VideoCodec::av1;
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = 640;
@@ -108,6 +109,17 @@ bool probeEncoderFeature(ID3D11Device& device, std::string_view stage)
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
     check(device.CreateTexture2D(&desc, &data, &texture), "Allocate NV12 encoder test texture");
     EncoderSurface surface(texture.Detach(), [](ID3D11Texture2D* value) { value->Release(); });
+    if (hevcRoi) {
+        auto encoder = EncoderRegistry{}.create({.width = int(desc.Width), .height = int(desc.Height),
+            .codec = VideoCodec::hevc, .preference = EncoderPreference::hardware,
+            .adapterVendorId = vendor, .nativeD3d11Device = &device});
+        if (!encoder || encoder->caps().roiBlockSize != 64) return false;
+        std::vector<RoiBlockClass> blocks((desc.Width / 64) * (desc.Height / 64), RoiBlockClass::StaticNeutral);
+        blocks.front() = RoiBlockClass::MotionCompress;
+        std::vector<std::byte> buffer(maxDesktopFrameBytes);
+        const auto result = encoder->encode({.gpuD3d11Nv12Texture = surface.get()}, {.roiBlocks = blocks}, buffer);
+        return result && result->roiAttached && result->isKeyFrame;
+    }
     return checkHardwareCodec(codec, device, surface, vendor);
 }
 
@@ -117,6 +129,7 @@ struct HardwareVideoEncoder::Impl {
     std::optional<Encoder> ffmpeg;
     std::unique_ptr<VideoEncoderBackend> backend;
     std::unique_ptr<std::byte[]> accessUnit;
+    std::vector<RoiBlockClass> roiBlocks;
     VideoSettings video;
     const int width, height;
 
@@ -125,12 +138,15 @@ struct HardwareVideoEncoder::Impl {
     {
         const auto vendor = adapterVendor(device);
         const bool nativeDriver = hardwarePath(vendor) == HardwarePath::nativeGpu;
-        if (nativeDriver || (paired && settings.codec != VideoCodec::h264 && vendor == 0x1002)) {
+        const bool hevcRoi = settings.codec == VideoCodec::hevc && settings.roiEnabled;
+        if (nativeDriver || hevcRoi || (paired && settings.codec != VideoCodec::h264 && vendor == 0x1002)) {
             backend = EncoderRegistry{}.create({.width = paired ? chroma444Dimension(w) : w,
                 .height = paired ? chroma444Dimension(h) : h,
                 .frameRate = settings.frameRate, .bitrateBps = settings.bitrate, .codec = settings.codec,
                 .preference = EncoderPreference::hardware, .adapterVendorId = vendor, .nativeD3d11Device = &device,
                 .pairedChroma = paired, .nativeHevc444 = settings.nativeHevc444});
+            if (hevcRoi && (!backend || backend->caps().roiBlockSize != 64))
+                throw std::runtime_error("AMF HEVC ROI unavailable");
             if (!backend && nativeDriver) throw std::runtime_error("Native GPU encoder unavailable");
             if (backend) {
                 accessUnit = std::make_unique_for_overwrite<std::byte[]>(maxDesktopFrameBytes);
@@ -156,8 +172,21 @@ struct HardwareVideoEncoder::Impl {
             EncodeFrameInput input;
             if (video.nativeHevc444) input.gpuD3d11RgbTexture = surface.get();
             else input.gpuD3d11Nv12Texture = surface.get();
+            // The compatibility capturer reports rectangles instead of the pipeline's 16x16 bitmap.
+            roiBlocks.clear();
+            if (roi && !roi->empty() && backend->caps().roiBlockSize == 64) {
+                const int columns = (width + 63) / 64;
+                roiBlocks.assign(columns * ((height + 63) / 64), RoiBlockClass::StaticNeutral);
+                for (const auto& rect : *roi) {
+                    const int left = rect.x / 64, right = (rect.x + rect.width + 63) / 64;
+                    const int bottom = (rect.y + rect.height + 63) / 64;
+                    for (int y = rect.y / 64; y < bottom; ++y)
+                        std::fill_n(roiBlocks.begin() + y * columns + left, right - left, RoiBlockClass::MotionCompress);
+                }
+            }
             const auto result = backend->encode(input,
-                {.targetBitrateBps = video.bitrate, .refMode = refresh ? ReferenceMode::ForceKeyFrame : ReferenceMode::NormalP},
+                {.targetBitrateBps = video.bitrate, .refMode = refresh ? ReferenceMode::ForceKeyFrame : ReferenceMode::NormalP,
+                 .roiBlocks = roiBlocks},
                 {accessUnit.get(), maxDesktopFrameBytes});
             if (!result || !result->payloadBytes || result->needsInput)
                 throw std::runtime_error("Missing native hardware picture");

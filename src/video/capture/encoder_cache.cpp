@@ -20,8 +20,8 @@ class EncoderCache {
     unsigned activeFlags_ = 0;
     bool partial_ = false;
 
-    static constexpr unsigned native444 = 8, roi = 16;
-    static_assert(!(allVideoCodecs & (native444 | roi)));
+    static constexpr unsigned native444 = 8, h264Roi = 16, hevcRoi = 32;
+    static_assert(!(allVideoCodecs & (native444 | h264Roi | hevcRoi)));
 
     // The isolated encoder checks use the default D3D11 hardware adapter.
     static QString adapterKey(HardwarePath& path)
@@ -36,7 +36,7 @@ class EncoderCache {
             || FAILED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version)) || !version.QuadPart)
             return {};
         path = hardwarePath(desc.VendorId);
-        return QStringLiteral("v1/" KIVOVIK_VERSION "/%1/%2/%3/%4/%5")
+        return QStringLiteral("v2/" KIVOVIK_VERSION "/%1/%2/%3/%4/%5")
             .arg(desc.VendorId).arg(desc.DeviceId).arg(desc.SubSysId).arg(desc.Revision).arg(version.QuadPart);
     }
 
@@ -44,7 +44,8 @@ class EncoderCache {
     {
         caps.hardwareCodecs = flags & allVideoCodecs;
         caps.nativeHevc444 = flags & native444;
-        caps.canUseAmfRoi = flags & roi;
+        caps.canUseH264Roi = flags & h264Roi;
+        caps.canUseHevcRoi = flags & hevcRoi;
     }
 
     bool load(const QString& key, HardwarePath path)
@@ -56,9 +57,10 @@ class EncoderCache {
         if (fields.size() != 2 || fields.front() != key.toUtf8()) return false;
         bool valid = false;
         const auto flags = fields.back().toUInt(&valid);
-        if (!valid || !(flags & allVideoCodecs) || (flags & ~(allVideoCodecs | native444 | roi))
+        if (!valid || !(flags & allVideoCodecs) || (flags & ~(allVideoCodecs | native444 | h264Roi | hevcRoi))
             || ((flags & native444) && (path != HardwarePath::nativeGpu || !(flags & codecBit(VideoCodec::hevc))))
-            || ((flags & roi) && (path != HardwarePath::amf || !(flags & codecBit(VideoCodec::h264)))))
+            || ((flags & h264Roi) && (path != HardwarePath::amf || !(flags & codecBit(VideoCodec::h264))))
+            || ((flags & hevcRoi) && (path != HardwarePath::amf || !(flags & codecBit(VideoCodec::hevc)))))
             return false;
         activeKey_ = key;
         activeFlags_ = flags;
@@ -70,7 +72,8 @@ class EncoderCache {
     void store(const QString& key, const VideoCapabilities& caps, bool complete)
     {
         activeKey_ = key;
-        activeFlags_ = caps.hardwareCodecs | (caps.nativeHevc444 ? native444 : 0) | (caps.canUseAmfRoi ? roi : 0);
+        activeFlags_ = caps.hardwareCodecs | (caps.nativeHevc444 ? native444 : 0)
+            | (caps.canUseH264Roi ? h264Roi : 0) | (caps.canUseHevcRoi ? hevcRoi : 0);
         // Let the first connection use the successful checks without repeating a timeout.
         partial_ = !complete;
         if (partial_) return;

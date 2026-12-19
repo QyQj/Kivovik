@@ -23,6 +23,14 @@ void checkSmallWindow()
     check(mixed.size() == 32 && mixed.front() == RoiBlockClass::MotionCompress
         && std::ranges::count(mixed, RoiBlockClass::StaticNeutral) == 31, "Only dirty blocks receive the lowest weight");
     check(!refiner.pending() && !refiner.ready(), "Local motion schedules no idle refinement");
+    // Nine columns by five rows include partial blocks on both edges and cross a bitmap word.
+    refiner.reset(45, start);
+    const std::array<std::uint32_t, 2> bits{(1u << 3) | (1u << 4) | (1u << 31), 1u << 12};
+    refiner.observe(4, start);
+    const auto hevc = refiner.selectHevc(bits, 9);
+    check(hevc.size() == 6 && hevc[0] == RoiBlockClass::MotionCompress && hevc[1] == RoiBlockClass::MotionCompress
+        && hevc[5] == RoiBlockClass::MotionCompress && std::ranges::count(hevc, RoiBlockClass::StaticNeutral) == 3,
+        "Group 16x16 changes into 64x64 HEVC blocks without wrapping partial rows");
     refiner.observe(0, start + 150ms);
     check(refiner.select({}).empty() && !refiner.pending() && !refiner.ready(), "Uniform static picture needs no ROI upload");
 }

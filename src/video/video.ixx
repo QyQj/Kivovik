@@ -54,9 +54,16 @@ struct VideoCapabilities {
     std::uint32_t paired444Codecs = 0;
 
     bool canUseDxgi = false;
-    bool canUseAmfRoi = false;
+    bool canUseH264Roi = false;
     std::uint32_t hardwareDecoders = 0;
     bool nativeHevc444 = false;
+    bool canUseHevcRoi = false;
+
+    constexpr bool supportsAmfRoi(VideoCodec codec) const
+    {
+        return ((codec == VideoCodec::h264 && canUseH264Roi) || (codec == VideoCodec::hevc && canUseHevcRoi))
+            && (hardwareCodecs & codecBit(codec));
+    }
 
     constexpr std::uint32_t chroma444Codecs() const
     {
@@ -104,7 +111,7 @@ constexpr bool validVideoSettings(VideoSettings settings, unsigned minimumBitrat
         && settings.bitrate >= minimumBitrate && settings.bitrate <= maxVideoBitrate
         && settings.codec <= VideoCodec::av1 && settings.preference <= EncoderPreference::software
         && settings.capture <= CaptureBackend::dxgi
-        && (!settings.roiEnabled || (settings.codec == VideoCodec::h264
+        && (!settings.roiEnabled || ((settings.codec == VideoCodec::h264 || settings.codec == VideoCodec::hevc)
             && settings.preference == EncoderPreference::hardware && !settings.chroma444))
         && (!settings.chroma444 || settings.preference == EncoderPreference::hardware)
         && (!settings.nativeHevc444 || (settings.chroma444 && settings.codec == VideoCodec::hevc));
@@ -119,7 +126,7 @@ constexpr bool validVideoSize(int width, int height)
 inline bool supportedVideoSettings(const VideoCapabilities& capabilities, VideoSettings settings)
 {
     if (!validVideoSettings(settings) || (settings.capture == CaptureBackend::dxgi && !capabilities.canUseDxgi)
-        || (settings.roiEnabled && !capabilities.canUseAmfRoi)
+        || (settings.roiEnabled && !capabilities.supportsAmfRoi(settings.codec))
         || (!capabilities.canSelectFrameRate && settings.frameRate != defaultDesktopFrameRate)
         || (!capabilities.canRenderLocalCursor && settings.localCursor)) return false;
     if (settings.display != DisplayResolution{}
@@ -159,7 +166,7 @@ inline VideoSettings selectVideoPreferences(VideoSettings settings, const VideoC
         if (automaticCodec) settings.codec = defaultVideoCodec(caps, settings.preference);
     }
     settings.selectChromaPath(caps);
-    settings.roiEnabled &= caps.canUseAmfRoi && (caps.hardwareCodecs & codecBit(VideoCodec::h264));
+    settings.roiEnabled &= caps.supportsAmfRoi(settings.codec);
     if (!supportedVideoSettings(caps, settings) && settings.preference != EncoderPreference::software)
         settings.preference = EncoderPreference::automatic;
     if (!supportedVideoSettings(caps, settings)) settings.codec = VideoCodec::h264;

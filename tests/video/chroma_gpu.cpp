@@ -39,6 +39,38 @@ void requireGpu(bool success, std::string_view message)
 }
 }
 
+extern "C" void checkHevcRoi()
+{
+    using namespace kivovik;
+    using namespace std::chrono_literals;
+    constexpr DisplayResolution size{1366, 768};
+    CapturePipeline pipeline({.encoder = {.frameRate = 90, .bitrateBps = 30'000'000,
+        .codec = VideoCodec::hevc, .preference = EncoderPreference::hardware}, .enableRoi = true});
+    std::vector<std::uint32_t> pixels(size.width * size.height, 0xff202020u);
+    VideoDecoder decoder;
+    const auto submit = [&](int index, bool expectRoi) {
+        pipeline.submitBgra(size, pixels);
+        auto frame = pipeline.waitFrame(2s);
+        requireGpu(frame && frame->result.isHardware && frame->timing.roiBuilt == expectRoi
+            && frame->result.roiAttached == expectRoi && !frame->result.appliedMinQp,
+            "Only attach HEVC ROI to small changes without applying AVC min QP");
+        const auto bytes = frame->payload();
+        EncodedVideoFrame packet{size.width, size.height, {bytes.begin(), bytes.end()},
+            frame->result.isKeyFrame, VideoEncoder::hardware, index == 1, VideoCodec::hevc};
+        packet.frameRate = 90;
+        packet.timing.number = index;
+        requireGpu(decoder.decode(packet).has_value(), "Decode HEVC after native AMF ROI submission");
+    };
+    submit(1, false);
+    for (int i = 2; i <= 6; ++i) {
+        pixels.back() ^= 0x00ffffffu;
+        submit(i, true);
+    }
+    std::ranges::fill(pixels, 0xff888888u);
+    submit(7, false);
+    std::cout << "AMF HEVC ROI: five local changes, partial right edge, map reuse and full motion passed.\n";
+}
+
 extern "C" void checkAmfRoi()
 {
     using namespace kivovik;

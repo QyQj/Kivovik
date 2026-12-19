@@ -145,7 +145,7 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
         require(hardwareDecode ? image->hardwareDecoded && image->d3d11RgbaTexture && !image->pixels : bool(image->pixels),
                 "Keep output on the selected decode path across the refresh");
     }
-    if (hardwareDecode && (settings.chroma444 || settings.codec != VideoCodec::h264)) {
+    if (hardwareDecode && !settings.roiEnabled && (settings.chroma444 || settings.codec != VideoCodec::h264)) {
         auto next = settings;
         const auto switchTo = [&](VideoCodec codec, EncoderPreference preference, int fps, bool retry = false) {
             next.codec = codec;
@@ -202,19 +202,21 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
         auto next = settings;
         const auto apply = [&] {
             controller.requestVideoSettings(next);
+            require(controller.status().videoSettingsPending, "Accept the ROI session change");
             const auto deadline = std::chrono::steady_clock::now() + 5s;
             while (std::chrono::steady_clock::now() < deadline) {
                 QCoreApplication::processEvents();
                 controller.update();
                 if (const auto frame = controller.takeDesktopFrame(); frame && !frame->bytes.empty()) {
-                    require(!frame->streamStart && frame->encoder == VideoEncoder::hardware,
-                            "Retain the AMD hardware stream during a hot setting change");
+                    require(frame->codec == settings.codec && frame->encoder == VideoEncoder::hardware
+                            && (!frame->streamStart || (settings.codec == VideoCodec::hevc && frame->keyFrame)),
+                            "Keep the selected AMD codec and restart only on independent frames");
                     require(decoder.decode(*frame).has_value(), "Decode across a hot setting change");
                     if (controller.status().videoSettings == next && frame->localCursor == next.localCursor) return;
                 }
                 std::this_thread::sleep_for(1ms);
             }
-            throw std::runtime_error("The AMD hot setting change did not produce a confirmed frame");
+            throw std::runtime_error("The AMD setting change did not produce a confirmed frame");
         };
         next.roiEnabled = false;
         apply();
@@ -240,7 +242,7 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
         apply();
         next.bitrate = settings.bitrate;
         apply();
-        std::cout << "AMD ROI, cursor, preference, WGC, DXGI and bitrate switches kept the same stream.\n";
+        std::cout << "AMD ROI, cursor, preference, WGC, DXGI and bitrate switches decoded successfully.\n";
     }
     controller.disconnect();
 }

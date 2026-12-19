@@ -11,6 +11,7 @@ module kivovik.video:native_amf;
 
 import kivovik.video;
 import :amf_output;
+import :amf_roi;
 import :frame_payload;
 import :h264_au_tracker;
 import std;
@@ -43,8 +44,7 @@ class AmfH264Encoder final : public VideoEncoderBackend {
 public:
     AmfH264Encoder(amf::AMFFactory& factory, std::shared_ptr<amf::AMFContext> context,
         const EncoderConfig& config)
-        : config_(config), context_(std::move(context)), columns_((config.width + 15) / 16),
-          rows_((config.height + 15) / 16)
+        : config_(config), context_(std::move(context))
     {
         checkAmf(factory.CreateComponent(context_.get(), AMFVideoEncoderVCE_AVC, &encoder_), L"Create H.264 component");
         const auto terminateOnFailure = qScopeGuard([&] { if (!ready_) encoder_->Terminate(); });
@@ -83,7 +83,8 @@ public:
                 && read(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES) == 2
                 && read(AMF_VIDEO_ENCODER_LTR_MODE) == AMF_VIDEO_ENCODER_LTR_MODE_KEEP_UNUSED ? 2 : 0),
             .supportsLiveBitrate = true, .reportsFrameQp = true};
-        if (roi && !config.pairedChroma) allocateRoi();
+        if (roi && !config.pairedChroma) roi_.allocate(*context_, config, 16);
+        caps_.roiBlockSize = roi_.blockSize();
         waitsForOutput_ &= read(AMF_VIDEO_ENCODER_QUERY_TIMEOUT) == 2;
         if (infiniteGop_ && read(AMF_VIDEO_ENCODER_IDR_PERIOD) != 0) {
             infiniteGop_ = false;
@@ -117,7 +118,7 @@ public:
         checkAmf(context_->CreateSurfaceFromDX11Native(input.gpuD3d11Nv12Texture, &surface, nullptr), L"Wrap NV12 texture");
         surface->SetPts(sequence_ * AMF_SECOND / config_.pictureRate());
         const auto surfaceStats = surface->SetProperty(AMF_VIDEO_ENCODER_STATISTICS_FEEDBACK, true);
-        const bool roiAttached = attachRoi(*surface, params.roiBlocks);
+        const bool roiAttached = roi_.attach(*surface, AMF_VIDEO_ENCODER_ROI_DATA, params.roiBlocks);
         if (forceIdr) {
             checkAmf(surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
                 amf_int64(AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR)), AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE);
@@ -245,57 +246,12 @@ private:
         auOverride_ = params.maxPFrameBits;
     }
 
-    void allocateRoi()
-    {
-        auto context = amf::AMFContext1Ptr(context_.get());
-        if (!context) return;
-        for (auto& slot : roi_) {
-            const auto status = context->AllocSurfaceEx(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_GRAY32, columns_, rows_,
-                static_cast<amf::AMF_SURFACE_USAGE>(amf::AMF_SURFACE_USAGE_DEFAULT | amf::AMF_SURFACE_USAGE_LINEAR),
-                amf::AMF_MEMORY_CPU_DEFAULT, &slot);
-            if (status != AMF_OK) {
-                roi_ = {};
-                qWarning("AMF ROI surface allocation failed (%d)", int(status));
-                return;
-            }
-        }
-        caps_.roiBlockSize = 16;
-    }
-
-    bool attachRoi(amf::AMFSurface& surface, std::span<const RoiBlockClass> blocks)
-    {
-        if (!caps_.roiBlockSize || blocks.size() != std::size_t(columns_ * rows_)
-            || std::ranges::all_of(blocks, [first = blocks.front()](auto block) { return block == first; })) return false;
-        auto& slot = roi_[nextRoi_];
-        // AMF may migrate the map to device memory before returning the packet.
-        if (slot->GetMemoryType() != amf::AMF_MEMORY_HOST) {
-            checkAmf(slot->Convert(amf::AMF_MEMORY_HOST), L"Restore host ROI map");
-        }
-        auto* plane = slot->GetPlaneAt(0);
-        if (!plane || !plane->GetNative() || plane->GetHPitch() < columns_ * int(sizeof(std::uint32_t)))
-            throw std::runtime_error("AMF ROI has no writable host plane");
-        auto* base = static_cast<std::byte*>(plane->GetNative());
-        for (int row = 0; row < rows_; ++row) {
-            auto* weights = reinterpret_cast<std::uint32_t*>(base + row * plane->GetHPitch());
-            for (int col = 0; col < columns_; ++col) {
-                const auto block = blocks[row * columns_ + col];
-                weights[col] = block == RoiBlockClass::MotionCompress ? 0u
-                    : block == RoiBlockClass::StaticRefine ? 10u : 2u;
-            }
-        }
-        checkAmf(surface.SetProperty(AMF_VIDEO_ENCODER_ROI_DATA, slot.GetPtr()), AMF_VIDEO_ENCODER_ROI_DATA);
-        nextRoi_ = (nextRoi_ + 1) % roi_.size();
-        return true;
-    }
-
     const EncoderConfig config_;
     std::shared_ptr<amf::AMFContext> context_;
     amf::AMFComponentPtr encoder_;
-    const int columns_, rows_;
     EncoderBackendCaps caps_;
     H264AuTracker qpTracker_;
-    std::array<amf::AMFSurfacePtr, 3> roi_;
-    std::size_t nextRoi_ = 0;
+    AmfRoiMap roi_;
     amf_pts sequence_ = 0;
     amf_int64 maxAuBits_ = 0;
     std::uint32_t bitrate_ = 0, vbvOverride_ = 0, auOverride_ = 0;

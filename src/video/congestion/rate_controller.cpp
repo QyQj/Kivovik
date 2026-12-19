@@ -340,14 +340,15 @@ struct EjyCc::Impl {
             break;
         }
 
-        const bool clean = state != State::Drain && !policerActive() && !traffic.videoPaused
-            && current < config.userCapBps && signal == CongestionSignal::None
-            && lastLoss != now && sampler.queueDelay() < lowQueueLimit();
-        if (clean) {
+        if (state == State::Drain || policerActive() || traffic.videoPaused
+            || current >= config.userCapBps || signal != CongestionSignal::None) {
+            idleBudget.reset();
+        } else {
             const bool busy = state == State::Probe || effectiveSentBps() >= 0.60 * current;
-            current = idleBudget.update(now, traffic, feedback, feedbackTimeout, busy,
+            const bool clean = lastLoss != now && sampler.queueDelay() < lowQueueLimit();
+            current = idleBudget.update(now, traffic, feedback, feedbackTimeout, busy, clean,
                                         current, config.userCapBps, recoveryCeiling);
-        } else idleBudget.reset();
+        }
 
         if (sampler.queueDelay() < 5ms && traffic.pending <= 12ms && !policerActive()) {
             debt = 0;

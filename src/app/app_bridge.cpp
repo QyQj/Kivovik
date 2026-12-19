@@ -405,7 +405,6 @@ public:
             settings = preferredEncoderSettings(settings);
         }
         if (roiEnabled) {
-            settings.codec = VideoCodec::h264;
             settings.preference = EncoderPreference::hardware;
             settings.chroma444 = false;
         }
@@ -444,7 +443,7 @@ public:
             settings = selectEncoderMode(settings, *view.videoCapabilities, {});
         } else {
             settings.codec = static_cast<VideoCodec>(codec);
-            if (settings.codec != VideoCodec::h264 && settings.roiEnabled) {
+            if (settings.roiEnabled && !view.videoCapabilities->supportsAmfRoi(settings.codec)) {
                 settings.roiEnabled = false;
                 settings.preference = EncoderPreference::automatic;
             }

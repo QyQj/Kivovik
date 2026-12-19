@@ -108,7 +108,9 @@ bool checkEncoders(VideoCapabilities& caps, HardwarePath path, std::stop_token s
     if (path == HardwarePath::nativeGpu && (caps.hardwareCodecs & codecBit(VideoCodec::hevc)))
         caps.nativeHevc444 = supported("hevc444", 900);
     if (path == HardwarePath::amf && (caps.hardwareCodecs & codecBit(VideoCodec::h264)))
-        caps.canUseAmfRoi = supported("roi", 900);
+        caps.canUseH264Roi = supported("roi", 900);
+    if (path == HardwarePath::amf && (caps.hardwareCodecs & codecBit(VideoCodec::hevc)))
+        caps.canUseHevcRoi = supported("hevc-roi", 900);
     return complete && !stop.stop_requested();
 }
 

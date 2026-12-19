@@ -1480,7 +1480,11 @@ void idleBurstAndPacingRecovery()
     for (auto now = 6110ms; now <= 7s; now += 10ms) feed(now, light);
     require(near(cc.decision().wireTargetBps, 1.5 * saved), "Idle growth resumes on the original schedule");
     for (auto now = 7010ms; now <= 7400ms; now += 10ms) feed(now, burst);
-    require(cc.decision().wireTargetBps <= base * 1.12 + 1, "Sustained motion retires spare encoder budget");
+    require(near(cc.decision().wireTargetBps, 1.5 * saved), "Sustained motion keeps the restored budget");
+    for (auto now = 7410ms; now < 10410ms; now += 10ms) feed(now, light);
+    require(near(cc.decision().wireTargetBps, 1.5 * saved), "Sustained motion restarts the idle growth wait");
+    feed(10410ms, light);
+    require(near(cc.decision().wireTargetBps, 2.25 * saved), "Fresh idle time grows the retained budget");
 
     EjyCc recovery({.userCapBps = 2 * mbps, .targetFps = 90});
     for (auto now = 0ms; now <= 500ms; now += 20ms)
@@ -1550,6 +1554,8 @@ void idleBudgetRecovery()
             const auto before = cc.decision();
             cc.onFeedback(now, sample(before.pacingBps, 25ms, 10ms), sending(cc));
             const auto after = cc.decision();
+            require(near(after.wireTargetBps, idle.wireTargetBps) && near(after.encoderBps, idle.encoderBps),
+                "Clean motion preserves the entire idle budget throughout pacing recovery");
             if (after.currentBps > before.currentBps)
                 require(before.state == State::Probe && near(after.currentBps, before.pacingBps),
                     "Only a delivered trial confirms more capacity after idle");
@@ -1559,6 +1565,39 @@ void idleBudgetRecovery()
                   << idle.wireTargetBps / mbps << " Mbps target, " << idle.encoderBps / mbps
                   << " Mbps encoder, " << idle.pacingBps / mbps << " Mbps pacing, verified 8 Mbps on motion\n";
     }
+}
+
+void gameAfterIdle()
+{
+    EjyCc cc({.userCapBps = 12 * mbps, .initialBps = 12 * mbps, .pathMtu = 1440, .targetFps = 90});
+    cc.updateConfig(30 * mbps, 90, 0us);
+    require(cc.reserveWireRate(230'400), "Reserve standard audio during the idle transition");
+    for (auto now = 0ms; now <= 5s; now += 20ms)
+        cc.onFeedback(now, sample(40'000, 5ms, 20ms), {.sentBps = 40'000, .appLimited = true});
+    const auto restored = cc.decision();
+    require(near(restored.wireTargetBps, 29'769'600) && near(restored.encoderBps, 29'769'600.0 * 1376 / 1440),
+        "A quiet 30 Mbps desktop restores the video budget after audio and packet overhead");
+
+    const Traffic game{.sentBps = 10 * mbps, .pending = 4ms, .appLimited = false};
+    for (auto now = 5020ms; now <= 7s; now += 20ms) {
+        cc.onFeedback(now, sample(game.sentBps, 6ms, 20ms), game);
+        const auto rate = cc.decision();
+        require(near(rate.encoderBps, restored.encoderBps) && near(rate.currentBps, restored.currentBps),
+            "Continuous motion with prompt ACKs retains the encoder budget without inventing capacity");
+    }
+    auto peak = game;
+    peak.pending = 20ms;
+    for (auto now = 7020ms; now <= 7500ms; now += 20ms) {
+        cc.onFeedback(now, sample(game.sentBps, 6ms, 20ms), peak);
+        cc.tick(now + 10ms, game);
+    }
+    require(near(cc.decision().encoderBps, restored.encoderBps),
+        "ACKs coinciding with frame peaks do not imply continuous backlog");
+    auto loss = sample(game.sentBps, 6ms, 20ms);
+    loss.lostPackets = loss.maxLossRun = 4;
+    cc.onFeedback(7520ms, loss, game);
+    require(cc.decision().signal == CongestionSignal::LossCongestion
+        && cc.decision().wireTargetBps < restored.currentBps, "Congestion still revokes the game budget");
 }
 
 void idleBudgetInterruptions()
@@ -1578,14 +1617,14 @@ void idleBudgetInterruptions()
     auto report = sample(light.sentBps, 25ms);
     report.lostPackets = report.maxLossRun = 1;
     loss.onFeedback(3025ms, report, light);
-    require(near(loss.decision().wireTargetBps, base) && loss.decision().signal == CongestionSignal::None,
-        "Even one loss revokes the idle budget without a congestion cut");
+    require(near(loss.decision().wireTargetBps, 1.5 * base) && loss.decision().signal == CongestionSignal::None,
+        "One lost packet cannot revoke the restored wire budget");
     for (auto now = 3050ms; now < 6050ms; now += 25ms) {
         loss.onFeedback(now, sample(light.sentBps, 25ms), light);
-        require(near(loss.decision().wireTargetBps, base), "Restart the three-second wait after loss");
+        require(near(loss.decision().wireTargetBps, 1.5 * base), "Restart the three-second wait after loss");
     }
     loss.onFeedback(6050ms, sample(light.sentBps, 25ms), light);
-    require(near(loss.decision().wireTargetBps, 1.5 * base), "Clean traffic restores the first idle step");
+    require(near(loss.decision().wireTargetBps, 2.25 * base), "Clean traffic increases the retained budget");
     report.lostPackets = report.maxLossRun = 4;
     loss.onFeedback(6075ms, report, light);
     require(loss.decision().state == State::Drain && near(loss.decision().currentBps, 0.70 * base)
@@ -1595,8 +1634,8 @@ void idleBudgetInterruptions()
     EjyCc queued({.userCapBps = base});
     warm(queued);
     queued.onFeedback(3025ms, sample(light.sentBps, 97ms), light);
-    require(queued.decision().queueDelay == 9ms && near(queued.decision().wireTargetBps, base),
-        "Queue growth cancels idle recovery before overload");
+    require(queued.decision().queueDelay == 9ms && near(queued.decision().wireTargetBps, 1.5 * base),
+        "One RTT spike without overload preserves the restored budget");
 
     // Sending one 1000-byte frame at 400 kbps alone accounts for 20 ms of local work.
     EjyCc sparse({.userCapBps = 400'000});
@@ -1674,6 +1713,8 @@ void limitedDeliveryCannotReopenCapacity()
             cc.onFeedback(now, sample(delivered, 5ms, 20ms), {.sentBps = sent, .appLimited = false});
             if (before.state == State::Cruise && cc.decision().state == State::Probe) ++probes;
         }
+        require(near(cc.decision().wireTargetBps, idle.wireTargetBps),
+            "Inconclusive probes with stable queues retain the 30 Mbps budget");
         require(probes > 0 && near(cc.decision().currentBps, initial.currentBps)
             && near(cc.decision().burstCeilingBps, initial.burstCeilingBps),
             "Flat supply and isolated delivery peaks cannot masquerade as sustained path growth");
@@ -2382,6 +2423,7 @@ void lossFenceDedupAndLowSupplyDrainProtection()
 void checkV2EjyCc()
 {
     idleBurstAndPacingRecovery();
+    gameAfterIdle();
     idleBudgetRecovery();
     idleBudgetInterruptions();
     policerBelowUserCapOnly();

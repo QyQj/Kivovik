@@ -25,6 +25,7 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec);
 extern "C" void checkNv12ChromaGpu();
 extern "C" void checkDiscoveryRecords() noexcept(false);
 extern "C" void checkAmfRoi();
+extern "C" void checkHevcRoi();
 extern "C" void checkDesktopChangesGpu();
 extern "C" void checkV2GpuPreprocess();
 extern "C" void checkV2GsoTransport();
@@ -397,6 +398,15 @@ int main(int argc, char** argv)
             return 0;
         }
         if (app.arguments().contains("--amf-roi")) {
+            if (app.arguments().contains("--hevc")) {
+                checkV2RoiRefiner();
+                checkHevcRoi();
+                checkChromaSession();
+                checkDesktopStartup(false, VideoSettings{.bitrate = 30'000'000, .codec = VideoCodec::hevc,
+                    .preference = EncoderPreference::hardware, .localCursor = true, .frameRate = 90,
+                    .capture = CaptureBackend::dxgi, .roiEnabled = true});
+                return 0;
+            }
             checkDesktopChangesGpu();
             checkAmfRoi();
             VideoSettings settings{.bitrate = 2'000'000, .preference = EncoderPreference::hardware,

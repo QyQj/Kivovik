@@ -57,9 +57,8 @@ export QVariantMap videoOptionsFor(const SessionStatus& view)
                 && (view.videoCapabilities->chroma444Codecs() & codecBit(settings.codec))},
             {"preference", settings.preference == EncoderPreference::software ? 2 : 0}, {"bitrateMbps", settings.bitrate / 1'000'000},
             {"roiEnabled", settings.roiEnabled},
-            {"canUseAmfRoi", settings.codec == VideoCodec::h264 && !settings.chroma444
-                && view.videoCapabilities && view.videoCapabilities->canUseAmfRoi
-                && (view.videoCapabilities->hardwareCodecs & codecBit(VideoCodec::h264))},
+            {"canUseAmfRoi", !settings.chroma444 && view.videoCapabilities
+                && view.videoCapabilities->supportsAmfRoi(settings.codec)},
             {"frameRate", settings.frameRate}, {"minFrameRate", minDesktopFrameRate}, {"maxFrameRate", maxDesktopFrameRate},
             {"canSelectFrameRate", view.videoCapabilities && view.videoCapabilities->canSelectFrameRate},
             {"videoEncrypted", view.videoEncrypted},
@@ -115,6 +114,8 @@ export void writeVideoPreferences(QSettings& preferences, const VideoSettings& b
     if (settings.capture != before.capture) preferences.setValue("video/capture", std::to_underlying(settings.capture));
     if (settings.frameRate != before.frameRate) preferences.setValue("video/frameRate", settings.frameRate);
     if (settings.roiEnabled != before.roiEnabled) preferences.setValue("video/amfRoi", settings.roiEnabled);
+    if (settings.roiEnabled && (!before.roiEnabled || settings.codec != before.codec))
+        preferences.setValue("video/amfRoiCodec", static_cast<int>(settings.codec));
     if (settings.bitrate != before.bitrate) {
         preferences.setValue("video/bitrate", settings.bitrate);
         const auto mbps = int(settings.bitrate / 1'000'000);
@@ -124,7 +125,7 @@ export void writeVideoPreferences(QSettings& preferences, const VideoSettings& b
             preferences.setValue("video/customMbps", previous);
     }
     if (settings.chroma444 != before.chroma444) preferences.setValue("video/chroma444", settings.chroma444);
-    // Mode changes, negotiated defaults and H.264-only features must not pin a codec.
+    // Mode changes, negotiated defaults and ROI must not pin a codec.
     if (change == VideoPreferenceChange::codec) preferences.setValue("video/codec", static_cast<int>(settings.codec));
     if (change == VideoPreferenceChange::automaticCodec) preferences.remove("video/codec");
     if (settings.preference != before.preference)
@@ -160,7 +161,8 @@ export VideoPreferences readVideoPreferences(const QSettings& preferences)
     if (settings.chroma444) settings.preference = EncoderPreference::hardware;
     settings.roiEnabled = preferences.value("video/amfRoi").toBool();
     if (settings.roiEnabled && settings.preference == EncoderPreference::hardware && !settings.chroma444)
-        settings.codec = VideoCodec::h264;
+        settings.codec = preferences.value("video/amfRoiCodec").toInt() == int(VideoCodec::hevc)
+            ? VideoCodec::hevc : VideoCodec::h264;
     if (settings.roiEnabled && !validVideoSettings(settings)) settings.roiEnabled = false;
     if (settings.preference == EncoderPreference::hardware && !settings.chroma444 && !settings.roiEnabled)
         settings.preference = EncoderPreference::automatic;

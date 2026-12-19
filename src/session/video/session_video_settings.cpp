@@ -229,7 +229,8 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
         if (paired < 0 || (paired & ~(extendedPairedCodecs & peerDecoderFormats))) return false;
         peerDecoder444 = (message.value("decode444").toBool() ? codecBit(VideoCodec::h264) : 0u) | paired;
         peerNativeHevc444 = message.value("decodeHevc444Hardware").toBool() && (peerDecoderFormats & codecBit(VideoCodec::hevc));
-        const auto preferences = message.contains("preferences444") ? "preferences444" : "preferences";
+        const auto preferences = message.contains("preferencesHevcRoi") ? "preferencesHevcRoi"
+            : message.contains("preferences444") ? "preferences444" : "preferences";
         if (message.contains(preferences)) {
             initialVideo = readVideoSettings(message.value(preferences).toObject());
             if (!initialVideo) return false;
@@ -266,7 +267,8 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
                                 message.value("dxgi").toBool(),
                                 message.value("amfRoi").toBool(), hardwareDecoders.codecs,
                                 message.value("hevc444Hardware").toBool() && hardwareDecoders.nativeHevc444
-                                    && (hardware & codecBit(VideoCodec::hevc))};
+                                    && (hardware & codecBit(VideoCodec::hevc)),
+                                message.value("amfHevcRoi").toBool()};
         for (const auto& value : modes) {
             const auto mode = readResolution(value);
             if (!mode || *mode == DisplayResolution{}) return false;
@@ -386,9 +388,12 @@ void session_detail::Context::startDesktop()
                  {"port", videoReceiver->localPort()}, {"mediaKeys", hexField(key)}, {"traceId", QString::fromStdString(view.traceId)}};
     start.insert("decodePaired444", static_cast<int>(hardwareDecoders.paired444Codecs & extendedPairedCodecs));
     start.insert("decodeHevc444Hardware", hardwareDecoders.nativeHevc444);
-    // Legacy hosts reject non-AVC 4:4:4 in preferences. Let them start normally and negotiate after the offer.
-    if (initialVideo) start.insert(initialVideo->chroma444 ? "preferences444" : "preferences",
-                                   videoSettingsJson(*initialVideo));
+    // Older hosts reject HEVC ROI and non-AVC 4:4:4. Let them ignore these preferences until the offer.
+    if (initialVideo) {
+        const auto field = initialVideo->roiEnabled && initialVideo->codec == VideoCodec::hevc
+            ? "preferencesHevcRoi" : initialVideo->chroma444 ? "preferences444" : "preferences";
+        start.insert(field, videoSettingsJson(*initialVideo));
+    }
     if (automaticCodecDecoders) start.insert("autoCodecDecoders", static_cast<int>(*automaticCodecDecoders));
     sendControl(std::move(start));
     if (videoPaused) sendControl({{"type", "videoPause"}, {"paused", true}});
@@ -448,7 +453,8 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
                        {"paired444", static_cast<int>(capabilities.paired444Codecs & extendedPairedCodecs)},
                        {"hevc444Hardware", capabilities.nativeHevc444},
                        {"dxgi", capabilities.canUseDxgi},
-                        {"amfRoi", capabilities.canUseAmfRoi}};
+                       {"amfRoi", capabilities.supportsAmfRoi(VideoCodec::h264)},
+                       {"amfHevcRoi", capabilities.supportsAmfRoi(VideoCodec::hevc)}};
     if (impl->initialVideo) {
         if (impl->automaticCodecDecoders) {
             capabilities.hardwareDecoders = *impl->automaticCodecDecoders;

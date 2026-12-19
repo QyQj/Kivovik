@@ -42,6 +42,20 @@ public:
 
     std::size_t lastDirtyCount() const { return lastDirtyCount_; }
 
+    // A HEVC block changes when any of its visible 16x16 tiles changes.
+    std::span<const RoiBlockClass> selectHevc(std::span<const std::uint32_t> dirty, std::size_t columns)
+    {
+        if (bypassed_ || dirty.empty() || !lastDirtyCount_ || lastDirtyCount_ == blocks_) return {};
+        const auto stride = (columns + 3) / 4;
+        const auto rows = blocks_ / columns;
+        map_.assign(stride * ((rows + 3) / 4), RoiBlockClass::StaticNeutral);
+        for (std::size_t i = 0; i < blocks_; ++i) {
+            if (dirty[i / 32] & (1u << (i % 32)))
+                map_[(i / columns / 4) * stride + (i % columns) / 4] = RoiBlockClass::MotionCompress;
+        }
+        return map_;
+    }
+
     // Expand only the current bitmap, after the encoder's ROI eligibility checks.
     std::span<const RoiBlockClass> select(std::span<const std::uint32_t> dirty)
     {

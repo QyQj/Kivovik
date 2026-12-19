@@ -61,6 +61,7 @@ target_sources(kivovik_core
         codec/frame_payload.cpp
         codec/h264_au_tracker.cpp
         codec/amf/amf_output.cpp
+        codec/amf/amf_roi.cpp
         codec/amf/amf_h264_encoder.cpp
         codec/amf/amf_hevc_encoder.cpp
         codec/amf/amf_av1_encoder.cpp

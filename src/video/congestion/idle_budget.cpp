@@ -12,25 +12,28 @@ public:
     void reset() { *this = {}; }
 
     double update(Time now, const Traffic& traffic, const Feedback* feedback, Time feedbackTimeout,
-                  bool busy, double current, double userCapBps, double recoveryCeiling)
+                  bool busy, bool clean, double current, double userCapBps, double recoveryCeiling)
     {
         const bool ack = feedback && (feedback->delivery.bytes || feedback->rtt || feedback->rttEcho);
         const bool silent = !traffic.awaitingAck && traffic.sentBps == 0 && traffic.pending == 0us;
         const bool queued = traffic.pending >= 1ms;
-        if ((queued || traffic.awaitingAck) && lastProgress_ && now - *lastProgress_ >= feedbackTimeout)
-            reset();
+        // ACKs can arrive at the peak of each frame. Track continuous backlog separately.
+        if (traffic.pending <= 15ms) backlogSince_.reset();
+        else if (!backlogSince_) backlogSince_ = now;
+        const bool stalled = (queued || traffic.awaitingAck) && lastProgress_ && now - *lastProgress_ >= feedbackTimeout;
+        if (stalled || (backlogSince_ && now - *backlogSince_ >= feedbackTimeout)) reset();
 
-        if (busy) {
-            if (!busySince_) busySince_ = now;
-            if (now - *busySince_ >= 300ms) {
-                reset();
-                return current;
-            }
-        } else busySince_.reset();
-        if (queued) return current;
-        if (ack || !traffic.awaitingAck) lastProgress_ = now;
-        // Keep the original deadline and spare budget across a short, inconclusive probe.
-        if (busy || (!ack && !silent)) return current;
+        if (silent || ack) lastProgress_ = now;
+        if (!busy) busySince_.reset();
+        else if (!busySince_) busySince_ = now;
+
+        // Motion and isolated disturbances restart the wait for growth, not the restored target.
+        if (!clean || (busySince_ && now - *busySince_ >= 300ms)) {
+            nextIncrease_.reset();
+            lastAck_.reset();
+            return current;
+        }
+        if (queued || busy || (!ack && !silent)) return current;
 
         if (!nextIncrease_) nextIncrease_ = now + 3s;
         if (now >= *nextIncrease_ && targetBps_ < userCapBps) {
@@ -50,7 +53,7 @@ public:
     double targetBps() const { return targetBps_; }
 
 private:
-    std::optional<Time> nextIncrease_, lastProgress_, busySince_, lastAck_;
+    std::optional<Time> nextIncrease_, lastProgress_, backlogSince_, busySince_, lastAck_;
     Time nextRecovery_{};
     double targetBps_{};
 };
