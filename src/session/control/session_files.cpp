@@ -10,7 +10,7 @@ import :identity;
 import :file_channel;
 import :file_progress;
 import :file_stream;
-import :file_paths;
+import :file_listing;
 import :listener;
 import kivovik.shell_folder;
 import std;
@@ -23,10 +23,10 @@ bool validDrop(FileTarget target, int x, int y)
     return (target == FileTarget::directory || target == FileTarget::foreground) && x == -1 && y == -1;
 }
 }
-std::vector<FileEntry> listLocalFiles(const std::wstring& directory)
+FileListing listLocalFiles(const std::wstring& directory, bool openDesktop, bool includeLocations)
 {
     const files::Progress progress(FileOperation::list);
-    return files::list(files::Directory(QString::fromStdWString(directory)), progress);
+    return files::browse(QString::fromStdWString(directory), openDesktop, includeLocations, progress);
 }
 
 bool Session::startFiles(FileRequest request)
@@ -34,7 +34,8 @@ bool Session::startFiles(FileRequest request)
     auto& s = *impl;
     if (s.view.state != SessionState::controlling || s.reconnect || s.transfer.busy()
         || request.operation > FileOperation::download || request.limitMbps < 1 || request.limitMbps > 1000
-        || (request.openDesktop && (request.operation != FileOperation::list || !request.remoteDirectory.empty()))
+        || ((request.openDesktop || request.includeLocations) && request.operation != FileOperation::list)
+        || (request.openDesktop && !request.remoteDirectory.empty())
         || request.names.size() > 50000 || !validDrop(request.target, request.dropX, request.dropY)
         || (request.operation != FileOperation::list && request.names.empty())) return false;
     const bool direct = request.target != FileTarget::directory || request.clipboardRevision;
@@ -58,6 +59,7 @@ bool Session::startFiles(FileRequest request)
     QJsonObject message{{"type", "fileOpen"}, {"id", s.hexField(id)}, {"op", int(task.operation)},
                         {"limit", int(task.limitMbps)}, {"desktop", task.openDesktop},
                         {"receipt", task.operation == FileOperation::upload}};
+    if (task.includeLocations) message.insert("locations", true);
     if (direct) {
         message.insert("target", int(task.target));
         message.insert("x", task.dropX);
@@ -103,7 +105,9 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
             return true;
         }
         const bool desktop = operation == FileOperation::list && message.value("desktop").toBool();
-        FileRequest request{.operation = operation, .limitMbps = unsigned(limit), .openDesktop = desktop};
+        const bool locations = operation == FileOperation::list && message.value("locations").toBool();
+        FileRequest request{.operation = operation, .limitMbps = unsigned(limit), .openDesktop = desktop,
+                            .includeLocations = locations};
         std::uintptr_t destination = 0;
         if (message.contains("target")) {
             const auto target = FileTarget(message.value("target").toInt(-1));
@@ -141,7 +145,8 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
             return true;
         }
         sendControl({{"type", "filePort"}, {"id", hexField(id)}, {"port", transfer.listener.serverPort()},
-                     {"token", hexField(transfer.token)}, {"desktop", desktop}, {"receipt", transfer.uploadReceipt}});
+                     {"token", hexField(transfer.token)}, {"desktop", desktop},
+                     {"locations", locations}, {"receipt", transfer.uploadReceipt}});
         return true;
     }
     if (transfer.id != id) return true;
@@ -160,6 +165,7 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
         if (port < 1 || port > 65535 || transfer.token.isEmpty()) return false;
         // Older v21 hosts only return entries for the requested path.
         transfer.request.openDesktop = transfer.request.openDesktop && message.value("desktop").toBool();
+        transfer.request.includeLocations = transfer.request.includeLocations && message.value("locations").toBool();
         transfer.uploadReceipt = transfer.request.operation == FileOperation::upload && message.value("receipt").toBool();
         transfer.run(transport, quint16(port));
     } else return false;

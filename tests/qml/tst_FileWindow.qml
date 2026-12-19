@@ -9,9 +9,19 @@ Item {
 
     QtObject {
         id: model
+        readonly property var localLocations: ({
+            desktop: "C:/本机桌面", home: "C:/Users/Me", downloads: "E:/本机下载",
+            documents: "C:/文档", pictures: "C:/图片", drives: ["C:/", "E:/"]
+        })
+        readonly property var hostFolders: ({
+            desktop: "D:/已重定向/桌面", home: "D:/Users/Host", downloads: "D:/接收",
+            documents: "D:/资料", pictures: "D:/照片", drives: ["D:/", "F:/"]
+        })
+        property var remoteLocations: hostFolders
         property string localPath: "C:/example"
         property string remotePath: ""
-        property var local: [{name: "本地.txt", folder: false, size: "2 B"}]
+        readonly property var local: localPath ? [{name: "本地.txt", folder: false, size: "2 B"}]
+                                               : [{name: "C:/", folder: true, size: ""}]
         readonly property var remote: !remotePath ? [{name: "D:/", folder: true, size: ""}]
             : [{name: "远端.txt", folder: false, size: "4 B"}, {name: "资料", folder: true, size: ""}]
         property string requestedPath: ""
@@ -22,7 +32,7 @@ Item {
         property var sent: []
         signal externalFiles(var paths)
         signal uploaded()
-        function listLocal(path) {}
+        function listLocal(path) { localPath = path }
         function listRemote(path) {
             requestedPath = path
             busy = path !== remotePath
@@ -43,6 +53,8 @@ Item {
         property var panel
         function init() {
             model.reset()
+            model.remoteLocations = model.hostFolders
+            model.localPath = "C:/example"
             model.busy = false
             model.remotePath = "D:/已重定向/桌面"
             bridge.controlling = true
@@ -129,19 +141,116 @@ Item {
             tryCompare(panel, "incoming", [])
             compare(model.sent.length, 0)
         }
+        function selectLocation(pane, key, arrow = false) {
+            const box = findChild(pane, "pathSelector")
+            verify(!!box && box.enabled, "Location selector")
+            mouseClick(box, arrow ? box.width - 15 : 40, box.height / 2)
+            tryCompare(box.popup, "opened", true)
+            const item = findChild(box.popup.contentItem, "location-" + key)
+            verify(!!item, "Location " + key)
+            mouseClick(item)
+            tryCompare(box.popup, "visible", false)
+        }
+        function test_shortcutsUseTheirOwnPane() {
+            const local = findChild(panel.contentItem, "localPane")
+            const remote = findChild(panel.contentItem, "remotePane")
+            verify(!!local && !!remote, "Both file panes exist")
+            for (const name of ["home", "desktop", "downloads"]) {
+                selectLocation(local, name)
+                tryCompare(model, "localPath", model.localLocations[name])
+                selectLocation(remote, name, true)
+                tryCompare(model, "requestedPath", model.remoteLocations[name])
+                compare(model.localPath, model.localLocations[name])
+                model.remotePath = model.requestedPath
+                model.busy = false
+            }
+            model.busy = true
+            verify(!findChild(local, "pathSelector").enabled && !findChild(remote, "pathSelector").enabled)
+        }
+        function test_localRootAndDrives() {
+            const pane = findChild(panel.contentItem, "localPane")
+            verify(!!pane, "Local pane exists")
+            selectLocation(pane, "E")
+            tryCompare(model, "localPath", "E:/")
+            mouseClick(findChild(pane, "parentDirectory"))
+            tryCompare(model, "localPath", "")
+            verify(!panel.canDownload && !findChild(pane, "parentDirectory").enabled)
+            panel.refresh()
+            compare(model.localPath, "")
+            tryVerify(() => !!findChild(pane, "localRow0"))
+            mouseDoubleClickSequence(findChild(pane, "localRow0"), 100, 20)
+            tryCompare(model, "localPath", "C:/")
+            compare(pane.selection.length, 0)
+            verify(panel.canDownload)
+        }
+        function test_locationsFollowHostListing() {
+            const pane = findChild(panel.contentItem, "remotePane")
+            verify(!!pane, "Remote pane exists")
+            const box = findChild(pane, "pathSelector")
+            verify(!!box, "Host path")
+            model.remoteLocations = {}
+            tryCompare(box, "count", 1)
+            model.remoteLocations = { drives: ["F:/"] }
+            tryCompare(box, "count", 2)
+            compare(box.valueAt(1), "F:/")
+            model.remoteLocations = model.hostFolders
+            tryCompare(box, "count", 8)
+            selectLocation(pane, "downloads")
+            tryCompare(model, "requestedPath", "D:/接收")
+        }
+        function test_scrollToLastDrive() {
+            panel.height = panel.minimumHeight
+            tryCompare(panel, "height", panel.minimumHeight)
+            const pane = findChild(panel.contentItem, "remotePane")
+            verify(!!pane, "Remote pane")
+            const box = findChild(pane, "pathSelector")
+            verify(!!box, "Path selector")
+            model.remoteLocations = { drives: Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ", drive => drive + ":/") }
+            tryCompare(box, "count", 27)
+            mouseClick(box)
+            tryCompare(box.popup, "opened", true)
+            const list = box.popup.contentItem
+            verify(list.contentHeight > list.height)
+            verify(list.mapToItem(box, 0, 0).y >= box.height, "Drop below the current path")
+            mouseWheel(list, 60, 30, 0, -3600)
+            tryVerify(() => list.atYEnd)
+            tryCompare(list, "moving", false)
+            const drive = findChild(list, "location-Z")
+            verify(!!drive, "Last fixed disk")
+            mouseClick(drive)
+            tryCompare(model, "requestedPath", "Z:/")
+        }
+        function test_shortcutsInNarrowWindow() {
+            panel.width = panel.minimumWidth
+            panel.height = panel.minimumHeight
+            tryCompare(panel, "width", panel.minimumWidth)
+            const pane = findChild(panel.contentItem, "remotePane")
+            verify(!!pane, "Remote pane exists")
+            const box = findChild(pane, "pathSelector")
+            verify(!!box, "Remote path")
+            model.remotePath = "D:/" + "多级目录/".repeat(40) + "月报"
+            tryCompare(box, "displayText", "D:\\" + "多级目录\\".repeat(40) + "月报")
+            verify(box.mapToItem(pane, box.width, 0).x <= pane.width)
+            selectLocation(pane, "pictures", true)
+            tryCompare(model, "requestedPath", model.remoteLocations.pictures)
+            compare(box.path, model.remotePath, "Only change the displayed path after a successful listing")
+            model.busy = false
+            compare(box.currentIndex, -1, "Do not keep a failed destination selected")
+        }
         function test_desktopToDrivesAndReopen() {
             const pane = findChild(panel.contentItem, "remotePane")
             verify(!!pane, "Remote pane")
-            const drives = findChild(pane, "chooseDirectory")
-            verify(!!drives, "Drive picker")
-            compare(drives.text, "此电脑")
+            const box = findChild(pane, "pathSelector")
+            verify(!!box, "Remote path")
+            compare(box.displayText, "D:\\已重定向\\桌面")
             compare(pane.path, "D:/已重定向/桌面")
             verify(panel.canUpload && panel.canDownload)
-            mouseClick(drives)
+            selectLocation(pane, "computer")
             tryCompare(model, "requestedPath", "")
             model.remotePath = ""
             model.busy = false
-            verify(!drives.enabled && !panel.canUpload && !panel.canDownload)
+            compare(box.displayText, "此电脑")
+            verify(box.enabled && !panel.canUpload && !panel.canDownload)
             model.remotePath = "D:/资料"
             panel.close()
             tryCompare(panel, "visible", false)

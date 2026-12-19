@@ -98,11 +98,10 @@ public:
         sample = Clock::now();
     }
 
-    void directory(std::wstring path, std::vector<FileEntry> result)
+    void directory(FileListing result)
     {
         std::lock_guard lock(mutex);
-        status.remoteDirectory = std::move(path);
-        status.entries = std::make_shared<const std::vector<FileEntry>>(std::move(result));
+        status.listing = std::make_shared<const FileListing>(std::move(result));
     }
 
     void current(std::wstring name)

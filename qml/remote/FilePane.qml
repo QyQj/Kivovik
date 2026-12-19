@@ -9,7 +9,8 @@ Frame {
     required property string path
     required property var entries
     required property bool remote
-    readonly property bool showingDrives: remote && !path
+    required property var locations
+    readonly property bool showingDrives: !path
     required property bool canReceive
     required property bool busy
     property var selection: []
@@ -55,24 +56,24 @@ Frame {
             ToolButton {
                 objectName: "parentDirectory"
                 text: qsTr("上一级")
-                enabled: !pane.busy && (pane.remote ? !!pane.path : pane.path.length > 3)
+                enabled: !pane.busy && !pane.showingDrives
                 onClicked: pane.openDirectory("..")
             }
             ToolButton {
                 objectName: "chooseDirectory"
-                text: pane.remote ? qsTr("此电脑") : qsTr("选择…")
-                enabled: !pane.busy && !pane.showingDrives
-                onClicked: pane.remote ? pane.navigate("") : pane.chooseDirectory()
+                visible: !pane.remote
+                text: qsTr("选择…")
+                enabled: !pane.busy
+                onClicked: pane.chooseDirectory()
             }
         }
-        Label {
+        FileLocationBox {
             Layout.fillWidth: true
-            text: pane.showingDrives ? qsTr("此电脑 · 双击磁盘进入目录") : pane.path
-            elide: Text.ElideMiddle
-            textFormat: Text.PlainText
-            ToolTip.visible: pathHover.hovered
-            ToolTip.text: text
-            HoverHandler { id: pathHover }
+            Layout.preferredWidth: 1
+            enabled: !pane.busy
+            locations: pane.locations
+            path: pane.path
+            onNavigate: next => pane.navigate(next)
         }
         ListView {
             id: items

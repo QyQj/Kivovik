@@ -18,6 +18,7 @@ target_sources(Kivovik
         app.ixx
         clipboard_sync.ixx
         files/file_paste.cpp
+        files/file_pane_data.ixx
         display/desktop_images.ixx
         display/desktop_presentation.ixx
         display/video_worker.cpp

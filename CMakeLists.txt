@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(Kivovik VERSION 0.5.56 LANGUAGES C CXX)
+project(Kivovik VERSION 0.5.57 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_GENERATOR MATCHES "^Ninja")
     message(FATAL_ERROR "Kivovik requires Windows, MSVC and Ninja.")
@@ -151,6 +151,7 @@ qt_add_qml_module(Kivovik
         qml/remote/RemoteFileDrop.qml
         qml/remote/UploadConfirmation.qml
         qml/remote/FilePane.qml
+        qml/remote/FileLocationBox.qml
         qml/remote/SharedPathView.qml
         qml/remote/TransferRow.qml
         qml/remote/ControlMenu.qml

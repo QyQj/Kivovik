@@ -1,30 +1,27 @@
 module;
-#include <QStandardPaths>
 #include <QString>
 #include <QStringList>
-#include <QtLogging>
 
 module kivovik.session:file_exchange;
 
 import :file_stream;
 import :file_progress;
 import :file_paths;
+import :file_listing;
 import :file_sender;
 import :file_receiver;
 import kivovik.files;
 import std;
 
 namespace kivovik::files {
-std::pair<QString, std::vector<FileEntry>> desktopListing(const Progress& progress)
+QString readLocation(FileStream& stream)
 {
-    try {
-        const Directory desktop(QStandardPaths::writableLocation(QStandardPaths::DesktopLocation));
-        return {desktop.path, list(desktop, progress)};
-    } catch (const std::runtime_error& failure) {
-        progress.checkpoint();
-        qWarning("Cannot list the remote desktop, showing drives: %s", failure.what());
-        return {QString{}, fixedDrives()};
+    const auto path = stream.text();
+    if (!path.isEmpty()) {
+        check(isDriveRoot(path.left(3)), "远端目录路径无效。");
+        components(path.mid(3));
     }
+    return path;
 }
 
 void hostExchange(FileStream& stream, FileRequest request)
@@ -48,16 +45,19 @@ void hostExchange(FileStream& stream, FileRequest request)
         }
         sendFiles(stream, request, &source);
     } else {
-        std::vector<FileEntry> entries;
-        if (request.openDesktop) {
-            auto [directory, items] = desktopListing(stream.progress);
-            stream.text(directory);
-            entries = std::move(items);
-        } else {
-            entries = path.isEmpty() ? fixedDrives() : list(Directory(path), stream.progress);
+        const auto listing = browse(path, request.openDesktop, request.includeLocations, stream.progress);
+        if (request.openDesktop) stream.text(QString::fromStdWString(listing.path));
+        if (request.includeLocations) {
+            stream.text(QString::fromStdWString(listing.desktop));
+            stream.text(QString::fromStdWString(listing.home));
+            stream.text(QString::fromStdWString(listing.downloads));
+            stream.text(QString::fromStdWString(listing.documents));
+            stream.text(QString::fromStdWString(listing.pictures));
+            stream.put(listing.drives.size());
+            for (const auto& root : listing.drives) stream.text(QString::fromStdWString(root));
         }
-        stream.put(entries.size());
-        for (const auto& entry : entries) {
+        stream.put(listing.entries.size());
+        for (const auto& entry : listing.entries) {
             stream.text(QString::fromStdWString(entry.name));
             stream.put(entry.directory);
             stream.put(entry.size);
@@ -84,15 +84,25 @@ void clientExchange(FileStream& stream, const FileRequest& request)
         }
         receiveFiles(stream, destination, request.names);
     } else {
-        if (request.openDesktop) {
-            path = stream.text();
-            if (!path.isEmpty()) {
-                check(isDriveRoot(path.left(3)), "远端桌面路径无效。");
-                components(path.mid(3));
+        FileListing listing;
+        if (request.openDesktop) path = readLocation(stream);
+        listing.path = path.toStdWString();
+        if (request.includeLocations) {
+            listing.desktop = readLocation(stream).toStdWString();
+            listing.home = readLocation(stream).toStdWString();
+            listing.downloads = readLocation(stream).toStdWString();
+            listing.documents = readLocation(stream).toStdWString();
+            listing.pictures = readLocation(stream).toStdWString();
+            const auto drives = stream.number(26);
+            for (quint64 i = 0; i < drives; ++i) {
+                const auto root = stream.text();
+                check(isDriveRoot(root), "无效的快捷磁盘。");
+                listing.drives.push_back(root.toStdWString());
             }
+        } else if (request.openDesktop) {
+            listing.desktop = listing.path;
         }
         const auto count = stream.number(path.isEmpty() ? 26 : maxEntries);
-        std::vector<FileEntry> entries;
         std::size_t chars = 0;
         for (quint64 i = 0; i < count; ++i) {
             auto name = stream.text();
@@ -102,9 +112,9 @@ void clientExchange(FileStream& stream, const FileRequest& request)
             else validateName(name);
             chars += name.size();
             check(chars <= 8 * 1024 * 1024, "目录内容过多。");
-            entries.push_back({name.toStdWString(), folder, size});
+            listing.entries.push_back({name.toStdWString(), folder, size});
         }
-        stream.progress.directory(path.toStdWString(), std::move(entries));
+        stream.progress.directory(std::move(listing));
     }
 }
 }

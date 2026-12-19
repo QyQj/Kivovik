@@ -18,7 +18,7 @@ enum class AuthorizationPolicy { automatic, explicitApproval };
 enum class ListenScope { lan, loopback };
 
 // May enumerate a large directory. Call from a file worker, never from the session loop.
-std::vector<FileEntry> listLocalFiles(const std::wstring& directory);
+FileListing listLocalFiles(const std::wstring& directory, bool openDesktop = false, bool includeLocations = false);
 
 struct TrustedDevice {
     std::string id;

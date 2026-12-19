@@ -16,6 +16,7 @@ struct FileRequest {
     std::vector<std::wstring> names;
     unsigned limitMbps = 8;
     bool openDesktop = false;
+    bool includeLocations = false;
     FileTarget target = FileTarget::directory;
     int dropX = -1, dropY = -1; // Primary display, normalized to 0..65535.
     std::uint64_t clipboardRevision = 0; // Downloads use the host's current selection only.
@@ -27,6 +28,13 @@ struct FileEntry {
     std::uint64_t size = 0;
 };
 
+struct FileListing {
+    std::wstring path;
+    std::vector<FileEntry> entries;
+    std::vector<std::wstring> drives;
+    std::wstring desktop, home, downloads, documents, pictures;
+};
+
 struct FileProgress {
     FileState state = FileState::idle;
     FileOperation operation = FileOperation::list;
@@ -36,8 +44,7 @@ struct FileProgress {
     unsigned bytesPerSecond = 0;
     unsigned retained = 0;
     bool retainedKnown = false;
-    std::wstring remoteDirectory;
-    std::shared_ptr<const std::vector<FileEntry>> entries;
+    std::shared_ptr<const FileListing> listing;
     bool busy() const { return state == FileState::connecting || state == FileState::running || state == FileState::paused; }
 };
 }

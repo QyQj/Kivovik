@@ -119,6 +119,7 @@ ApplicationWindow {
                 heading: qsTr("本机")
                 path: window.files.localPath
                 entries: window.files.local
+                locations: window.files.localLocations
                 remote: false
                 canReceive: window.canDownload
                 busy: window.busy
@@ -135,6 +136,7 @@ ApplicationWindow {
                 heading: qsTr("远端")
                 path: window.files.remotePath
                 entries: window.files.remote
+                locations: window.files.remoteLocations
                 remote: true
                 canReceive: window.canUpload
                 busy: window.busy

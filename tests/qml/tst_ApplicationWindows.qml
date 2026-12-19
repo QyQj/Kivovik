@@ -93,6 +93,8 @@ Item {
             property var targetWindow: null
             property bool busy: false
             property var task: ({})
+            property var localLocations: ({})
+            property var remoteLocations: ({})
             property string localPath: ""
             property string remotePath: ""
             property string error: ""

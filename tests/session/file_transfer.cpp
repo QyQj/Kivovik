@@ -44,7 +44,7 @@ void checkFileTransfer()
     require(!host.startFiles({}), "Only the controlling endpoint can request files");
     require(host.status().directFiles && controller.status().directFiles, "Negotiate direct file transfer");
     const auto local = listLocalFiles(path("local"));
-    require(local.size() == 2 && local.front().directory && local.front().name == L"资料", "Local browsing lists ordinary directories first");
+    require(local.entries.size() == 2 && local.entries.front().directory && local.entries.front().name == L"资料", "Local browsing lists ordinary directories first");
     auto finish = [&](bool success = true, const char* input = "") {
         waitFor(controller, host, [&] { return !controller.fileProgress().busy() && !host.fileProgress().busy(); },
                 "Finish independent file TLS transfer");
@@ -58,6 +58,9 @@ void checkFileTransfer()
                                     .names = {path("local/empty")}, .openDesktop = true})
             && !controller.startFiles({.remoteDirectory = path("host"), .openDesktop = true}),
             "Only the initial empty directory listing can request the desktop");
+    require(!controller.startFiles({.operation = FileOperation::upload, .remoteDirectory = path("host"),
+                                    .names = {path("local/empty")}, .includeLocations = true}),
+            "Only listings may request shortcut paths");
     const auto desktop = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation).toStdWString();
     bool readable = false;
     try {
@@ -66,20 +69,34 @@ void checkFileTransfer()
     } catch (const std::runtime_error& error) {
         std::cout << "File TLS: desktop unavailable, checking drive fallback: " << error.what() << '\n';
     }
-    require(controller.startFiles({.openDesktop = true}), "Request the host desktop without configuring a path");
+    const auto firstLocal = listLocalFiles({}, true, true);
+    require(firstLocal.path == (readable ? desktop : std::wstring{}), "Open the local desktop or show drives");
+    require(controller.startFiles({.openDesktop = true, .includeLocations = true}), "Open the host desktop with shortcuts");
     finish();
-    const auto initial = controller.fileProgress();
-    require(initial.entries && initial.remoteDirectory == (readable ? desktop : std::wstring{}),
-            "Report the directory actually opened on the host");
-    std::cout << (readable ? "File TLS: opened the host desktop.\n" : "File TLS: opened the drive list.\n");
+    const auto initial = controller.fileProgress().listing;
+    require(initial && initial->path == firstLocal.path && initial->desktop == firstLocal.desktop,
+            "Report the desktop actually opened on the host");
+    require(initial->home == QStandardPaths::writableLocation(QStandardPaths::HomeLocation).toStdWString()
+            && initial->downloads == firstLocal.downloads && initial->documents == firstLocal.documents
+            && initial->pictures == firstLocal.pictures && initial->drives == firstLocal.drives,
+            "Receive the host's standard folders and drive roots");
+    const auto drive = root.absolutePath().left(3).toStdWString();
+    require(std::ranges::find(initial->drives, drive) != initial->drives.end(), "Offer the test volume as a shortcut");
+    require(controller.startFiles({.remoteDirectory = initial->home, .includeLocations = true}), "Use the home shortcut");
+    finish();
+    require(controller.fileProgress().listing->path == firstLocal.home, "Open the selected host folder");
+    require(controller.startFiles({.openDesktop = true}), "Request only the desktop with the original v21 response");
+    finish();
+    require(controller.fileProgress().listing->path == firstLocal.path && controller.fileProgress().listing->drives.empty(),
+            "The desktop option works independently of shortcut negotiation");
     require(controller.startFiles({}), "Return to the drive list after opening the desktop");
     finish();
-    require(controller.fileProgress().remoteDirectory.empty(), "The drive list has no transfer target");
-    const auto drives = controller.fileProgress().entries;
-    const auto drive = root.absolutePath().left(3).toStdWString();
-    require(drives && std::ranges::any_of(*drives, [&](const FileEntry& entry) {
-        return entry.directory && entry.name == drive;
-    }), "List the drive containing the test directory");
+    const auto drives = controller.fileProgress().listing;
+    const auto localDrives = listLocalFiles({}, false, true);
+    require(drives && drives->path.empty() && localDrives.path.empty(), "Drive lists have no transfer target");
+    const auto isTestDrive = [&](const FileEntry& entry) { return entry.directory && entry.name == drive; };
+    require(std::ranges::any_of(drives->entries, isTestDrive) && std::ranges::any_of(localDrives.entries, isTestDrive),
+            "List the drive containing the test directory on both sides");
     require(controller.startFiles({FileOperation::list, drive}), "Open a remote drive root");
     finish();
     require(!controller.startFiles({FileOperation::upload, {}, {}, {path("local/empty")}})
@@ -94,8 +111,8 @@ void checkFileTransfer()
     require(root.exists("host/资料/空目录"), "Empty folder survives upload");
     require(controller.startFiles({FileOperation::list, path("host")}), "List the upload destination");
     finish();
-    require(controller.fileProgress().remoteDirectory == path("host") && controller.fileProgress().entries
-            && controller.fileProgress().entries->size() == 3, "List the requested remote directory");
+    require(controller.fileProgress().listing && controller.fileProgress().listing->path == path("host")
+            && controller.fileProgress().listing->entries.size() == 3, "List the requested remote directory");
     require(controller.startFiles({FileOperation::download, path("host"), path("download"), {L"资料", L"empty"}}), "Download selected directory");
     finish();
     same("download/资料/内容.bin", data);
@@ -171,7 +188,7 @@ void checkFileTransfer()
     require(root.mkdir("other"), "Create a second remote directory");
     require(controller.startFiles({FileOperation::list, path("other")}), "Open a sibling without changing permissions");
     finish();
-    require(controller.fileProgress().entries && controller.fileProgress().entries->empty(), "List an empty sibling");
+    require(controller.fileProgress().listing && controller.fileProgress().listing->entries.empty(), "List an empty sibling");
     const auto emoji = QString::fromUtf8("🌍");
     const auto stem = QString(246, 'a') + emoji + "xyz";
     const auto longFile = stem + ".txt";
@@ -333,7 +350,7 @@ void checkFileTransfer()
         require(controller.startFiles({FileOperation::list, path("other")}), "Browse during old worker cleanup");
         finish();
         release.join();
-        require(controller.fileProgress().remoteDirectory == path("other"), "The retired worker cannot publish into a new task");
+        require(controller.fileProgress().listing->path == path("other"), "The retired worker cannot publish into a new task");
     } else {
         CloseHandle(blocked);
         std::cout << "File TLS: oplocks unavailable on this volume.\n";

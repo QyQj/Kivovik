@@ -5,7 +5,6 @@
 #include <QThreadPool>
 #include <QQuickItem>
 #include <QQuickWindow>
-#include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
 #include <QVariant>
@@ -15,15 +14,18 @@ import kivovik.app;
 import kivovik.session;
 import kivovik.shell_drop;
 import kivovik.file_window_device;
+import kivovik.file_pane_data;
 
 using namespace kivovik;
 
 class FilePanel final : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QVariantList local MEMBER local NOTIFY localChanged)
-    Q_PROPERTY(QVariantList remote MEMBER remote NOTIFY remoteChanged)
-    Q_PROPERTY(QString localPath MEMBER localPath NOTIFY localChanged)
-    Q_PROPERTY(QString remotePath MEMBER remotePath NOTIFY remoteChanged)
+    Q_PROPERTY(QVariantList local READ local NOTIFY localChanged)
+    Q_PROPERTY(QVariantList remote READ remote NOTIFY remoteChanged)
+    Q_PROPERTY(QString localPath READ localPath NOTIFY localChanged)
+    Q_PROPERTY(QString remotePath READ remotePath NOTIFY remoteChanged)
+    Q_PROPERTY(QVariantMap localLocations READ localLocations NOTIFY localChanged)
+    Q_PROPERTY(QVariantMap remoteLocations READ remoteLocations NOTIFY remoteChanged)
     Q_PROPERTY(QVariantMap task MEMBER task NOTIFY taskChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY taskChanged)
     Q_PROPERTY(bool opening MEMBER opening NOTIFY openingChanged)
@@ -55,6 +57,12 @@ public:
 
     ~FilePanel() override { localWorker.waitForDone(); }
 
+    const QVariantList& local() const { return localPane.entries; }
+    const QVariantList& remote() const { return remotePane.entries; }
+    const QString& localPath() const { return localPane.path; }
+    const QString& remotePath() const { return remotePane.path; }
+    const QVariantMap& localLocations() const { return localPane.locations; }
+    const QVariantMap& remoteLocations() const { return remotePane.locations; }
     bool busy() const { return timer.isActive() || readingLocal; }
     QString currentError() const { return error.isEmpty() ? localError : error; }
     Q_INVOKABLE QString localName(const QUrl& url) const { return url.toLocalFile(); }
@@ -123,12 +131,15 @@ public:
         timer.stop();
         noticeTimer.stop();
         directNotice.clear();
-        remotePath.clear();
-        remote.clear();
+        ++localEpoch;
+        readingLocal = false;
+        localPane = {};
+        remotePane = {};
+        localError.clear();
         request = {};
-        firstRemoteListing = true;
         task.clear();
         error.clear();
+        emit localChanged();
         emit remoteChanged();
         emit taskChanged();
     }
@@ -136,25 +147,26 @@ public:
     Q_INVOKABLE void listLocal(QString path)
     {
         if (busy()) return;
-        if (path.isEmpty()) path = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
         readingLocal = true;
         emit taskChanged();
-        localWorker.start([this, path = QDir::cleanPath(path)] {
-            QVariantList entries;
+        const bool desktop = !localPane.loaded && path.isEmpty();
+        const bool refresh = localPane.refreshLocations(path);
+        localWorker.start([this, path = path.isEmpty() ? path : QDir::cleanPath(path), desktop, refresh,
+                           locations = localPane.locations, epoch = localEpoch] {
+            FilePaneData pane;
             QString failure;
             try {
-                for (const auto& file : listLocalFiles(path.toStdWString()))
-                    entries.append(entry(QString::fromStdWString(file.name), file.directory, file.size));
+                pane = FilePaneData(listLocalFiles(path.toStdWString(), desktop, refresh), locations);
             } catch (const std::exception& e) {
                 failure = QString::fromUtf8(e.what());
             }
-            QMetaObject::invokeMethod(this, [this, path, entries = std::move(entries), failure]() mutable {
+            QMetaObject::invokeMethod(this, [this, epoch, pane = std::move(pane), failure]() mutable {
+                if (epoch != localEpoch) return;
                 readingLocal = false;
                 localError = failure;
                 if (failure.isEmpty()) {
-                    if (localPath != path) discardRetry();
-                    localPath = path;
-                    local = std::move(entries);
+                    if (localPane.path != pane.path) discardRetry();
+                    localPane = std::move(pane);
                     emit localChanged();
                 }
                 emit taskChanged();
@@ -166,16 +178,17 @@ public:
     {
         if (timer.isActive()) return;
         start({.operation = FileOperation::list, .remoteDirectory = path.toStdWString(),
-               .openDesktop = firstRemoteListing && path.isEmpty()});
+               .openDesktop = !remotePane.loaded && path.isEmpty(),
+               .includeLocations = remotePane.refreshLocations(path)});
     }
 
     Q_INVOKABLE void transfer(bool upload, const QStringList& names, int limit, bool external = false)
     {
         if (busy() || names.isEmpty()) return;
         FileRequest next{upload ? FileOperation::upload : FileOperation::download,
-                         remotePath.toStdWString(), localPath.toStdWString(), {}, unsigned(limit)};
+                         remotePath().toStdWString(), localPath().toStdWString(), {}, unsigned(limit)};
         for (const auto& name : names) {
-            const auto path = upload && !external ? QDir(localPath).filePath(name) : name;
+            const auto path = upload && !external ? QDir(localPath()).filePath(name) : name;
             next.names.push_back(path.toStdWString());
         }
         start(std::move(next));
@@ -211,10 +224,9 @@ private:
     bool opening = false;
     bool readingLocal = false;
     bool polling = false;
-    unsigned serial = 0;
-    bool firstRemoteListing = true;
-    QString localPath, remotePath, localError, error;
-    QVariantList local, remote;
+    unsigned serial = 0, localEpoch = 0;
+    FilePaneData localPane, remotePane;
+    QString localError, error;
     QVariantMap task;
     FileRequest request;
 
@@ -223,11 +235,6 @@ private:
         if (!window->isVisible() || window->visibility() == QWindow::Minimized) window->showNormal();
         window->raise();
         window->requestActivate();
-    }
-
-    static QVariantMap entry(QString name, bool folder, qint64 size)
-    {
-        return {{"name", name}, {"folder", folder}, {"size", folder ? QString{} : QLocale().formattedDataSize(size)}};
     }
 
     void discardRetry()
@@ -269,14 +276,10 @@ private:
         const bool complete = value.state == FileState::complete;
         error = QString::fromStdWString(value.error);
         if (value.operation == FileOperation::list) {
-            if (complete && value.entries) {
-                firstRemoteListing = false;
-                const auto path = QString::fromStdWString(value.remoteDirectory);
-                if (remotePath != path) discardRetry();
-                remotePath = path;
-                remote.clear();
-                for (const auto& item : *value.entries)
-                    remote.append(entry(QString::fromStdWString(item.name), item.directory, item.size));
+            if (complete && value.listing) {
+                FilePaneData pane(*value.listing, remotePane.locations);
+                if (remotePane.path != pane.path) discardRetry();
+                remotePane = std::move(pane);
                 emit remoteChanged();
             }
         } else {
@@ -300,7 +303,7 @@ private:
                     .arg(percent).arg(name) : error;
                 if (!value.busy()) noticeTimer.start(6000);
             }
-            if (complete && value.operation == FileOperation::download && !localPath.isEmpty()) listLocal(localPath);
+            if (complete && value.operation == FileOperation::download && !localPath().isEmpty()) listLocal(localPath());
             if (complete && value.operation == FileOperation::upload) emit uploaded();
         }
         emit taskChanged();
