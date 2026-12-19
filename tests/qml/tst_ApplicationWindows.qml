@@ -95,7 +95,12 @@ Item {
         signal rateWarning(real targetMbps, int limitMbps)
         signal inputReleased()
         signal toggleFullScreenRequested()
-        function observeDisplay(window, area, drag, maximize) {}
+        property Item titleLabel
+        property Item maximizeButton
+        function observeDisplay(window, area, drag, maximize) {
+            titleLabel = drag
+            maximizeButton = maximize
+        }
         function enterSurface() { resumes++ }
         function release() { releases++ }
         function disconnectSession() { disconnects++ }
@@ -162,6 +167,28 @@ Item {
             tryCompare(session, "visible", true)
             compare(notice.visible, false)
             verify(!findChild(main, "shareSystemAudio"))
+        }
+        function test_remoteTitleBar() {
+            connectAs(true)
+            const title = bridge.titleLabel
+            const maximize = bridge.maximizeButton
+            const center = findChild(remote, "controlCenterButton")
+            tryCompare(remote, "visibility", Window.Maximized)
+            tryCompare(title, "height", 40)
+            compare(maximize.height, title.height)
+
+            remote.showNormal()
+            tryCompare(remote, "visibility", Window.Windowed)
+            tryCompare(title, "height", 32)
+            compare(maximize.height, title.height)
+            compare(title.font.pixelSize, center.contentItem.children[0].font.pixelSize)
+            verify(center.height <= title.height)
+            verify(center.availableHeight >= center.implicitContentHeight)
+
+            remote.showMaximized()
+            tryCompare(title, "height", 40)
+            remote.showFullScreen()
+            tryCompare(title, "visible", false)
         }
         function test_windowTitles() {
             compare(main.title, "Kivovik · 回映")

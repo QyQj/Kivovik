@@ -12,7 +12,7 @@ ToolBar {
     readonly property alias maximizeButton: maximize
     signal controlCenterRequested(Item button)
 
-    implicitHeight: titleRow.implicitHeight + topPadding + bottomPadding
+    implicitHeight: Math.max(maximized ? 40 : 32, titleRow.implicitHeight)
     topPadding: 0
     bottomPadding: 0
     leftPadding: 0
@@ -39,7 +39,6 @@ ToolBar {
             text: bar.targetWindow.title
             textFormat: Text.PlainText
             elide: Text.ElideRight
-            font.pointSize: bar.font.pointSize * 6 / 7
             Layout.fillWidth: true
             Layout.fillHeight: true
         }
@@ -48,6 +47,9 @@ ToolBar {
             objectName: "controlCenterButton"
             text: qsTr("控制中心")
             onClicked: bar.controlCenterRequested(centerButton)
+            topPadding: bar.maximized ? 8 : 4
+            bottomPadding: topPadding
+            implicitHeight: implicitContentHeight + topPadding + bottomPadding
             Layout.rightMargin: 8
 
             contentItem: RowLayout {

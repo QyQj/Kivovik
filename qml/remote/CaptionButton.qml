@@ -9,7 +9,7 @@ ToolButton {
     readonly property bool highlightedCaption: hovered || nativeHovered || down
 
     implicitWidth: 46
-    implicitHeight: Math.max(40, implicitContentHeight + topPadding + bottomPadding)
+    implicitHeight: implicitContentHeight + topPadding + bottomPadding
     font.family: "Segoe Fluent Icons"
     ToolTip.visible: (hovered || activeFocus) && !nativeHovered
     ToolTip.text: Accessible.name

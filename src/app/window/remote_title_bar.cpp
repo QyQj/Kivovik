@@ -38,6 +38,10 @@ private:
         if (!SetWindowSubclass(handle, dispatch, 1, reinterpret_cast<DWORD_PTR>(this))) {
             handle = nullptr;
             qWarning("Cannot attach remote title bar to the Windows window.");
+        } else if (hasResizeFrame(handle)) {
+            if (!SetWindowPos(handle, nullptr, 0, 0, 0, 0,
+                              SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+                qWarning("Cannot refresh the remote window frame.");
         }
     }
 
@@ -60,11 +64,27 @@ private:
         }
     }
 
+    static bool hasResizeFrame(HWND hwnd)
+    {
+        const auto style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        return (style & WS_THICKFRAME) && !(style & (WS_MAXIMIZE | WS_MINIMIZE));
+    }
+
     static LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM hit, LPARAM position,
                                      UINT_PTR, DWORD_PTR data)
     {
         auto& bar = *reinterpret_cast<RemoteTitleBarEvents*>(data);
         switch (message) {
+        case WM_NCCALCSIZE: {
+            if (!hasResizeFrame(hwnd)) break;
+            auto& client = hit ? reinterpret_cast<NCCALCSIZE_PARAMS*>(position)->rgrc[0]
+                               : *reinterpret_cast<RECT*>(position);
+            const auto top = client.top;
+            DefSubclassProc(hwnd, message, hit, position);
+            // Keep the thin outer border, but draw the title over the top resize margin.
+            client.top = top + GetSystemMetricsForDpi(SM_CYBORDER, GetDpiForWindow(hwnd));
+            return 0;
+        }
         case WM_NCDESTROY:
             bar.detach();
             break;
@@ -96,6 +116,16 @@ private:
             POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
             if (!ScreenToClient(hwnd, &point)) break;
             if (message == WM_NCHITTEST) {
+                if (hasResizeFrame(hwnd)) {
+                    const auto edge = GetSystemMetricsForDpi(SM_CYSIZEFRAME, GetDpiForWindow(hwnd));
+                    if (point.y >= 0 && point.y < edge) {
+                        RECT client{};
+                        GetClientRect(hwnd, &client);
+                        if (point.x < edge) return HTTOPLEFT;
+                        if (point.x >= client.right - edge) return HTTOPRIGHT;
+                        return HTTOP;
+                    }
+                }
                 const auto scene = QPointF(point.x, point.y) / bar.window->devicePixelRatio();
                 if (bar.maximizeButton->contains(bar.maximizeButton->mapFromScene(scene)))
                     return HTMAXBUTTON;
