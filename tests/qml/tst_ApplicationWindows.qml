@@ -172,6 +172,18 @@ Item {
             compare(tray.active, true)
             compare(tray.sharing, !controller)
         }
+        function test_applicationVersion() {
+            const version = findChild(main, "applicationVersion")
+            verify(!!version, "Object exists")
+            const original = Qt.application.version
+            try {
+                Qt.application.version = "1.2.34"
+                tryCompare(version, "text", qsTr("v1.2.34"))
+                tryCompare(version, "visible", true)
+            } finally {
+                Qt.application.version = original
+            }
+        }
         function test_hostConnectionPage() {
             bridge.listening = true
             verify(!findChild(main, "shareSystemAudio"))

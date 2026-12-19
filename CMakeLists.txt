@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(Kivovik VERSION 0.5.39 LANGUAGES C CXX)
+project(Kivovik VERSION 0.5.46 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_GENERATOR MATCHES "^Ninja")
     message(FATAL_ERROR "Kivovik requires Windows, MSVC and Ninja.")
@@ -111,6 +111,7 @@ set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/Kivovik.rc" PROPERTY OBJECT_DEP
 qt_add_executable(Kivovik WIN32
     "${CMAKE_CURRENT_BINARY_DIR}/Kivovik.rc"
 )
+target_compile_definitions(Kivovik PRIVATE KIVOVIK_VERSION="${PROJECT_VERSION}")
 if(Qt6_VERSION VERSION_GREATER_EQUAL 6.11.1)
     set_property(TARGET Kivovik PROPERTY QT_WINDOWS_APP_PROJECT_EXECUTION_LEVEL requireAdministrator)
 else()

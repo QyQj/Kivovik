@@ -41,6 +41,7 @@ int main(int argc, char** argv)
     QFontDatabase::setApplicationFallbackFontFamilies(QChar::Script_Han, {QStringLiteral("Microsoft YaHei UI")});
     QCoreApplication::setOrganizationName(QStringLiteral("Kivovik"));
     QCoreApplication::setApplicationName(QStringLiteral("Kivovik"));
+    QCoreApplication::setApplicationVersion(QStringLiteral(KIVOVIK_VERSION));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Kivovik · 回映"));
     try {
         auto encoders = DesktopVideo::prepareEncoders(

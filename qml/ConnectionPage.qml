@@ -25,10 +25,20 @@ ScrollView {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 6
-                Label {
-                    text: qsTr("Kivovik · 回映")
-                    font.pointSize: page.font.pointSize * 2
-                    font.weight: Font.DemiBold
+                RowLayout {
+                    spacing: 10
+                    Label {
+                        Layout.alignment: Qt.AlignBaseline
+                        text: qsTr("Kivovik · 回映")
+                        font.pointSize: page.font.pointSize * 2
+                        font.weight: Font.DemiBold
+                    }
+                    Label {
+                        objectName: "applicationVersion"
+                        Layout.alignment: Qt.AlignBaseline
+                        text: qsTr("v%1").arg(Qt.application.version)
+                        opacity: 0.72
+                    }
                 }
                 Label {
                     Layout.fillWidth: true
