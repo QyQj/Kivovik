@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QScopeGuard>
 #include <QQuickStyle>
 #include <QFontDatabase>
 #include <QFont>
@@ -14,6 +15,20 @@ using kivovik::DesktopVideo;
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string_view(argv[1]) == "--probe-video-hardware") return DesktopVideo::probeHardware();
+
+    const auto instance = CreateMutexW(nullptr, FALSE, L"Global\\Kivovik.Application");
+    const auto instanceError = GetLastError();
+    if (!instance) {
+        const auto message = std::format(L"无法创建单实例锁（Windows 错误 {}）。", instanceError);
+        MessageBoxW(nullptr, message.c_str(), L"Kivovik · 回映", MB_ICONERROR);
+        return 1;
+    }
+    const auto closeInstance = qScopeGuard([instance] { CloseHandle(instance); });
+    if (instanceError == ERROR_ALREADY_EXISTS) {
+        restoreExistingInstance();
+        return 0;
+    }
+
     QGuiApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     QGuiApplication::setWindowIcon(QIcon(QStringLiteral(":/assets/Kivovik.svg")));

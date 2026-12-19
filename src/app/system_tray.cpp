@@ -10,6 +10,20 @@
 import std;
 import kivovik.app;
 
+namespace {
+constexpr wchar_t trayWindowClass[] = L"Kivovik.Tray";
+constexpr UINT restoreWindowMessage = WM_APP + 58;
+}
+
+void restoreExistingInstance()
+{
+    const auto tray = FindWindowW(trayWindowClass, nullptr);
+    if (!tray) return;
+    DWORD processId = 0;
+    if (GetWindowThreadProcessId(tray, &processId)) AllowSetForegroundWindow(processId);
+    PostMessageW(tray, restoreWindowMessage, 0, 0);
+}
+
 class SystemTray final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool available READ available NOTIFY availableChanged)
@@ -20,7 +34,7 @@ public:
         WNDCLASSW type{};
         type.hInstance = GetModuleHandleW(nullptr);
         type.lpfnWndProc = dispatch;
-        type.lpszClassName = L"Kivovik.Tray";
+        type.lpszClassName = trayWindowClass;
         if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
         icon.cbSize = sizeof(icon);
         icon.hWnd = CreateWindowExW(WS_EX_TOOLWINDOW, type.lpszClassName, L"", WS_POPUP,
@@ -139,6 +153,10 @@ private:
         if (self) {
             if (self->taskbarCreated && msg == self->taskbarCreated) self->refresh();
             if (msg == WM_ENDSESSION && w) self->quit();
+            if (msg == restoreWindowMessage) {
+                if (!self->quitting) emit self->restoreRequested();
+                return 0;
+            }
             if (msg == callback) {
                 if (l == WM_LBUTTONUP || l == NIN_KEYSELECT) emit self->restoreRequested();
                 if (l == WM_RBUTTONUP) self->menu();
