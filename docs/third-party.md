@@ -5,7 +5,7 @@
 | 组件 | 用途 | 当前构建的许可要点 |
 | --- | --- | --- |
 | [Qt 6](https://doc.qt.io/qt-6/licensing.html) | Network、QML、Quick、Quick Controls、FluentWinUI3、Dialogs、Layouts 和 SVG 等 | 已核对的 Qt 6.12.1 模块提供 GPL-3.0-only 选项。分发时按实际套件的 SPDX 清单核对库、插件和内含的第三方素材，保留相应声明。 |
-| [FFmpeg 8.1](https://ffmpeg.org/doxygen/trunk/md_LICENSE.html) | 直接链接 libavcodec、libavutil、libswscale 和 libswresample | 本项目使用的 GPL shared 构建启用了 `--enable-gpl` 和 `--enable-version3`，包括 libx264、libx265。该构建允许选择 GPL 第 3 版。动态链接不会消除 GPL 义务。 |
+| [FFmpeg 8.1](https://ffmpeg.org/doxygen/trunk/md_LICENSE.html) | 直接链接 libavcodec、libavutil、libswscale 和 libswresample。音频重采样与时钟频差补偿均使用 libswresample | 本项目使用的 GPL shared 构建启用了 `--enable-gpl` 和 `--enable-version3`，包括 libx264、libx265。该构建允许选择 GPL 第 3 版。动态链接不会消除 GPL 义务。 |
 | [Opus 1.6.1](https://github.com/xiph/opus/blob/v1.6.1/COPYING) | 系统声音低延迟编解码和丢包隐藏，静态链接 libopus | 随包保留上游 `COPYING` 的版权、许可和免责声明，构建时复制到 `licenses/Opus.txt`。 |
 | [KCP 1.7.1](https://github.com/skywind3000/kcp/blob/1.7.1/LICENSE) | 键盘与鼠标的可靠传输 | MIT。随分发物保留版权与许可声明。 |
 | [AMD AMF SDK 1.5.3](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/v1.5.3/LICENSE.txt) | AMD 硬件编码接口 | SDK 头文件使用 MIT 条款，保留相应版权与许可声明。运行时由显卡驱动提供，驱动有独立的分发条款。 |

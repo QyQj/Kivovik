@@ -29,5 +29,8 @@ struct Metrics {
     std::uint64_t sentData{}, sentParity{}, feedbackBytes{};
     double sentBps{}, sustainedBps{}, deliveredBps{};
     unsigned parity{};
+    stream::TransportTime deviceTime{};
+    std::uint64_t deviceSample{};
+    int bufferMs{}, correctionPpm{};
 };
 }

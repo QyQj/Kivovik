@@ -180,6 +180,8 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
     if (available) impl->frameNumber = number;
     if (!impl->videoSender->enqueue(std::move(packet))) return;
     impl->drsAtLowestTier = available && frame.drsAtLowestTier;
+    if (available && impl->peerAudioClock && impl->view.audioActive)
+        impl->sendAudioMark(frame, std::uint32_t(number), now);
     if (available) impl->avgFrameWireBytes = average ? 0.9 * average + 0.1 * wireBytes : wireBytes;
     impl->frameNumber = number;
     if (!available || frame.keyFrame) impl->ltrMarks = {};

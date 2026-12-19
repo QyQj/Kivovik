@@ -6,6 +6,7 @@ export import kivovik.input;
 export import kivovik.files;
 export import kivovik.video;
 export import kivovik.audio;
+export import :audio_sync;
 
 namespace kivovik::session_detail { struct Context; }
 
@@ -92,6 +93,11 @@ struct SessionStatus {
     audio::Quality audioQuality = audio::Quality::standard;
     unsigned audioParity = 0;
     std::wstring audioMessage;
+    std::shared_ptr<AudioSync> audioSync;
+    std::optional<int> audioOffsetMs;
+    int audioBufferMs{}, audioCorrectionPpm{};
+    unsigned audioWireKbps{};
+    std::uint64_t audioSettled{}, audioMissing{}, audioRecovered{}, audioPlcMs{}, audioLate{}, audioUnderruns{};
     std::uint64_t clipboardSession = 0;
     std::uint64_t clipboardRevision = 0;
     std::wstring peerName;

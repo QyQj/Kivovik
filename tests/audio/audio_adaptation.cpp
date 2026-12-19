@@ -4,6 +4,7 @@ import :packetizer;
 import :playout;
 import :report_codec;
 import :wire_stats;
+import :drift_controller;
 import kivovik.audio;
 import kivovik.transport;
 import std;
@@ -14,6 +15,25 @@ using namespace std::chrono_literals;
 void verifyAudio(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
+}
+
+void checkDrift()
+{
+    for (const int skew : {-200, 200, -1000, 1000}) {
+        DriftController clock;
+        double depth = 30., peak = 0;
+        int correction = 0;
+        for (unsigned i = 0; i < 30 * 60 * 200; ++i) {
+            const auto jitter = i % 2 ? 2.5 : -2.5;
+            correction = clock.update(depth + jitter, 30);
+            depth += (skew + correction) * 5e-6;
+            peak = std::max(peak, std::abs(depth - 30.));
+        }
+        verifyAudio(peak < (std::abs(skew) == 200 ? 4. : 5.) && std::abs(depth - 30.) < .2 && std::abs(skew + correction) <= 2,
+                    "Bound the queue under a persistent audio clock mismatch");
+        std::cout << std::format("Audio clock model 30 min: {} ppm, peak {:.2f} ms, residual {:.3f} ms.\n",
+                                 skew, peak, depth - 30.);
+    }
 }
 
 void checkReports()
@@ -83,6 +103,11 @@ void checkDecisions()
         window(2, 10);
     }
     verifyAudio(!allocation.parity, "Pure lateness alone does not enable FEC");
+    for (int i = 0; i < 2; ++i) {
+        r.late += 99;
+        window(100, 500);
+    }
+    verifyAudio(!allocation.parity, "Do not add parity for delayed batches straddling a report boundary");
     window(2, 10, false, false);
     window(2, 10, false, false);
     verifyAudio(!allocation.parity, "No increase without playout and path margin");
@@ -101,13 +126,18 @@ void checkDecisions()
     verifyAudio(allocation.parity == 0, "Withdraw redundancy before lowering quality");
 }
 
-Report lossTrace(unsigned fixedParity, bool adaptive)
+Report lossTrace(unsigned fixedParity, bool adaptive, unsigned lossPercent = 0)
 {
     // Two seconds of isolated losses, four seconds of paired losses, then
     // ten seconds without losses. Playback trails encoding by one group.
     Packetizer encoder(Quality::standard);
     Playout playout(Quality::standard, true);
     Allocation choice{Quality::standard, fixedParity};
+    std::array<bool, 3200> missing{};
+    if (lossPercent) {
+        std::ranges::fill_n(missing.begin(), 32 * lossPercent, true);
+        std::ranges::shuffle(missing, std::mt19937{42});
+    }
     Adaptation policy;
     for (unsigned group = 0; group <= 800; ++group) {
         const auto losses = group % 10 == 0 ? (group < 100 ? 1 : group < 300 ? 2 : 0) : 0;
@@ -115,7 +145,9 @@ Report lossTrace(unsigned fixedParity, bool adaptive)
             Frame frame{group * 960 + i * 240};
             frame.samples[0] = .05f;
             const bool ok = encoder.push(frame, choice.parity, [&](auto h, auto bytes) {
-                if (h.shardIndex >= losses) verifyAudio(playout.insert({h, 0, bytes}), "Deliver simulated audio");
+                const bool lost = lossPercent ? group < 800 && h.shardIndex < 4 && missing[group * 4 + h.shardIndex]
+                                              : h.shardIndex < losses;
+                if (!lost) verifyAudio(playout.insert({h, 0, bytes}), "Deliver simulated audio");
             });
             verifyAudio(ok, "Encode the deterministic loss trace");
         }
@@ -129,6 +161,7 @@ Report lossTrace(unsigned fixedParity, bool adaptive)
             report.elapsedMs = group * 20;
             report.sequence = group / 10;
             choice = policy.update(report, choice, Quality::standard, false, true);
+            if (lossPercent) continue;
             if (group == 100 || group == 550) verifyAudio(choice.parity == 1, "One repair per group");
             if (group == 200) verifyAudio(choice.parity == 2, "Two repairs after paired failures");
             if (group == 800) verifyAudio(!choice.parity, "Stable audio returns to zero parity");
@@ -140,8 +173,17 @@ Report lossTrace(unsigned fixedParity, bool adaptive)
 
 extern "C" void checkAudioAdaptation() noexcept(false)
 {
+    checkDrift();
     checkReports();
     checkDecisions();
+    for (const unsigned percent : {1u, 3u}) {
+        const auto r = lossTrace(0, true, percent);
+        verifyAudio(r.settled == 3200 && r.missing == 32 * percent
+            && r.missing == r.recovered + r.plcMs / 5 && r.recovered > 0 && !r.underruns,
+            "Account for each randomly dropped frame at its deadline");
+        std::cout << std::format("Audio random {}%: {} missing, {} restored, {} ms PLC.\n",
+                                 percent, r.missing, r.recovered, r.plcMs);
+    }
     const auto none = lossTrace(0, false);
     const auto fixed = lossTrace(1, false);
     const auto adaptive = lossTrace(0, true);

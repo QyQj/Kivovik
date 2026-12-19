@@ -13,15 +13,29 @@ using namespace std::chrono_literals;
 
 void checkSessionReconnect()
 {
-    Session controller(L"reconnect-controller");
+    audio::Devices devices;
+    devices.capture = [](std::stop_token token, const auto& consume) {
+        for (unsigned n = 0; !token.stop_requested(); ++n) {
+            consume(audio::Frame{n * 240});
+            std::this_thread::sleep_for(5ms);
+        }
+        return audio::DeviceStats{};
+    };
+    devices.render = [](std::stop_token token, const auto& supply) {
+        audio::Frame out;
+        while (!token.stop_requested() && supply(out)) std::this_thread::sleep_for(5ms);
+        return audio::DeviceStats{};
+    };
+    Session controller(L"reconnect-controller", {}, AuthorizationPolicy::automatic, devices);
     std::atomic<bool> keyHeld = false;
     Session host(L"reconnect-host", [&](InputEvent event) {
         if (event.kind == InputKind::keyDown) keyHeld = true;
         if (event.kind == InputKind::keyUp) keyHeld = false;
         return true;
-    }, AuthorizationPolicy::explicitApproval);
+    }, AuthorizationPolicy::explicitApproval, devices);
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Listen on loopback for reconnect");
+    host.setAudioSharing(true);
 
     // Hold only the TLS replies. UDP media and the controller-to-host path remain live.
     QTcpServer relay;
@@ -53,6 +67,16 @@ void checkSessionReconnect()
     host.resolveVideoSettings(true);
     waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Apply settings");
     const auto previous = controller.status().traceId;
+    controller.selectAudioQuality(audio::Quality::high);
+    controller.requestAudio(true);
+    const auto waitForAudio = [&] {
+        waitFor(controller, host, [&] {
+            return controller.status().audioActive && host.status().audioActive
+                && controller.status().audioQuality == audio::Quality::high;
+        }, "Resume authorized audio at the preferred quality");
+    };
+    waitForAudio();
+    const auto oldSync = controller.status().audioSync;
     const auto clipboard = controller.status().clipboardSession;
     controller.chooseMode(MouseMode::game);
     capture(controller, host);
@@ -62,6 +86,8 @@ void checkSessionReconnect()
     waitFor(controller, host, [&] {
         return controller.status().recovery == RecoveryStage::waiting && !keyHeld;
     }, "Wait after three seconds and release held input");
+    require(!controller.status().audioActive && controller.status().audioRequested,
+            "Suspend playback but retain the request during recovery");
     require(controller.status().recoverySeconds >= 56 && !controller.startFiles({}),
             "Preserve the original timeout budget and prevent file access while waiting");
     require(!controller.sendClipboard(clipboard, {ClipboardFormat::text, "waiting"}),
@@ -91,6 +117,8 @@ void checkSessionReconnect()
     };
     controller.confirmRecoveryFrame(previous, receive());
     require(controller.status().recovery == RecoveryStage::none, "Resume after presenting a fresh frame");
+    waitForAudio();
+    require(controller.status().audioSync != oldSync, "Replace the playback clock on resumption");
 
     hold = true;
     waitFor(controller, host, [&] { return controller.status().recovery == RecoveryStage::waiting; },
@@ -104,6 +132,7 @@ void checkSessionReconnect()
             "Retry after a refused connection");
     host.setListening(false);
     require(host.setListening(true, target, ListenScope::loopback), "Restore the original endpoint without the relay");
+    host.setAudioSharing(true);
     waitFor(controller, host, [&] {
         return controller.status().recovery == RecoveryStage::restoring && host.needsDesktopFrame();
     }, "Reconnect the pinned device without another approval");
@@ -125,7 +154,9 @@ void checkSessionReconnect()
     controller.confirmRecoveryFrame(current, received);
     require(controller.status().recovery == RecoveryStage::restoring, "Ignore frames received before the window resumed");
     waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Resume capture before submitting the new frame");
+    require(!controller.status().audioActive, "Hold sound until fresh video is presented");
     controller.confirmRecoveryFrame(current, receive());
+    waitForAudio();
     require(controller.status().clipboardSession != clipboard
             && !controller.sendClipboard(clipboard, {ClipboardFormat::text, "stale"})
             && !host.takeClipboard(), "A previous clipboard callback cannot cross a reconnect");

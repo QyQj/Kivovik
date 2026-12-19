@@ -36,6 +36,9 @@ inline constexpr unsigned maxPacketBytes = profile(Quality::high).bytes;
 struct Frame {
     std::uint64_t firstSample{};
     std::array<float, samplesPerChannel * standardFormat.channels> samples{};
+    // Local timing only. The capture and render devices belong to different clocks.
+    std::chrono::steady_clock::time_point deviceTime{};
+    int correctionPpm{};
 };
 
 struct Packet {
@@ -49,6 +52,7 @@ struct Packet {
 class FrameAssembler {
 public:
     void append(std::span<const float> stereo, const std::function<void(const Frame&)>& consume);
+    unsigned pendingSamples() const { return unsigned(used_ / standardFormat.channels); }
 
 private:
     Frame frame_;

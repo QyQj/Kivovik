@@ -89,6 +89,37 @@ void checkGroup(Quality quality, unsigned parity, unsigned losses, bool late = f
     if (late) expect(report.lateParity == parity, "Report parity arriving after a missing sample deadline");
 }
 
+void checkLiveEdge()
+{
+    // The device wakes just before a pair of packets arrives. An on-time
+    // second packet resets the consecutive PLC counter in every cycle.
+    Playout receiver(Quality::standard, true);
+    Packetizer sender(Quality::standard);
+    unsigned input = 0, output = 0;
+    const auto push = [&] {
+        expect(sender.push(Frame{input++ * 240}, 0, [&](auto h, auto payload) {
+            receiver.insert({h, 0, payload});
+        }), "Supply a pair of live packets");
+    };
+    const auto pull = [&] {
+        Frame f;
+        if (receiver.take(f) != Playout::Result::waiting)
+            expect(f.firstSample == output++ * 240, "Never replay a late frame");
+    };
+    for (unsigned i = 0; i < 8; ++i) push();
+    for (unsigned i = 0; i < 8; ++i) pull();
+    for (unsigned i = 0; i < 100; ++i) {
+        pull();
+        push();
+        push();
+        pull();
+    }
+    const auto r = receiver.report();
+    std::cout << std::format("Audio live edge: {} late, {} ms PLC, {} prefill blocks.\n", r.late, r.plcMs, r.underruns);
+    expect(r.late == 2 && r.plcMs == 10 && r.underruns == 2 && output == input - 2,
+           "Recover from alternating late/on-time packets within one device period");
+}
+
 void checkStartupOutage()
 {
     Playout receiver(Quality::standard, true);
@@ -137,6 +168,7 @@ extern "C" void checkAudioRecovery() noexcept(false)
     checkGroup(Quality::smooth, 1, 1);
     checkGroup(Quality::smooth, 1, 2);
     checkGroup(Quality::smooth, 1, 1, true);
+    checkLiveEdge();
     checkStartupOutage();
     checkGroupChangeAndWrap();
     std::cout << "Audio RS: 2+1, 4+1 and 4+2, late parity, multiple loss, group switch and wrap passed.\n";

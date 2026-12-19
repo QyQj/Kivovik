@@ -1,6 +1,7 @@
 target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES
         session.ixx
+        control/audio_sync.ixx
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES FILES
         session_state.cpp
         control/reconnect_plan.cpp
@@ -13,6 +14,7 @@ target_sources(kivovik_core
         session.cpp
         control/session_audio.cpp
         control/audio_allocation.cpp
+        control/audio_timing.cpp
         control/session_clipboard.cpp
         control/session_control.cpp
         control/session_files.cpp

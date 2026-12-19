@@ -7,6 +7,10 @@ export import :decoder;
 import std;
 
 export namespace kivovik::audio {
+struct DeviceChanged : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct DeviceStats {
     PcmFormat format;
     std::uint64_t deviceFrames{};

@@ -29,7 +29,8 @@ Allocation Adaptation::update(const Report& r, Allocation current, Quality prefe
     const auto advance = [](unsigned& n, bool yes) { n = yes ? n + 1 : 0; };
     const bool valid = count && r.underruns == from.underruns;
     const bool timely = !parity || late * 2 < parity;
-    const bool originalLate = lost && r.late - from.late >= lost;
+    // One late packet may fall into the next reporting window.
+    const bool originalLate = lost && (r.late - from.late) * 2 >= lost;
     const bool eligible = valid && !congested && canIncrease && timely && !originalLate;
     advance(pressureWindows_, congested);
     advance(lossWindows_, eligible && lost * 100 >= count);

@@ -15,6 +15,7 @@ target_sources(kivovik_core
         transport/packetizer.cpp
         transport/report_codec.cpp
         transport/wire_stats.cpp
+        transport/drift_controller.cpp
         transport/playout.cpp
     PRIVATE
         wasapi.cpp

@@ -76,6 +76,22 @@ void checkSampleRate(unsigned rate)
 void checkLocalAudio()
 {
     checkLoopbackTimeline();
+    for (const auto rate : {44'100u, 48'000u}) {
+        const auto length = [&](int ppm) {
+            Resampler converter(standardFormat, {rate, 2});
+            std::size_t count{};
+            for (unsigned i = 0; i < 2400; ++i) {
+                converter.correctClock(ppm);
+                count += converter.convert(Frame{}.samples).size();
+            }
+            count += converter.convert({}).size();
+            return std::int64_t(count / 2);
+        };
+        const auto nominal = std::int64_t(12 * rate);
+        for (int ppm : {-200, 200})
+            require(std::abs(length(ppm) - nominal - nominal * ppm / 1'000'000) <= 3,
+                    "Keep resampling correction through a compensation refresh");
+    }
     checkSampleRate(44'100);
     checkSampleRate(48'000);
     Resampler mono({48'000, 1}, standardFormat);
@@ -127,6 +143,8 @@ void checkAudioLoopback(bool throughSession)
     std::vector<Frame> captured;
     captured.reserve(600);
     DeviceStats input{};
+    unsigned timestamped{};
+    std::int64_t minAgeUs = std::numeric_limits<std::int64_t>::max(), maxAgeUs = std::numeric_limits<std::int64_t>::min();
     std::promise<void> ready;
     auto started = ready.get_future();
     std::exception_ptr failure;
@@ -137,6 +155,12 @@ void checkAudioLoopback(bool throughSession)
                 input = captureLoopback(stop, [&](const Frame& frame) {
                     require(frame.firstSample == captured.size() * 240, "Continuous loopback sample timeline");
                     require(captured.size() < 600, "Loopback exceeded three seconds");
+                    if (frame.deviceTime != std::chrono::steady_clock::time_point{}) {
+                        const auto age = (std::chrono::steady_clock::now() - frame.deviceTime) / 1us;
+                        minAgeUs = std::min<std::int64_t>(minAgeUs, age);
+                        maxAgeUs = std::max<std::int64_t>(maxAgeUs, age);
+                        ++timestamped;
+                    }
                     captured.push_back(frame);
                     if (captured.size() == 10) ready.set_value();
                 });
@@ -164,6 +188,10 @@ void checkAudioLoopback(bool throughSession)
                              output.format.sampleRate, output.format.channels, output.deviceFrames,
                              input.format.sampleRate, input.format.channels, input.deviceFrames,
                              input.silentFrames, input.firstPacketDiscontinuous, input.discontinuities, captured.size());
+    if (timestamped)
+        std::cout << std::format("WASAPI QPC: {} timed frames, age {} ... {} us.\n", timestamped, minAgeUs, maxAgeUs);
+    else
+        std::cout << "WASAPI QPC: no valid timestamps.\n";
     const auto expected = output.format.sampleRate * 7 / 10;
     require((throughSession ? output.deviceFrames >= expected : output.deviceFrames == expected) && input.deviceFrames > 0,
             "Drain the 700 ms playback and receive actual WASAPI packets");

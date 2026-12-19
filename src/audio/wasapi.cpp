@@ -20,6 +20,9 @@ using Clock = std::chrono::steady_clock;
 
 void check(HRESULT hr, const char* operation)
 {
+    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED
+        || hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+        throw DeviceChanged(operation);
     if (FAILED(hr)) throw std::runtime_error(std::format("WASAPI {} failed: {:#x}", operation, unsigned(hr)));
 }
 
@@ -50,6 +53,17 @@ WAVEFORMATEXTENSIBLE floatMixFormat(IAudioClient& client)
 class WasapiStream {
     AudioApartment apartment;
     winrt::handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    std::wstring endpointId;
+    Clock::time_point nextCheck{};
+
+    std::wstring idOf(IMMDevice& device) const
+    {
+        LPWSTR id{};
+        check(device.GetId(&id), "get endpoint id");
+        std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owner(id, CoTaskMemFree);
+        return id;
+    }
 
 public:
     ComPtr<IAudioClient> client;
@@ -59,11 +73,11 @@ public:
     explicit WasapiStream(bool loopback)
     {
         if (!event) throw std::runtime_error("Cannot create WASAPI event");
-        ComPtr<IMMDeviceEnumerator> enumerator;
         check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)),
               "create device enumerator");
         ComPtr<IMMDevice> device;
         check(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device), "get default output");
+        endpointId = idOf(*device.Get());
         check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                reinterpret_cast<void**>(client.GetAddressOf())), "activate output");
         auto mix = floatMixFormat(*client.Get());
@@ -78,10 +92,18 @@ public:
 
     void wake() const noexcept { SetEvent(event.get()); }
 
-    bool wait(DWORD timeoutMs) const
+    bool wait(DWORD timeoutMs)
     {
         const auto result = WaitForSingleObject(event.get(), timeoutMs);
         if (result == WAIT_FAILED) throw std::runtime_error("WASAPI event wait failed");
+        // Default output can move without invalidating the old endpoint.
+        const auto now = Clock::now();
+        if (now >= nextCheck) {
+            nextCheck = now + std::chrono::milliseconds(500);
+            ComPtr<IMMDevice> current;
+            check(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &current), "check default output");
+            if (idOf(*current.Get()) != endpointId) throw DeviceChanged("Default audio output changed");
+        }
         return result == WAIT_OBJECT_0;
     }
 };
@@ -125,8 +147,8 @@ DeviceStats captureLoopback(std::stop_token stop, const std::function<void(const
             BYTE* data{};
             UINT32 count{};
             DWORD flags{};
-            UINT64 position{};
-            check(reader->GetBuffer(&data, &count, &flags, &position, nullptr), "get loopback packet");
+            UINT64 position{}, qpc100ns{};
+            check(reader->GetBuffer(&data, &count, &flags, &position, &qpc100ns), "get loopback packet");
             if (!count) break;
             const auto values = std::size_t(count) * format.channels;
             const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
@@ -141,11 +163,21 @@ DeviceStats captureLoopback(std::stop_token stop, const std::function<void(const
             const auto [gap, skip] = timeline.packet(position, count, !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR));
             silence(gap);
             if (skip < count) {
-                if (silent) silence(count - skip);
-                else {
-                    const auto packet = std::span(scratch).first(values).subspan(skip * format.channels);
-                    frames.append(converter.convert(packet), consume);
-                }
+                if (silent) stats.silentFrames += count - skip;
+                const auto packet = (silent ? std::span(zeros) : std::span<const float>(scratch))
+                    .first(values).subspan(skip * format.channels);
+                // QPC is in 100 ns units. Both MSVC steady_clock and graphics
+                // capture use this epoch. Include partial PCM and resampler delay.
+                auto at = Clock::time_point{std::chrono::nanoseconds(qpc100ns * 100)}
+                    + std::chrono::nanoseconds(skip * 1'000'000'000ll / format.sampleRate)
+                    - std::chrono::nanoseconds((converter.delay(48000) + frames.pendingSamples()) * 1'000'000'000ll / 48000);
+                const bool timed = qpc100ns && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
+                frames.append(converter.convert(packet), [&](const Frame& raw) {
+                    auto frame = raw;
+                    if (timed) frame.deviceTime = at;
+                    consume(frame);
+                    at += std::chrono::milliseconds(5);
+                });
             }
             lastPacket = Clock::now();
             stats.deviceFrames += count;
@@ -171,13 +203,18 @@ DeviceStats play(std::stop_token stop, const std::function<bool(Frame&)>& supply
     while (!stop.stop_requested()) {
         UINT32 padding{};
         check(stream.client->GetCurrentPadding(&padding), "get playback padding");
+        const auto measured = Clock::now();
         const auto room = std::size_t(stream.capacity - padding) * format.channels;
         std::size_t used = 0;
         while (used < room) {
             if (pending.empty()) {
                 Frame frame;
-                if (!draining && supply(frame)) pending = converter.convert(frame.samples);
-                else {
+                const auto lead = padding + used / format.channels + converter.delay(format.sampleRate);
+                frame.deviceTime = measured + std::chrono::nanoseconds(lead * 1'000'000'000ll / format.sampleRate);
+                if (!draining && supply(frame)) {
+                    converter.correctClock(frame.correctionPpm);
+                    pending = converter.convert(frame.samples);
+                } else {
                     draining = true;
                     pending = converter.convert({});
                     if (pending.empty()) break;

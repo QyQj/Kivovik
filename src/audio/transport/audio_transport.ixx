@@ -7,7 +7,7 @@ import kivovik.audio;
 import kivovik.transport;
 
 export namespace kivovik::audio {
-enum class LinkState { opening, active, timeout, deviceError, networkError, interrupted };
+enum class LinkState { opening, active, timeout, deviceError, deviceChanged, networkError, interrupted };
 
 // Bind before the TLS exchange. Each channel starts exactly once with fresh keys.
 class Channel {
@@ -19,6 +19,7 @@ public:
     void start(bool sender, const stream::UdpPeer& peer, std::span<const std::byte> secret, Devices devices,
                Quality quality = Quality::standard, bool adaptive = false);
     void setParity(unsigned parity);
+    void setBufferTarget(int milliseconds);
     Metrics metrics() const;
     LinkState state() const;
 

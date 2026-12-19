@@ -4,6 +4,7 @@ import :playout;
 import :packetizer;
 import :report_codec;
 import :wire_stats;
+import :drift_controller;
 import kivovik.audio;
 import kivovik.transport;
 import std;
@@ -37,6 +38,7 @@ struct Channel::Impl {
     bool adaptive{};
     WireStats stats;
     std::atomic<unsigned> requestedParity{};
+    std::atomic<int> bufferTargetMs{30};
     std::array<Frame, 4> captureQueue;
     std::size_t head{}, queued{};
     std::optional<Playout> playout;
@@ -71,6 +73,7 @@ struct Channel::Impl {
                 if (sender) {
                     devices.capture(token, [&](const Frame& frame) {
                         if (token.stop_requested()) return;
+                        stats.observe(frame.deviceTime, frame.firstSample);
                         {
                             std::lock_guard lock(captureMutex);
                             if (queued == captureQueue.size()) {
@@ -83,13 +86,28 @@ struct Channel::Impl {
                         endpoint.wake();
                     });
                 } else {
+                    DriftController drift;
                     devices.render(token, [&](Frame& frame) {
                         if (token.stop_requested()) return false;
-                        playout->take(frame);
+                        const auto at = frame.deviceTime;
+                        const auto result = playout->take(frame);
+                        if (result == Playout::Result::waiting) {
+                            const auto report = playout->report();
+                            if (report.underruns) drift.rebuffer();
+                            stats.playback({}, 0, 0, 0, report);
+                        } else {
+                            const auto pending = std::chrono::duration<double, std::milli>(at - TransportClock::now()).count();
+                            const auto queued = playout->queuedSamples(frame.firstSample) / 48.;
+                            const auto depth = queued + std::clamp(pending, 0., 100.);
+                            frame.correctionPpm = at == TransportTime{} ? 0 : drift.update(depth, bufferTargetMs.load());
+                            stats.playback(at, frame.firstSample, int(std::lround(depth)), frame.correctionPpm, playout->report());
+                        }
                         return true;
                     });
                 }
                 if (!token.stop_requested()) fail(LinkState::deviceError);
+            } catch (const DeviceChanged&) {
+                fail(LinkState::deviceChanged);
             } catch (const std::exception&) {
                 fail(LinkState::deviceError);
             }
@@ -217,6 +235,11 @@ void Channel::setParity(unsigned parity)
     if (!impl_->adaptive || parity > profile(impl_->quality).maxParity)
         throw std::invalid_argument("Unsupported audio protection level");
     impl_->requestedParity = parity;
+}
+
+void Channel::setBufferTarget(int milliseconds)
+{
+    impl_->bufferTargetMs = std::clamp(milliseconds, 25, 40);
 }
 
 Metrics Channel::metrics() const { return impl_->stats.snapshot(TransportClock::now()); }

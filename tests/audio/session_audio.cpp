@@ -46,6 +46,15 @@ void checkAudioBudget()
         require(!cc.reserveWireRate(7'600'000) && cc.decision().encoderBps == video.encoderBps,
                 "Do not overcommit the encoder minimum");
         require(cc.reserveWireRate(0) && cc.decision().encoderBps == base.encoderBps, "Release the audio reservation");
+        for (const double cap : {6'000'000., 10'000'000., 15'000'000.}) {
+            congestion::EjyCc limited({.userCapBps = cap, .initialBps = cap, .minEncoderBps = 400'000, .ipv6 = ipv6});
+            const auto available = limited.decision().wireTargetBps;
+            for (auto quality : {smooth, standard, high}) {
+                const auto rate = audio::wireRate(ipv6, quality, audio::profile(quality).maxParity);
+                require(limited.reserveWireRate(rate) && limited.decision().wireTargetBps == available - rate
+                    && limited.decision().wireTargetBps + rate <= cap, "Charge all audio protection to the shared cap");
+            }
+        }
     }
 }
 
@@ -84,6 +93,19 @@ void checkAudioNetwork();
 
 void checkAudioSessions()
 {
+    AudioSync sync;
+    const auto now = std::chrono::steady_clock::now();
+    sync.mark(11, 4800, now);
+    sync.swapped(10, now);
+    require(!sync.measure(now, 4800, now), "Require the matching frame");
+    sync.swapped(11, now);
+    require(sync.measure(now, 4320, now + 5ms) == 15, "Positive skew means later audio");
+    sync.swapped(12, now + 1s);
+    sync.mark(12, 52800, now + 1s);
+    require(sync.measure(now + 1s, 52800, now + 1015ms) == 15 && sync.targetMs() == 29,
+            "Trim the buffer only on consistent video samples");
+    require(!sync.measure(now + 4s, 196800, now + 4s) && sync.targetMs() == 30,
+            "Expire stale offsets on a static desktop");
     checkAudioNetwork();
     checkAudioPackets();
     checkAudioBudget();
@@ -92,6 +114,7 @@ void checkAudioSessions()
     checkNoCapability(false);
 
     std::atomic<unsigned> opened{}, rendered{}, stopped{};
+    std::atomic<bool> changeInput{}, changeOutput{};
     std::atomic<bool> stall{}, unavailable{};
     Devices devices;
     devices.capture = [&](std::stop_token stop, const auto& consume) {
@@ -101,6 +124,8 @@ void checkAudioSessions()
         for (unsigned i = 0; i < 240; ++i)
             frame.samples[2 * i] = float(.1 * std::sin(i * std::numbers::pi / 40));
         while (!stop.stop_requested()) {
+            if (changeInput.exchange(false)) throw audio::DeviceChanged("capture");
+            frame.deviceTime = std::chrono::steady_clock::now() + 55ms;
             if (!stall) consume(frame);
             frame.firstSample += 240;
             std::this_thread::sleep_for(5ms);
@@ -109,7 +134,10 @@ void checkAudioSessions()
     };
     devices.render = [&](std::stop_token stop, const auto& supply) {
         Frame frame;
-        while (!stop.stop_requested() && supply(frame)) {
+        while (!stop.stop_requested()) {
+            if (changeOutput.exchange(false)) throw audio::DeviceChanged("render");
+            frame.deviceTime = std::chrono::steady_clock::now() + 10ms;
+            if (!supply(frame)) break;
             if (std::ranges::max(frame.samples) > .05f) ++rendered;
             std::this_thread::sleep_for(5ms);
         }
@@ -145,9 +173,12 @@ void checkAudioSessions()
     controller.requestVideoEncryption(false);
     waitFor(controller, host, [&] { return !controller.status().videoEncrypted; }, "Enable plaintext video only");
     SoftwareVideoEncoder encoder(640, 360);
-    const auto keyFrame = encoder.encode(std::vector<std::uint32_t>(640 * 360, 0xff3280c0));
+    auto keyFrame = encoder.encode(std::vector<std::uint32_t>(640 * 360, 0xff3280c0));
     require(keyFrame && keyFrame->keyFrame, "Encode a desktop frame for concurrent audio/video");
+    waitFor(controller, host, [&] { return rendered >= 16; }, "Accumulate audio before a future-dated capture stamp");
     const auto transferFrame = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        keyFrame->encodeTiming = VideoEncodeTiming{now, now, now};
         host.sendDesktopFrame(*keyFrame);
         std::optional<EncodedVideoFrame> received;
         waitFor(controller, host, [&] {
@@ -155,10 +186,16 @@ void checkAudioSessions()
             return received.has_value();
         }, "Receive desktop video independently of audio");
         require(received->bytes == keyFrame->bytes, "Preserve video payload during audio transitions");
+        if (const auto sync = controller.status().audioSync)
+            sync->swapped(std::uint32_t(received->timing.number), std::chrono::steady_clock::now());
     };
     transferFrame();
     waitAudio();
     require(opened == 1, "Video encryption changes do not restart audio");
+    waitFor(controller, host, [&] {
+        const auto& v = controller.status();
+        return v.audioOffsetMs && v.audioSettled && v.audioBufferMs && v.audioWireKbps;
+    }, "Match TLS audio time with an actually presented frame and publish playout counters");
     controller.setVideoPaused(true);
     waitStopped();
     controller.setVideoPaused(false);
@@ -195,6 +232,22 @@ void checkAudioSessions()
                 && host.status().audioQuality == quality && !host.status().audioParity,
                 "Reopen audio with fresh keys and the negotiated Opus profile");
     }
+    for (auto* changed : {&changeInput, &changeOutput}) {
+        const auto clock = controller.status().audioSync;
+        *changed = true;
+        waitFor(controller, host, [&] {
+            return controller.status().audioActive && controller.status().audioSync != clock
+                && host.status().audioActive;
+        }, "Reopen capture and playback with fresh clock state after a device change");
+        waitAudio();
+        require(!controller.status().audioOffsetMs, "Discard old presentation history on a new stream");
+        transferFrame();
+    }
+    changeOutput = true;
+    waitFor(controller, host, [&] { return !controller.status().audioActive; }, "Enter device retry");
+    host.setAudioSharing(false);
+    waitFor(controller, host, [&] { return !controller.status().audioAllowed; }, "Revoke during device retry");
+    require(!controller.status().audioRequested && !host.status().audioReservedBps, "No retry after revocation");
     controller.disconnect();
     const auto last = rendered.load();
     waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "Stop capture on disconnect");

@@ -52,6 +52,27 @@ void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emp
     sample.insert("transport", "ejystream-v2");
     sample.insert("roiEnabled", s.view.videoSettings.roiEnabled);
     sample.insert("packetLossPercent", s.view.videoPacketLossPercent ? QJsonValue(*s.view.videoPacketLossPercent) : QJsonValue());
+    if (s.view.audioActive) {
+        sample.insert("audioStream", int(s.audioSequence));
+        sample.insert("audioBitrate", int(audio::profile(s.view.audioQuality).bitrate));
+        sample.insert("audioParity", int(s.audioMetrics.parity));
+        if (s.incoming && s.audioMetrics.deviceTime != Clock::time_point{})
+            sample.insert("audioCaptureAgeUs", qint64((now - s.audioMetrics.deviceTime) / std::chrono::microseconds(1)));
+        if (s.incoming && s.lastAudioMark != Clock::time_point{})
+            sample.insert("audioMarkAgeMs", streamElapsedMs(s.lastAudioMark, now));
+        if (!s.incoming) {
+            sample.insert("audioWireKbps", int(s.view.audioWireKbps));
+            sample.insert("audioSettled", qint64(s.view.audioSettled));
+            sample.insert("audioMissing", qint64(s.view.audioMissing));
+            sample.insert("audioRecovered", qint64(s.view.audioRecovered));
+            sample.insert("audioPlcMs", qint64(s.view.audioPlcMs));
+            sample.insert("audioLate", qint64(s.view.audioLate));
+            sample.insert("audioUnderruns", qint64(s.view.audioUnderruns));
+            sample.insert("audioBufferMs", s.view.audioBufferMs);
+            sample.insert("audioCorrectionPpm", s.view.audioCorrectionPpm);
+            if (s.view.audioOffsetMs) sample.insert("audioEstimatedOffsetMs", *s.view.audioOffsetMs);
+        }
+    }
     if (s.incoming) {
         if (s.videoSender) {
             const auto stats = s.videoSender->stats();

@@ -33,6 +33,16 @@ public:
         const auto base = next_ + delta;
         if (base % groupSamples) return false;
         const auto position = base + (parity ? format_.data - 1 : h.shardIndex) * format_.samples;
+        // Repeatedly waking just before a 10 ms batch leaves every other
+        // packet late. The intervening good packets reset the usual PLC run.
+        if (adaptive_ && !parity && !buffering_ && end_ <= next_ && position + format_.samples == next_) {
+            if (lastLateEdge_ && position > *lastLateEdge_ && position - *lastLateEdge_ <= 4800) {
+                refillBlocks_ = 2;
+                lastLateEdge_.reset();
+            } else if (!lastLateEdge_ || position > *lastLateEdge_) {
+                lastLateEdge_ = position;
+            }
+        }
         if (base + groupSamples <= next_) {
             account(parity, true);
             return false;
@@ -63,7 +73,8 @@ public:
         {
             std::lock_guard lock(mutex_);
             const auto prefill = (parity_ ? 8 : 6) * samplesPerChannel;
-            if (buffering_ && end_ < next_ + prefill) {
+            if (refillBlocks_ || (buffering_ && end_ < next_ + prefill)) {
+                if (refillBlocks_) --refillBlocks_;
                 if (started_) ++counts_.underruns;
                 frame = {};
                 return Result::waiting;
@@ -110,6 +121,7 @@ public:
         if (consecutiveLosses_ >= 60 * 48) {
             consecutiveLosses_ = 0;
             buffering_ = true;
+            lastLateEdge_.reset();
             while (next_ < end_) {
                 const auto& group = groupAt(next_);
                 const auto index = next_ % groupSamples / format_.samples;
@@ -118,6 +130,12 @@ public:
             }
         }
         return last_;
+    }
+
+    unsigned queuedSamples(std::uint64_t position) const
+    {
+        std::lock_guard lock(mutex_);
+        return end_ > position ? unsigned(end_ - position) : 0;
     }
 
     Report report() const { std::lock_guard lock(mutex_); return counts_; }
@@ -145,6 +163,8 @@ private:
     std::array<RecoveryGroup, 9> groups_;
     std::uint64_t next_, end_;
     bool buffering_ = true, started_{};
+    std::optional<std::uint64_t> lastLateEdge_;
+    unsigned refillBlocks_{};
     unsigned parity_{}, consecutiveLosses_{}, missingInGroup_{};
     std::uint64_t run_{};
     Report counts_;

@@ -80,6 +80,7 @@ private:
         VideoClock::time_point submitted;
         quint64 epoch;
         std::optional<std::tuple<VideoCodec, bool, bool>> confirmChroma;
+        std::shared_ptr<AudioSync> audioSync;
     };
     struct QueuedPresent {
         DecodedVideoFrame image;
@@ -194,6 +195,8 @@ void DesktopPresentation::Impl::observeWindow(QQuickWindow* window)
             }, Qt::QueuedConnection);
         }
         session.controllerProgress().swappedFrame.store(swapped->timing.frame.number, std::memory_order_relaxed);
+        if (swapped->audioSync)
+            swapped->audioSync->swapped(std::uint32_t(swapped->timing.frame.number), VideoClock::now());
         const auto swapWaitMs = streamElapsedMs(swapped->submitted, VideoClock::now());
         if (swapWaitMs >= streamStallMs || (swapWaitMs >= streamStallMs / 2
             && swapped->timing.outputGapMs >= streamStallMs && swapped->timing.gapEvent() == "source_wait")) {
@@ -503,7 +506,7 @@ void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoCloc
         const auto confirmChroma = next.streamStart || view.videoSettingsPending
             ? std::optional{std::tuple{next.codec, next.chroma444, next.nativeHevc444}}
             : (pendingSwap ? pendingSwap->confirmChroma : std::nullopt);
-        pendingSwap.emplace(WindowSubmission{timing, now, videoEpoch, confirmChroma});
+        pendingSwap.emplace(WindowSubmission{timing, now, videoEpoch, confirmChroma, view.audioSync});
     }
     if (timing.outputGapMs >= streamStallMs || timing.decodeWorkMs >= streamStallMs
         || timing.uiWaitMs >= streamStallMs) {
@@ -662,6 +665,18 @@ void DesktopPresentation::Impl::refreshDesktopStats()
         .arg(resolution).arg(fps, 3)
         .arg(view.videoSettings.frameRate).arg(transport).arg(bitrate, 6).arg(view.videoSettings.bitrate / 1'000'000)
         .arg(budget, 6).arg(packetLoss, roundTrip, gap).arg(encode, 8).arg(decodeLabel, decode);
+    if (view.audioActive) {
+        const auto skew = view.audioOffsetMs ? QStringLiteral("%1 ms").arg(*view.audioOffsetMs) : missing;
+        stats += QStringLiteral("\n声音 Opus %1 kbps · %2+%3 · 实收 %4 kbps"
+                                "\n缺包 %5 · 恢复 %6 · PLC %7 ms"
+                                "\n迟到 %8 · 欠载 %9 · 缓冲 %10 ms"
+                                "\n音画偏差估算 %11 · 校正 %12 ppm")
+            .arg(audio::profile(view.audioQuality).bitrate / 1000)
+            .arg(audio::profile(view.audioQuality).data).arg(view.audioParity).arg(view.audioWireKbps)
+            .arg(view.audioMissing).arg(view.audioRecovered).arg(view.audioPlcMs)
+            .arg(view.audioLate).arg(view.audioUnderruns).arg(view.audioBufferMs)
+            .arg(skew).arg(view.audioCorrectionPpm);
+    }
     if (stats != videoStats) {
         videoStats = std::move(stats);
         notify(DesktopEvent::stats);

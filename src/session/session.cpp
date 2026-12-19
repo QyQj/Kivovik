@@ -52,6 +52,8 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     stopAudio(false);
     audioSequence = 0;
     audioRetries = 0;
+    deviceRetries = 0;
+    peerAudioClock = false;
     audioRetryAt = {};
     peerClipboard = false;
     sendingClipboard.reset();

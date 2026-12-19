@@ -35,6 +35,23 @@ public:
         bucket.bytes += bytes;
     }
 
+    void observe(stream::TransportTime at, std::uint64_t sample)
+    {
+        std::lock_guard lock(mutex_);
+        metrics_.deviceTime = at;
+        metrics_.deviceSample = sample;
+    }
+
+    void playback(stream::TransportTime at, std::uint64_t sample, int bufferMs, int ppm, const Report& report)
+    {
+        std::lock_guard lock(mutex_);
+        metrics_.deviceTime = at;
+        metrics_.deviceSample = sample;
+        metrics_.bufferMs = bufferMs;
+        metrics_.correctionPpm = ppm;
+        metrics_.received = report;
+    }
+
     void receivedParity(unsigned parity)
     {
         std::lock_guard lock(mutex_);

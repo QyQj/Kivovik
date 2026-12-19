@@ -62,6 +62,7 @@ void Session::requestAudio(bool enabled)
     if (enabled && (!s.view.audioAllowed || !s.view.audioSupported)) return;
     s.view.audioRequested = enabled;
     s.audioRetries = 0;
+    s.deviceRetries = 0;
     s.audioRetryAt = {};
     s.view.audioQuality = s.view.adaptiveAudio ? s.view.audioPreference : audio::Quality::standard;
     s.view.audioMessage.clear();
@@ -76,6 +77,14 @@ void session_detail::Context::stopAudio(bool notify, std::wstring message)
     audioKey.clear();
     view.audioActive = false;
     view.audioParity = 0;
+    view.audioSync.reset();
+    view.audioOffsetMs.reset();
+    view.audioBufferMs = view.audioCorrectionPpm = 0;
+    view.audioWireKbps = 0;
+    view.audioSettled = view.audioMissing = view.audioRecovered = view.audioPlcMs = 0;
+    view.audioLate = view.audioUnderruns = 0;
+    audioHealthySince = audioSampleAt = lastAudioMark = {};
+    lastAudioBytes = 0;
     audioMetrics = {};
     audioAdaptation.reset();
     view.audioMessage = std::move(message);
@@ -120,29 +129,29 @@ void session_detail::Context::updateAudio(Clock::time_point now)
     if (incoming) {
         insufficient = !adjustAudio(now);
         if (!sound) return; // A new profile needs a fresh TLS exchange.
-    } else if (view.adaptiveAudio) {
-        view.audioParity = sound->metrics().parity;
+    } else {
+        sampleAudio(now);
     }
     if (!insufficient && state == audio::LinkState::active) {
+        if (!view.audioActive) audioHealthySince = now;
+        if (now - audioHealthySince >= 3s) deviceRetries = 0;
         view.audioActive = true;
         view.audioMessage.clear();
         return;
     }
     if (!insufficient && state == audio::LinkState::opening && now < audioDeadline) return;
-    if (view.adaptiveAudio && !insufficient && (state == audio::LinkState::interrupted
+    const bool changed = state == audio::LinkState::deviceChanged;
+    if (view.adaptiveAudio && !insufficient && (changed || state == audio::LinkState::interrupted
         || (state == audio::LinkState::timeout && view.audioActive))) {
         if (incoming) {
-            sendControl({{"type", "audioRetry"}, {"id", int(audioSequence)}});
+            sendControl({{"type", "audioRetry"}, {"id", int(audioSequence)}, {"device", changed}});
             stopAudio(false);
-            return;
+        } else {
+            retryAudio(changed, true);
         }
-        if (audioRetries++ == 0) {
-            stopAudio(true, L"正在重新连接声音…");
-            audioRetryAt = now + 500ms;
-            return;
-        }
+        return;
     }
-    const bool device = state == audio::LinkState::deviceError;
+    const bool device = changed || state == audio::LinkState::deviceError;
     if (incoming) {
         sendControl({{"type", "audioUnavailable"}, {"id", int(audioSequence)},
                      {"reason", insufficient ? "budget" : device ? "device" : "udp"}});
@@ -218,19 +227,20 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
     }
 
     if (unsigned(id) != audioSequence || !sound) return;
+    if (type == "audioMark" && !incoming && view.audioSync) {
+        const auto frame = msg.value("frame").toInteger();
+        const auto sample = msg.value("sample").toInteger(-1);
+        if (frame > 0 && std::in_range<std::uint32_t>(frame) && sample >= 0)
+            view.audioSync->mark(std::uint32_t(frame), sample, Clock::now());
+        return;
+    }
     if (type == "audioRestart" && !incoming && view.adaptiveAudio && view.audioRequested) {
         const auto quality = readQuality(msg.value("profile"), true);
         if (!quality || *quality > view.audioPreference || *quality == view.audioQuality) return;
         stopAudio(false);
         view.audioQuality = *quality;
     } else if (type == "audioRetry" && !incoming && view.adaptiveAudio && view.audioRequested) {
-        if (audioRetries++ == 0) {
-            stopAudio(false, L"正在重新连接声音…");
-            audioRetryAt = Clock::now() + 500ms;
-        } else {
-            view.audioRequested = false;
-            stopAudio(false, L"音频连接不稳定，请稍后重试");
-        }
+        retryAudio(peerAudioClock && msg.value("device").toBool(), false);
     } else if (type == "audioStop") {
         stopAudio(false);
         view.audioRequested = false;
@@ -250,6 +260,7 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
             view.audioQuality = *quality;
             sound->start(false, videoRemote(quint16(port)), std::as_bytes(std::span(audioKey)), *soundDevices,
                          view.audioQuality, view.adaptiveAudio);
+            if (peerAudioClock) view.audioSync = std::make_shared<AudioSync>();
             audioKey.clear();
         } catch (const std::exception&) {
             view.audioRequested = false;
