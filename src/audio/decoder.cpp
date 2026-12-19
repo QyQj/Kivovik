@@ -20,17 +20,30 @@ struct Decoder::Impl {
 Decoder::Decoder() : impl_(std::make_unique<Impl>()) {}
 Decoder::~Decoder() = default;
 
+Frame Decoder::conceal(std::uint64_t firstSample)
+{
+    Frame frame{firstSample};
+    const int count = opus_decode_float(impl_->codec.get(), nullptr, 0, frame.samples.data(), samplesPerChannel, 0);
+    if (count != samplesPerChannel) throw std::runtime_error("Opus concealment failed");
+    return frame;
+}
+
 Frame Decoder::decode(const Packet& packet)
+{
+    Frame frame;
+    if (!tryDecode(packet, frame)) throw std::runtime_error("Invalid Opus stereo frame");
+    return frame;
+}
+
+bool Decoder::tryDecode(const Packet& packet, Frame& frame)
 {
     const auto* data = reinterpret_cast<const unsigned char*>(packet.bytes.data());
     if (opus_packet_get_nb_channels(data) != standardFormat.channels
         || opus_decoder_get_nb_samples(impl_->codec.get(), data, packetBytes) != samplesPerChannel)
-        throw std::runtime_error("Unexpected Opus channel count or duration");
-    Frame frame{packet.firstSample};
+        return false;
+    frame.firstSample = packet.firstSample;
     const auto count = opus_decode_float(impl_->codec.get(), data, packetBytes, frame.samples.data(),
                                          samplesPerChannel, 0);
-    if (count < 0) throw std::runtime_error(opus_strerror(count));
-    if (count != samplesPerChannel) throw std::runtime_error("Incomplete Opus frame");
-    return frame;
+    return count == samplesPerChannel;
 }
 }

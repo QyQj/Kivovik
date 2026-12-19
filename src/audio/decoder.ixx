@@ -9,6 +9,8 @@ public:
     Decoder();
     ~Decoder();
     Frame decode(const Packet& packet);
+    bool tryDecode(const Packet& packet, Frame& frame);
+    Frame conceal(std::uint64_t firstSample);
 
 private:
     struct Impl;

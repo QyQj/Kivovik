@@ -76,6 +76,8 @@ public:
         if (!capacity) throw std::runtime_error("Empty WASAPI buffer");
     }
 
+    void wake() const noexcept { SetEvent(event.get()); }
+
     bool wait(DWORD timeoutMs) const
     {
         const auto result = WaitForSingleObject(event.get(), timeoutMs);
@@ -88,6 +90,7 @@ public:
 DeviceStats captureLoopback(std::stop_token stop, const std::function<void(const Frame&)>& consume)
 {
     WasapiStream stream(true);
+    std::stop_callback wake(stop, [&] { stream.wake(); });
     ComPtr<IAudioCaptureClient> reader;
     check(stream.client->GetService(IID_PPV_ARGS(&reader)), "get capture service");
     const auto format = stream.format;
@@ -111,6 +114,7 @@ DeviceStats captureLoopback(std::stop_token stop, const std::function<void(const
     LoopbackTimeline timeline(format.sampleRate, stream.capacity);
     while (!stop.stop_requested()) {
         stream.wait(10);
+        if (stop.stop_requested()) break;
         UINT32 available{};
         check(reader->GetNextPacketSize(&available), "query capture packet");
         if (!available) {
@@ -155,6 +159,7 @@ DeviceStats captureLoopback(std::stop_token stop, const std::function<void(const
 DeviceStats play(std::stop_token stop, const std::function<bool(Frame&)>& supply)
 {
     WasapiStream stream(false);
+    std::stop_callback wake(stop, [&] { stream.wake(); });
     ComPtr<IAudioRenderClient> writer;
     check(stream.client->GetService(IID_PPV_ARGS(&writer)), "get playback service");
     const auto format = stream.format;
@@ -183,6 +188,7 @@ DeviceStats play(std::stop_token stop, const std::function<bool(Frame&)>& supply
             pending = pending.subspan(count);
             used += count;
         }
+        if (stop.stop_requested()) break;
         if (used) {
             const auto frames = static_cast<UINT32>(used / format.channels);
             BYTE* data{};

@@ -65,6 +65,21 @@ ControlMenu {
     EncoderMenu { bridge: root.bridge; enabled: root.settingsAvailable }
     PeripheralsMenu { bridge: root.bridge }
     ControlMenu {
+        title: qsTr("声音")
+        MenuItem {
+            text: root.bridge.audioStatus
+            enabled: false
+        }
+        MenuItem {
+            objectName: "playSystemAudio"
+            text: qsTr("播放对方的系统声音")
+            enabled: root.bridge.controlling && root.bridge.audioAllowed
+            checkable: true
+            checked: root.bridge.audioRequested
+            onTriggered: root.bridge.requestAudio(checked)
+        }
+    }
+    ControlMenu {
         title: qsTr("窗口")
         MenuItem {
             enabled: root.targetWindow.visibility !== Window.FullScreen

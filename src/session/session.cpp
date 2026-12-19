@@ -49,6 +49,8 @@ void session_detail::Context::finish(std::wstring message, bool graceful)
 void session_detail::Context::closeConnection(std::wstring message, bool graceful)
 {
     peerCanReconnect = false;
+    stopAudio(false);
+    audioSequence = 0;
     peerClipboard = false;
     sendingClipboard.reset();
     receivingClipboard.reset();
@@ -102,7 +104,11 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
         }
     }
     auto listening = view.listenEnabled;
+    const bool shared = view.audioSharing;
+    const bool requested = reconnect && view.audioRequested;
     view = {};
+    view.audioSharing = shared;
+    view.audioRequested = requested;
     view.listenEnabled = listening;
     view.message = keysNeedRelease ? L"Windows 未能释放部分远端输入。正在重试。" : std::move(message);
     remoteId.clear();
@@ -160,6 +166,7 @@ void session_detail::Context::update()
     }
     if (udpTimings) udpTimings->tick(now);
     if (!updateVideoTransport(now)) return;
+    updateAudio(now);
     if (now - lastControlWrite >= keepAliveInterval) sendControl({{"type", "ping"}});
     if (input.hasFailed()) {
         if (incoming) releaseRemoteInput(InputReleaseReason::transportFailed);
@@ -173,8 +180,12 @@ void session_detail::Context::update()
     sampleCursor(now);
 }
 
-Session::Session(std::wstring profile, Playback::Submit submit, AuthorizationPolicy policy)
-    : impl(std::make_unique<session_detail::Context>(std::move(profile), std::move(submit), policy)) {}
+Session::Session(std::wstring profile, Playback::Submit submit, AuthorizationPolicy policy,
+                 std::optional<audio::Devices> devices)
+    : impl(std::make_unique<session_detail::Context>(std::move(profile), std::move(submit), policy))
+{
+    impl->soundDevices = std::move(devices);
+}
 Session::~Session() = default;
 
 const SessionStatus& Session::status() const { return impl->view; }
@@ -204,6 +215,7 @@ bool Session::setListening(bool enabled, std::uint16_t port, ListenScope scope)
         return false;
     }
     impl->view.listenEnabled = enabled;
+    if (!enabled) setAudioSharing(false);
     if (!enabled) {
         impl->listener.close();
         if (impl->incoming && impl->transport) impl->endByUser(L"已停止接受本机控制。");

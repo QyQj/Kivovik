@@ -14,6 +14,8 @@ struct SessionKeys {
     ChannelKeyMaterial videoC2H;
     ChannelKeyMaterial inputC2H;
     ChannelKeyMaterial inputH2C;
+    ChannelKeyMaterial audioH2C;
+    ChannelKeyMaterial audioC2H;
 };
 
 // The TLS control plane supplies fresh random master key material on every open.

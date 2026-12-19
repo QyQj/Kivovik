@@ -35,6 +35,11 @@ Item {
         property bool pairing: false
         property bool authorizing: false
         property bool listening: false
+        property bool audioSharing: false
+        property bool audioAllowed: false
+        property bool audioRequested: false
+        property string audioStatus: ""
+        function setAudioSharing(value) { audioSharing = value }
         property bool busy: connected || pairing || authorizing
         property bool videoSettingsPending: false
         property string computerName: "本机"
@@ -111,6 +116,7 @@ Item {
         function init() {
             bridge.connected = false
             bridge.controlling = false
+            bridge.listening = bridge.audioSharing = false
             bridge.recoveryStage = ""
             bridge.pairing = bridge.authorizing = bridge.gameMouse = false
             bridge.disconnects = bridge.releases = bridge.resumes = 0
@@ -137,6 +143,18 @@ Item {
             tryCompare(main, "visibility", Window.Minimized)
             compare(tray.active, true)
             compare(tray.sharing, !controller)
+        }
+        function test_hostAudioSharing() {
+            const toggle = findChild(main, "shareSystemAudio")
+            verify(!!toggle, "Sharing toggle exists")
+            compare(toggle.visible, false)
+            bridge.listening = true
+            tryCompare(toggle, "visible", true)
+            compare(toggle.checked, false)
+            mouseClick(toggle)
+            tryCompare(bridge, "audioSharing", true)
+            mouseClick(toggle)
+            tryCompare(bridge, "audioSharing", false)
         }
         function test_windowTitles() {
             compare(main.title, "Kivovik · 回映")

@@ -190,6 +190,7 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
     }
     if (type == "videoPause" && incoming && desktopStarted && message.value("paused").isBool()) {
         videoPaused = message.value("paused").toBool();
+        if (videoPaused) stopAudio(false);
         if (!videoPaused) videoSender->discardForRecovery();
         return true;
     }
@@ -529,6 +530,7 @@ void Session::setVideoPaused(bool paused)
 {
     if (impl->view.state != SessionState::controlling || impl->videoPaused == paused) return;
     impl->videoPaused = paused;
+    if (paused) impl->stopAudio(true);
     if (!paused && impl->view.recovery == RecoveryStage::restoring)
         impl->reconnect->awaitFrameSince = std::chrono::steady_clock::now();
     if (!paused && impl->chromaConfirmationDeadline != std::chrono::steady_clock::time_point{})

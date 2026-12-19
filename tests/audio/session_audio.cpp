@@ -1,0 +1,218 @@
+module kivovik.tests;
+
+import std;
+import kivovik.session;
+import kivovik.audio_transport;
+import kivovik.transport;
+import kivovik.congestion;
+
+extern "C" void checkAudioPackets() noexcept(false);
+
+namespace kivovik::tests {
+namespace {
+using namespace std::chrono_literals;
+using audio::DeviceStats;
+using audio::Devices;
+using audio::Frame;
+
+void openDesktop(Session& controller, Session& host, bool share)
+{
+    const auto port = freePort();
+    require(host.setListening(true, port, ListenScope::loopback), "Listen for a local audio session");
+    require(!host.status().audioSharing, "Do not expand existing grants to audio");
+    host.setAudioSharing(share);
+    connectAndAuthorize(controller, host, port, true);
+    waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Audio tests require an active desktop");
+}
+
+void checkAudioBudget()
+{
+    static_assert(audio::wireRate(false) == 230'400 && audio::wireRate(true) == 262'400);
+    for (bool ipv6 : {false, true}) {
+        congestion::EjyCc cc({.userCapBps = 8'000'000, .initialBps = 8'000'000, .minEncoderBps = 400'000,
+                              .ipv6 = ipv6});
+        const auto base = cc.decision();
+        const auto peak = cc.burstBudget(true, 10000, 5000);
+        const auto reserve = audio::wireRate(ipv6);
+        require(cc.reserveWireRate(reserve), "Accept standard audio reservation");
+        const auto video = cc.decision();
+        require(video.currentBps == base.currentBps && video.wireTargetBps == base.wireTargetBps - reserve
+                && video.pacingBps == base.pacingBps - reserve && video.encoderBps < base.encoderBps
+                && cc.burstBudget(true, 10000, 5000).peakBps < peak.peakBps, "Reserve before overhead and bursts");
+        require(!cc.reserveWireRate(7'600'000) && cc.decision().encoderBps == video.encoderBps,
+                "Do not overcommit the encoder minimum");
+        require(cc.reserveWireRate(0) && cc.decision().encoderBps == base.encoderBps, "Release the audio reservation");
+    }
+}
+
+void checkNoCapability(bool legacyHost)
+{
+    const auto name = legacyHost ? L"old-host" : L"old-controller";
+    const std::optional devices{Devices{}};
+    Session controller(std::wstring(name) + L"-c", {}, AuthorizationPolicy::explicitApproval,
+                       legacyHost ? devices : std::nullopt);
+    Session host(std::wstring(name) + L"-h", {}, AuthorizationPolicy::explicitApproval,
+                 legacyHost ? std::nullopt : devices);
+    openDesktop(controller, host, true);
+    controller.requestAudio(true);
+    require(!controller.status().audioSupported && !host.status().audioSupported
+            && !controller.status().audioRequested && !host.status().audioReservedBps && host.needsDesktopFrame(),
+            "Missing optional capability keeps the video-only path in either direction");
+}
+
+void checkBlockedAudio()
+{
+    stream::UdpEndpoint silent({"127.0.0.1", stream::UdpReceiveMode::Nonblocking});
+    const std::array<std::byte, 64> secret{std::byte{1}};
+    std::atomic<bool> played{};
+    Devices devices;
+    devices.render = [&](auto, const auto&) { played = true; return DeviceStats{}; };
+    audio::Channel receiver("127.0.0.1");
+    receiver.start(false, {"127.0.0.1", silent.localPort()}, secret, devices);
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (receiver.state() == audio::LinkState::opening && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(10ms);
+    require(receiver.state() == audio::LinkState::timeout && !played, "No playback without authenticated UDP readiness");
+}
+}
+
+void checkAudioSessions()
+{
+    checkAudioPackets();
+    checkAudioBudget();
+    checkBlockedAudio();
+    checkNoCapability(true);
+    checkNoCapability(false);
+
+    std::atomic<unsigned> opened{}, rendered{}, stopped{};
+    std::atomic<bool> stall{}, unavailable{};
+    Devices devices;
+    devices.capture = [&](std::stop_token stop, const auto& consume) {
+        if (unavailable) throw std::runtime_error("No output device");
+        ++opened;
+        Frame frame;
+        for (unsigned i = 0; i < 240; ++i)
+            frame.samples[2 * i] = float(.1 * std::sin(i * std::numbers::pi / 40));
+        while (!stop.stop_requested()) {
+            if (!stall) consume(frame);
+            frame.firstSample += 240;
+            std::this_thread::sleep_for(5ms);
+        }
+        return DeviceStats{};
+    };
+    devices.render = [&](std::stop_token stop, const auto& supply) {
+        Frame frame;
+        while (!stop.stop_requested() && supply(frame)) {
+            if (std::ranges::max(frame.samples) > .05f) ++rendered;
+            std::this_thread::sleep_for(5ms);
+        }
+        ++stopped;
+        return DeviceStats{};
+    };
+    Session controller(L"audio-controller", {}, AuthorizationPolicy::explicitApproval, devices);
+    Session host(L"audio-host", {}, AuthorizationPolicy::explicitApproval, devices);
+    openDesktop(controller, host, false);
+    controller.requestAudio(true);
+    require(controller.status().audioSupported && !controller.status().audioAllowed
+            && !controller.status().audioRequested && !opened, "Respect denied sound permission");
+    host.setAudioSharing(true);
+    waitFor(controller, host, [&] { return controller.status().audioAllowed; }, "Grant audio on an authorized session");
+    const auto waitAudio = [&] {
+        const auto before = rendered.load();
+        waitFor(controller, host, [&] {
+            return controller.status().audioActive && host.status().audioActive && rendered >= before + 5;
+        }, "Receive decoded audio over authenticated UDP");
+        require(host.status().audioReservedBps == 230'400, "Reserve full IPv4 audio wire rate");
+    };
+    const auto waitStopped = [&] {
+        waitFor(controller, host, [&] {
+            return !controller.status().audioActive && !host.status().audioReservedBps;
+        }, "Stop both workers and release audio bandwidth");
+    };
+    controller.requestAudio(true);
+    waitAudio();
+    host.publishVideoCapabilities({.display = {1280, 720}});
+    waitFor(controller, host, [&] { return controller.status().videoCapabilities.has_value(); }, "Video capabilities");
+    controller.requestVideoEncryption(false);
+    waitFor(controller, host, [&] { return !controller.status().videoEncrypted; }, "Enable plaintext video only");
+    SoftwareVideoEncoder encoder(640, 360);
+    const auto keyFrame = encoder.encode(std::vector<std::uint32_t>(640 * 360, 0xff3280c0));
+    require(keyFrame && keyFrame->keyFrame, "Encode a desktop frame for concurrent audio/video");
+    const auto transferFrame = [&] {
+        host.sendDesktopFrame(*keyFrame);
+        std::optional<EncodedVideoFrame> received;
+        waitFor(controller, host, [&] {
+            received = controller.takeDesktopFrame();
+            return received.has_value();
+        }, "Receive desktop video independently of audio");
+        require(received->bytes == keyFrame->bytes, "Preserve video payload during audio transitions");
+    };
+    transferFrame();
+    waitAudio();
+    require(opened == 1, "Video encryption changes do not restart audio");
+    controller.setVideoPaused(true);
+    waitStopped();
+    controller.setVideoPaused(false);
+    waitAudio();
+    host.setAudioSharing(false);
+    waitStopped();
+    require(!controller.status().audioRequested && !controller.status().audioAllowed && stopped == 2,
+            "Revoke live capture without retaining playback");
+    host.setAudioSharing(true);
+    waitFor(controller, host, [&] { return controller.status().audioAllowed; }, "Restore sharing permission");
+    unavailable = true;
+    controller.requestAudio(true);
+    waitFor(controller, host, [&] { return !controller.status().audioMessage.empty(); }, "Report failed capture");
+    waitStopped();
+    unavailable = false;
+    stall = true;
+    controller.requestAudio(true);
+    waitFor(controller, host, [&] { return !controller.status().audioMessage.empty(); }, "Timeout stalled audio only");
+    waitStopped();
+    require(host.needsDesktopFrame() && controller.status().state == SessionState::controlling, "Keep video after audio failure");
+    transferFrame();
+    stall = false;
+    controller.requestAudio(true);
+    waitAudio();
+    controller.requestAudio(false);
+    waitStopped();
+    controller.requestAudio(true);
+    waitAudio();
+    controller.disconnect();
+    const auto last = rendered.load();
+    waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "Stop capture on disconnect");
+    require(!host.status().audioReservedBps && rendered == last && !controller.status().audioActive, "No residual playback");
+    std::cout << "Audio TLS/UDP sessions: opt-in, legacy capability, pause, revoke, timeout, restart and disconnect passed.\n";
+}
+
+DeviceStats playThroughSession(std::span<const Frame> frames, const std::function<void()>& monitor)
+{
+    Devices devices;
+    std::atomic<bool> complete{};
+    DeviceStats result{};
+    devices.capture = [&](std::stop_token stop, const auto& consume) {
+        const auto start = std::chrono::steady_clock::now();
+        for (unsigned n = 0; !stop.stop_requested(); ++n) {
+            std::this_thread::sleep_until(start + n * 5ms);
+            if (stop.stop_requested()) break;
+            consume(n < frames.size() ? frames[n] : Frame{n * 240});
+            if (n == frames.size() + 30) complete = true;
+        }
+        return DeviceStats{};
+    };
+    devices.render = [&](std::stop_token stop, const auto& supply) {
+        result = audio::play(stop, supply);
+        return result;
+    };
+    Session controller(L"audio-device-c", {}, AuthorizationPolicy::explicitApproval, devices);
+    Session host(L"audio-device-h", {}, AuthorizationPolicy::explicitApproval, devices);
+    openDesktop(controller, host, true);
+    require(controller.status().audioAllowed, "Share audio via the authorized offer");
+    monitor();
+    controller.requestAudio(true);
+    waitFor(controller, host, [&] { return complete && controller.status().audioActive; }, "Render received audio on WASAPI");
+    controller.requestAudio(false);
+    waitFor(controller, host, [&] { return !host.status().audioReservedBps; }, "Stop the test tone stream");
+    return result;
+}
+}

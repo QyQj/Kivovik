@@ -48,7 +48,7 @@ void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emp
     QJsonObject sample{{"event", "sample"}, {"frame", s.frameNumber}, {"frameAgeMs", streamElapsedMs(s.lastFrame, now)},
         {"loopGapMs", sessionLoopGapMs}, {"pendingSendMs", s.videoSender ? s.videoSender->pendingMs() : 0.0},
         {"encrypted", s.view.videoEncrypted}, {"fpsLimit", s.view.videoSettings.frameRate},
-        {"bitrateLimit", static_cast<qint64>(s.view.videoSettings.bitrate)}, {"codec", std::to_underlying(s.view.videoSettings.codec)}};
+        {"bitrateLimit", static_cast<qint64>(s.view.videoSettings.bitrate - s.view.audioReservedBps)}, {"codec", std::to_underlying(s.view.videoSettings.codec)}};
     sample.insert("transport", "ejystream-v2");
     sample.insert("roiEnabled", s.view.videoSettings.roiEnabled);
     sample.insert("packetLossPercent", s.view.videoPacketLossPercent ? QJsonValue(*s.view.videoPacketLossPercent) : QJsonValue());
@@ -78,7 +78,8 @@ void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emp
             sample.insert("pacingBps", qint64(rate.pacingBps));
             sample.insert("wireTargetBps", qint64(rate.wireTargetBps));
             sample.insert("encoderBudgetBps", qint64(rate.encoderBps));
-            sample.insert("sustainablePacingBps", qint64(rate.currentBps));
+            sample.insert("audioReservedBps", qint64(s.view.audioReservedBps));
+            sample.insert("sustainablePacingBps", qint64(rate.currentBps) - s.view.audioReservedBps);
             sample.insert("sentWireBps", qint64(s.sentBps));
             sample.insert("targetBitrate", qint64(rate.encoderBps));
             sample.insert("congestionState", std::to_underlying(rate.state));

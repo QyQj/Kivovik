@@ -344,6 +344,11 @@ int main(int argc, char** argv)
     try {
         require(QString::fromStdWString(streamLogDirectory()) == QCoreApplication::applicationDirPath() + "/logs",
                 "Open diagnostics in the executable's logs directory");
+        if (argc == 2 && app.arguments().contains("--audio-session")) {
+            checkAudioSessions();
+            checkAudioLoopback(true);
+            return 0;
+        }
         checkSettings();
         checkLocalAudio();
         checkGameMouseMotion();
@@ -406,6 +411,7 @@ int main(int argc, char** argv)
             return 0;
         }
         checkRateGuidance();
+        checkAudioSessions();
         checkSessionReconnect();
         checkClipboard();
         checkFileTransfer();

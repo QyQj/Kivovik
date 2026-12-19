@@ -18,7 +18,9 @@ using namespace std::chrono_literals;
 
 void checkSettings();
 void checkLocalAudio();
-void checkAudioLoopback();
+void checkAudioLoopback(bool throughSession = false);
+void checkAudioSessions();
+audio::DeviceStats playThroughSession(std::span<const audio::Frame> frames, const std::function<void()>& monitor);
 void checkInputLanes();
 void checkGameMouseMotion();
 void checkPresentationQueue();

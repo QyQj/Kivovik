@@ -10,6 +10,7 @@ import kivovik.session;
 import kivovik.congestion;
 import kivovik.transport;
 import kivovik.stream_transport;
+import kivovik.audio_transport;
 import :identity;
 import :reconnect_plan;
 import :listener;
@@ -40,6 +41,11 @@ struct Context : QObject {
     std::string localId;
     Listener listener;
     files::Channel transfer;
+    std::optional<audio::Devices> soundDevices;
+    std::optional<audio::Channel> sound;
+    unsigned audioSequence{};
+    QByteArray audioKey;
+    Clock::time_point audioDeadline{};
     bool peerClipboard = false;
     std::uint64_t nextClipboardSession = 1;
     std::optional<ClipboardContent> sendingClipboard;
@@ -145,6 +151,9 @@ struct Context : QObject {
         return view.state == SessionState::hosting && desktopStarted && videoReady && !videoPaused && videoSender;
     }
 
+    void audioControl(const QString& type, const QJsonObject& message);
+    void updateAudio(Clock::time_point now);
+    void stopAudio(bool notify, std::wstring message = {});
     bool fileControl(const QString& type, const QJsonObject& message);
     void updateFiles(Clock::time_point now);
     bool persist();

@@ -10,6 +10,7 @@ using namespace std::chrono_literals;
 
 struct EjyCc::Impl {
     Config config;
+    double reservedBps{};
     BandwidthSampler sampler;
     IdleBudget idleBudget;
     TrendlineDetector trendline;
@@ -543,7 +544,7 @@ struct EjyCc::Impl {
         if (pauseOnDip) underfilledSince = now;
     }
 
-    double pacingBps() const
+    double totalPacingBps() const
     {
         switch (state) {
         case State::Startup: return 1.25 * current;
@@ -552,6 +553,11 @@ struct EjyCc::Impl {
         case State::Cruise: return current;
         }
         return current;
+    }
+
+    double pacingBps() const
+    {
+        return reservedBps ? std::max(minimumRate(), totalPacingBps() - reservedBps) : totalPacingBps();
     }
 
     double alphaPayback() const
@@ -563,13 +569,23 @@ struct EjyCc::Impl {
 
     double wireTarget() const
     {
+        return reservedBps ? std::max(minimumRate(), totalWireTarget() - reservedBps) : totalWireTarget();
+    }
+
+    double totalWireTarget() const
+    {
         if (state == State::Drain) return 0.80 * current;
         return std::max(state == State::Probe ? probeRate : current, idleBudget.targetBps());
     }
     double encoderBps() const
     {
+        return std::max(minimumRate(), wireTarget() * payloadFraction() * alphaPayback());
+    }
+
+    double payloadFraction() const
+    {
         const auto overhead = (config.ipv6 ? 84.0 : 64.0) / config.pathMtu + fec / (10.0 + fec);
-        return std::max(minimumRate(), wireTarget() * (1 - overhead) * alphaPayback());
+        return 1 - overhead;
     }
 };
 
@@ -650,6 +666,15 @@ void EjyCc::setPathMtu(unsigned pathMtu)
     impl_->config.pathMtu = pathMtu;
 }
 
+bool EjyCc::reserveWireRate(unsigned bitsPerSecond)
+{
+    auto& d = *impl_;
+    const auto available = std::min({d.current, d.totalPacingBps(), d.totalWireTarget()});
+    if (bitsPerSecond && (available - bitsPerSecond) * d.payloadFraction() < d.minimumRate()) return false;
+    d.reservedBps = bitsPerSecond;
+    return true;
+}
+
 RateDecision EjyCc::decision() const
 {
     const auto& d = *impl_;
@@ -662,16 +687,17 @@ RateDecision EjyCc::decision() const
 BurstBudget EjyCc::burstBudget(bool idr, std::size_t frameWireBytes, double avgFrameWireBytes) const
 {
     const auto& d = *impl_;
-    if (d.state == State::Probe) return {0, d.probeRate};
-    if (d.policerActive()) return {0, 1.05 * d.current};
+    const auto current = std::max(d.minimumRate(), d.current - d.reservedBps);
+    if (d.state == State::Probe) return {0, d.pacingBps()};
+    if (d.policerActive()) return {0, 1.05 * current};
     if (d.state == State::Drain || d.sampler.queueDelay() >= 8ms
         || (!idr && frameWireBytes <= 1.5 * avgFrameWireBytes)) return {0, d.pacingBps()};
 
-    const auto cap = std::clamp(d.current * 0.040 / 8, 96.0 * 1024, 384.0 * 1024);
+    const auto cap = std::clamp(current * 0.040 / 8, 96.0 * 1024, 384.0 * 1024);
     const auto minRtt = d.sampler.minRtt();
     const auto peak = d.burstCeiling > 0
-        ? std::min(2.5 * d.current, 1.35 * std::max(d.current, d.burstCeiling))
-        : (minRtt > 0us && minRtt < 3ms ? 5.0 : 2.5) * d.current;
+        ? std::min(2.5 * current, 1.35 * std::max(current, d.burstCeiling - d.reservedBps))
+        : (minRtt > 0us && minRtt < 3ms ? 5.0 : 2.5) * current;
     return {static_cast<std::size_t>(cap), std::min(peak, 250'000'000.0)};
 }
 

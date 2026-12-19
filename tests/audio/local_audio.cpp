@@ -105,7 +105,7 @@ void checkLocalAudio()
     require(rejected, "Reject non-stereo or wrong-duration Opus packets");
 }
 
-void checkAudioLoopback()
+void checkAudioLoopback(bool throughSession)
 {
     // Render only synthetic audio. Never feed captured system audio back to the endpoint.
     Encoder encoder;
@@ -130,23 +130,27 @@ void checkAudioLoopback()
     std::promise<void> ready;
     auto started = ready.get_future();
     std::exception_ptr failure;
-    std::jthread worker([&](std::stop_token stop) {
-        try {
-            input = captureLoopback(stop, [&](const Frame& frame) {
-                require(frame.firstSample == captured.size() * 240, "Continuous loopback sample timeline");
-                require(captured.size() < 600, "Loopback exceeded three seconds");
-                captured.push_back(frame);
-                if (captured.size() == 10) ready.set_value();
-            });
-        } catch (...) {
-            failure = std::current_exception();
-            if (captured.size() < 10) ready.set_exception(failure);
-        }
-    });
-    require(started.wait_for(2s) == std::future_status::ready, "Timed out starting WASAPI loopback");
-    started.get();
+    std::jthread worker;
+    const auto monitor = [&] {
+        worker = std::jthread([&](std::stop_token stop) {
+            try {
+                input = captureLoopback(stop, [&](const Frame& frame) {
+                    require(frame.firstSample == captured.size() * 240, "Continuous loopback sample timeline");
+                    require(captured.size() < 600, "Loopback exceeded three seconds");
+                    captured.push_back(frame);
+                    if (captured.size() == 10) ready.set_value();
+                });
+            } catch (...) {
+                failure = std::current_exception();
+                if (captured.size() < 10) ready.set_exception(failure);
+            }
+        });
+        require(started.wait_for(2s) == std::future_status::ready, "Timed out starting WASAPI loopback");
+        started.get();
+    };
+    if (!throughSession) monitor();
     std::size_t next{};
-    const auto output = play({}, [&](Frame& frame) {
+    const auto output = throughSession ? playThroughSession(playback, monitor) : play({}, [&](Frame& frame) {
         if (next == playback.size()) return false;
         frame = playback[next++];
         return true;
@@ -160,7 +164,8 @@ void checkAudioLoopback()
                              output.format.sampleRate, output.format.channels, output.deviceFrames,
                              input.format.sampleRate, input.format.channels, input.deviceFrames,
                              input.silentFrames, input.firstPacketDiscontinuous, input.discontinuities, captured.size());
-    require(output.deviceFrames == output.format.sampleRate * 7 / 10 && input.deviceFrames > 0,
+    const auto expected = output.format.sampleRate * 7 / 10;
+    require((throughSession ? output.deviceFrames >= expected : output.deviceFrames == expected) && input.deviceFrames > 0,
             "Drain the 700 ms playback and receive actual WASAPI packets");
 
     Encoder captureEncoder;

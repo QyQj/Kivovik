@@ -24,6 +24,7 @@ void session_detail::Context::endByUser(std::wstring message)
 void session_detail::Context::startRecovery()
 {
     if (reconnect) return;
+    stopAudio(true);
     reconnect.emplace(remoteId.toStdString(), view.peerName, view.traceId, view.videoSettings,
                       requestedMode, lastControlRead, lastControlRead + 2 * controlTimeout);
     view.recovery = RecoveryStage::waiting;
@@ -61,6 +62,7 @@ void session_detail::Context::updateRecovery(Clock::time_point now)
 {
     const auto silence = now - lastControlRead;
     if (incoming) {
+        stopAudio(true);
         if (silence >= 2 * controlTimeout) finish(L"会话连接超时。");
         else if (remoteCaptured) releaseRemoteInput(InputReleaseReason::transportFailed);
         return;

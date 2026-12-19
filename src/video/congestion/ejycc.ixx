@@ -100,6 +100,8 @@ public:
     void tick(Time now, const Traffic& traffic);
     void updateConfig(double userCapBps, unsigned targetFps, Time now);
     void setPathMtu(unsigned pathMtu);
+    // Reserve wire capacity before video packet overhead, FEC and burst payback.
+    bool reserveWireRate(unsigned bitsPerSecond);
     [[nodiscard]] RateDecision decision() const;
 
     [[nodiscard]] BurstBudget burstBudget(bool idr, std::size_t frameWireBytes,

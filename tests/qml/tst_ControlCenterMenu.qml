@@ -13,6 +13,10 @@ Item {
     QtObject {
         id: testBridge
         property bool controlling: true
+        property bool audioAllowed: false
+        property bool audioRequested: false
+        property string audioStatus: "标准音质 · 128 kbps"
+        function requestAudio(value) { audioRequested = value }
         property bool videoSettingsPending: false
         property string videoSettingsNotice: ""
         property int shortcutMode: 0
@@ -39,6 +43,8 @@ Item {
         function init() {
             root.clicks = 0
             testBridge.releases = 0
+            testBridge.audioAllowed = false
+            testBridge.audioRequested = false
             testBridge.shortcutMode = 0
             testBridge.requests = []
             testBridge.gameMouseSpeedPercent = 100
@@ -73,6 +79,22 @@ Item {
             verify(!menu.containsOverlayPoint(point), "Click inside the window and outside all menus")
             mouseClick(root, point.x, point.y)
             tryCompare(menu, "chainVisible", false)
+        }
+        function test_audioPermissionAndPlayback() {
+            const menu = openMenu()
+            const sound = menu.menuAt(6)
+            verify(!!sound, "Sound menu exists")
+            mouseClick(menu.itemAt(6))
+            tryCompare(sound, "opened", true)
+            const toggle = sound.itemAt(1)
+            verify(!!toggle, "Playback toggle exists")
+            compare(toggle.enabled, false)
+            testBridge.audioAllowed = true
+            tryCompare(toggle, "enabled", true)
+            mouseClick(toggle)
+            tryCompare(testBridge, "audioRequested", true)
+            testBridge.audioRequested = false
+            tryCompare(toggle, "checked", false)
         }
         function test_codecAndEncoderPreference_data() {
             return [{tag: "HEVC", label: "H.265 (HEVC)", codec: 1},

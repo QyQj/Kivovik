@@ -122,6 +122,7 @@ void session_detail::Context::encrypted()
     QJsonObject hello{{"type", "hello"}, {"version", streamSessionVersion},
                       {"name", QString::fromStdWString(localName)}, {"canReconnect", true}, {"clipboard", 1},
                       {"commit", hexField(commitment(localFingerprint, localSecret))}};
+    if (soundDevices) hello.insert("systemAudio", 1);
     if (reconnect) hello.insert("resume", QString::fromStdString(reconnect->trace));
     sendControl(std::move(hello));
 }
@@ -242,6 +243,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
             return false;
         peerCanReconnect = message.value("canReconnect").toBool();
         peerClipboard = message.value("clipboard").toInt() == 1;
+        view.audioSupported = soundDevices && message.value("systemAudio").toInt() == 1;
         if (incoming && message.contains("resume")) {
             const auto resume = message.value("resume").toString().toStdString();
             if (resume.empty() || resume == stoppedTrace || !store.value(peerGroup() + desktopPermission).toBool()
@@ -281,6 +283,8 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         return true;
     }
     if (type == "offer" && !incoming && phase == Phase::offer) {
+        view.audioAllowed = view.audioSupported && message.value("audioAllowed").toBool();
+        if (!view.audioAllowed) view.audioRequested = false;
         phase = Phase::input;
         transport->setReadBufferSize(maxCursorDimension * maxCursorDimension * 4 + cursorHeaderBytes + maxMessageBytes);
         startActiveSession();
@@ -288,6 +292,10 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         return true;
     }
     if (type == "input" && phase == Phase::input) return handleInputControl(message);
+    if (phase == Phase::input && type.startsWith("audio")) {
+        if (view.audioSupported) audioControl(type, message);
+        return true;
+    }
     if (phase == Phase::input && type.startsWith("file")) return fileControl(type, message);
     return handleVideoControl(type, message);
 }
@@ -345,7 +353,9 @@ void session_detail::Context::authorize(bool allow)
         deny(L"无法保存本机授予的权限。");
         return;
     }
-    sendControl({{"type", "offer"}});
+    QJsonObject offer{{"type", "offer"}};
+    if (view.audioSupported) offer.insert("audioAllowed", view.audioSharing);
+    sendControl(std::move(offer));
     phase = Phase::input;
     lastControlRead = Clock::now();
     startActiveSession();

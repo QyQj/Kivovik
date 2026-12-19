@@ -91,6 +91,8 @@ SessionKeys deriveSessionKeys(std::span<const std::byte> masterKey)
     expand("ejyrdp-v2-video-c2h", keys.videoC2H);
     expand("ejyrdp-v2-input-c2h", keys.inputC2H);
     expand("ejyrdp-v2-input-h2c", keys.inputH2C);
+    expand("ejyrdp-v2-audio-h2c", keys.audioH2C);
+    expand("ejyrdp-v2-audio-c2h", keys.audioC2H);
     return keys;
 }
 

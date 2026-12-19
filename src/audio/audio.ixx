@@ -19,4 +19,10 @@ struct DeviceStats {
 // returns. Playback requests the next frame without blocking, false drains it.
 DeviceStats captureLoopback(std::stop_token stop, const std::function<void(const Frame&)>& consume);
 DeviceStats play(std::stop_token stop, const std::function<bool(Frame&)>& supply);
+
+// Each callback owns its device until cancellation on its dedicated worker.
+struct Devices {
+    std::function<decltype(captureLoopback)> capture = captureLoopback;
+    std::function<decltype(play)> render = play;
+};
 }

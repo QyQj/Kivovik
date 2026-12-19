@@ -244,8 +244,9 @@ unsigned Session::captureBitrate(const VideoSettings& settings) const
 {
     if (impl->congestionControl && impl->congestionConfig.userCapBps == settings.bitrate)
         return static_cast<unsigned>(impl->congestionControl->decision().encoderBps);
-    const congestion::EjyCc initial({.userCapBps = double(settings.bitrate), .initialBps = 12'000'000,
+    congestion::EjyCc initial({.userCapBps = double(settings.bitrate), .initialBps = 12'000'000,
         .minEncoderBps = double(minEncoderBitrate), .targetFps = static_cast<unsigned>(settings.frameRate)});
+    initial.reserveWireRate(impl->view.audioReservedBps);
     return static_cast<unsigned>(initial.decision().encoderBps);
 }
 

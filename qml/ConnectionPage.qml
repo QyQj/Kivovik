@@ -49,6 +49,32 @@ ScrollView {
             }
         }
 
+        RowLayout {
+            Layout.fillWidth: true
+            visible: page.bridge.listening
+            spacing: 16
+            ColumnLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("允许已获远控权限的设备收听默认输出的所有声音，包括通话和通知。关闭被控或退出后失效。")
+                    wrapMode: Text.Wrap
+                }
+                Label {
+                    Layout.fillWidth: true
+                    visible: page.bridge.connected && !page.bridge.controlling && text.length > 0
+                    text: page.bridge.audioStatus
+                    wrapMode: Text.Wrap
+                }
+            }
+            Switch {
+                objectName: "shareSystemAudio"
+                text: qsTr("共享系统声音")
+                checked: page.bridge.audioSharing
+                onToggled: page.bridge.setAudioSharing(checked)
+            }
+        }
+
         Button {
             Layout.alignment: Qt.AlignRight
             visible: !page.tray.available

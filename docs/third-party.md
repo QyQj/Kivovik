@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | [Qt 6](https://doc.qt.io/qt-6/licensing.html) | Network、QML、Quick、Quick Controls、FluentWinUI3、Dialogs、Layouts 和 SVG 等 | 已核对的 Qt 6.12.1 模块提供 GPL-3.0-only 选项。分发时按实际套件的 SPDX 清单核对库、插件和内含的第三方素材，保留相应声明。 |
 | [FFmpeg 8.1](https://ffmpeg.org/doxygen/trunk/md_LICENSE.html) | 直接链接 libavcodec、libavutil、libswscale 和 libswresample | 本项目使用的 GPL shared 构建启用了 `--enable-gpl` 和 `--enable-version3`，包括 libx264、libx265。该构建允许选择 GPL 第 3 版。动态链接不会消除 GPL 义务。 |
-| [Opus 1.6.1](https://github.com/xiph/opus/blob/v1.6.1/COPYING) | 本机音频低延迟编解码，静态链接 libopus | 随包保留上游 `COPYING` 的版权、许可和免责声明，构建时复制到 `licenses/Opus.txt`。 |
+| [Opus 1.6.1](https://github.com/xiph/opus/blob/v1.6.1/COPYING) | 系统声音低延迟编解码和丢包隐藏，静态链接 libopus | 随包保留上游 `COPYING` 的版权、许可和免责声明，构建时复制到 `licenses/Opus.txt`。 |
 | [KCP 1.7.1](https://github.com/skywind3000/kcp/blob/1.7.1/LICENSE) | 键盘与鼠标的可靠传输 | MIT。随分发物保留版权与许可声明。 |
 | [AMD AMF SDK 1.5.3](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/v1.5.3/LICENSE.txt) | AMD 硬件编码接口 | SDK 头文件使用 MIT 条款，保留相应版权与许可声明。运行时由显卡驱动提供，驱动有独立的分发条款。 |
 | [NVENC API 12.1](https://github.com/FFmpeg/nv-codec-headers/blob/n12.1.14.1/include/ffnvcodec/nvEncodeAPI.h) | NVIDIA 编码接口声明 | 使用头文件中的 NVIDIA 许可声明。程序从系统目录加载显卡驱动提供的 nvEncodeAPI64.dll。 |
