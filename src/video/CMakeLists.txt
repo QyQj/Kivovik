@@ -52,8 +52,6 @@ target_sources(kivovik_core
         preprocessing/roi_refiner.cpp
         preprocessing/surface_pool.cpp
 
-        stream_transport/replay_window.cpp
-        stream_transport/network/udp_endpoint.cpp
         stream_transport/receiver/decode_queue.cpp
         stream_transport/receiver/frame_assembly.cpp
         stream_transport/receiver/receive_feedback.cpp
@@ -87,11 +85,8 @@ target_sources(kivovik_core
         preprocessing/chroma.cpp
         preprocessing/preprocessing.cpp
 
-        stream_transport/cng_aead.cpp
         stream_transport/wire_codec.cpp
         stream_transport/network/pmtu_probe.cpp
-        stream_transport/network/udp_socket_options.cpp
         stream_transport/receiver/udp_receiver.cpp
-        stream_transport/recovery/fec_simd.cpp
         stream_transport/sender/udp_gso_sender.cpp
 )

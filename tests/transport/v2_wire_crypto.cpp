@@ -6,6 +6,7 @@ module kivovik.tests;
 
 import std;
 import kivovik.session;
+import kivovik.transport;
 import kivovik.stream_transport;
 
 namespace kivovik::tests {
@@ -25,9 +26,9 @@ bool matchesHex(std::span<const std::byte> bytes, std::string_view hex)
     return true;
 }
 
-void checkWire()
+void checkPacketHeader()
 {
-    std::array<std::byte, 1200> storage;
+    std::array<std::byte, packetHeaderBytes> storage;
     const auto buffer = std::span<std::byte>(storage);
     const PacketHeader header{PacketType::Fec, 3, 12, 4, 1376, 0x12345678, 0x89abcdef, 0x0031, 39, 0xfedcba98};
     require(writePacketHeader(header, buffer) &&
@@ -38,9 +39,6 @@ void checkWire()
             && parsed->fecM == 4 && parsed->shardStride == 1376 && parsed->packetSeq == header.packetSeq
             && parsed->frameId == header.frameId && parsed->shardIndex == header.shardIndex
             && parsed->dataShards == header.dataShards && parsed->sendTsUs == header.sendTsUs, "Decode packet header");
-    require(groupDataShards(12, 39, 3) == 3 && groupDataShards(12, 39, 4) == 0
-            && fecShardIndex(3, 1) == 0x31 && fecGroupIndex(0x31) == 3 && fecParityOrdinal(0x31) == 1
-            && !fecShardIndex(4096, 1) && !fecShardIndex(3, 16), "FEC tail group and parity index");
     require(wrappedDifference(1, 0xfffffffe) == 3 && wrappedDifference(0xfffffffe, 1) == -3,
             "Signed modular timestamp subtraction");
     require(!readPacketHeader(buffer.first(19)) && !writePacketHeader({.fecK = 0}, buffer),
@@ -49,6 +47,15 @@ void checkWire()
     require(!readPacketHeader(buffer), "Reject wrong version");
     buffer[0] = std::byte{0xa0};
     require(!readPacketHeader(buffer), "Reject reserved packet type");
+}
+
+void checkVideoPayloads()
+{
+    std::array<std::byte, 1200> storage;
+    const auto buffer = std::span<std::byte>(storage);
+    require(groupDataShards(12, 39, 3) == 3 && groupDataShards(12, 39, 4) == 0
+            && fecShardIndex(3, 1) == 0x31 && fecGroupIndex(0x31) == 3 && fecParityOrdinal(0x31) == 1
+            && !fecShardIndex(4096, 1) && !fecShardIndex(3, 16), "FEC tail group and parity index");
 
     const FrameHeader frame{1920, 1080, 1280, 720, 60, 5, 0x12345, 0x23456, 0x34567, 80'000};
     require(writeFrameHeader(frame, buffer) &&
@@ -250,7 +257,8 @@ void checkV2WireCrypto()
 {
     InputMasterKey keys;
     for (unsigned i = 0; i < keys.size(); ++i) keys[i] = static_cast<std::uint8_t>(i + 1);
-    checkWire();
+    checkPacketHeader();
+    checkVideoPayloads();
     checkProtection(keys);
     checkEventDrivenInput(keys);
     std::cout << "EjyStream v2 wire format, HKDF, GCM/GMAC and replay checks passed.\n";

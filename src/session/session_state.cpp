@@ -8,6 +8,7 @@ module kivovik.session:state;
 
 import kivovik.session;
 import kivovik.congestion;
+import kivovik.transport;
 import kivovik.stream_transport;
 import :identity;
 import :reconnect_plan;

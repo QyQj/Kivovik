@@ -8,7 +8,7 @@ module kivovik.tests;
 
 import std;
 import kivovik.session;
-import kivovik.stream_transport;
+import kivovik.transport;
 
 namespace kivovik::tests {
 using namespace std::chrono_literals;

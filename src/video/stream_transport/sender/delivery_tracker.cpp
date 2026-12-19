@@ -1,7 +1,7 @@
 module kivovik.stream_transport:delivery_tracker;
 
 import kivovik.stream_transport;
-import :endpoint;
+import kivovik.transport;
 import std;
 
 namespace kivovik::stream {

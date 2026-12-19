@@ -2,6 +2,7 @@
 #include <ws2tcpip.h>
 
 import std;
+import kivovik.transport;
 import kivovik.stream_transport;
 import kivovik.tests;
 
@@ -170,6 +171,28 @@ void checkPmtu(bool ipv6, bool tunnel, bool silentDrop)
     require(exchangeProbe(controller, host, now + 60s, ipv6) == 1280, "Restart discovery from safe MTU");
 }
 
+void checkEndpoint(const std::string& address)
+{
+    UdpEndpoint receiver({address, UdpReceiveMode::EventDriven});
+    UdpEndpoint sender({address});
+    UdpEndpoint other({address});
+    const UdpPeer destination{address, receiver.localPort()};
+    require(receiver.setPeer({address, sender.localPort()}) && sender.setPeer(destination) && other.setPeer(destination),
+            "Connect independent UDP endpoints on loopback");
+    require(!receiver.waitUntil(TransportClock::now() + 1ms), "Idle event-driven receive reaches its deadline");
+    receiver.wake();
+    require(receiver.waitUntil(TransportClock::now() + 1s), "Wake a reader without sending a datagram");
+
+    std::array<std::byte, 80> payload{std::byte{42}}, received{};
+    TransportTime at;
+    require(!other.send(payload) && receiver.waitUntil(TransportClock::now() + 1s)
+            && receiver.read(received, at) == 0, "Reject packets from another source port");
+    const auto start = TransportClock::now();
+    require(!sender.send(payload) && receiver.waitUntil(start + 1s) && receiver.hasPendingDatagram()
+            && receiver.read(received, at) == static_cast<int>(payload.size())
+            && received == payload && at >= start, "Receive a small datagram from the configured peer");
+}
+
 struct LoopbackSockets {
     SOCKET controller = INVALID_SOCKET;
     SOCKET host = INVALID_SOCKET;
@@ -251,6 +274,11 @@ void checkV2FecPmtu()
     std::cout << "RS-FEC available backends: scalar"
               << (RsFecCodec::supports(FecBackend::Ssse3) ? ", SSSE3" : "")
               << (RsFecCodec::supports(FecBackend::Avx2) ? ", AVX2" : "") << '\n';
+    for (std::size_t stride : {80u, 160u}) {
+        checkFecGroup(2, 1, stride);
+        checkFecGroup(4, 1, stride);
+        checkFecGroup(4, 2, stride);
+    }
     checkFecGroup(10, 1, 1376);
     checkFecGroup(10, 2, 1376);
     checkFecGroup(16, 15, 37);
@@ -265,6 +293,8 @@ void checkV2FecPmtu()
     checkPmtu(false, true, false);
     checkPmtu(false, true, true);
     checkPmtu(true, false, false);
+    checkEndpoint("127.0.0.1");
+    checkEndpoint("::1");
     checkLoopback();
     std::cout << "EjyStream v2 FEC and PLPMTUD checks passed.\n";
 }

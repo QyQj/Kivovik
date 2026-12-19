@@ -3,7 +3,7 @@ module;
 #include <ws2tcpip.h>
 #include <mswsock.h>
 
-module kivovik.stream_transport;
+module kivovik.transport;
 
 import std;
 

@@ -4,7 +4,7 @@ module;
 
 module kivovik.stream_transport;
 
-import :endpoint;
+import kivovik.transport;
 import :assembly;
 import :decode_queue;
 import :loss_recovery;
@@ -16,27 +16,21 @@ using namespace std::chrono_literals;
 
 struct UdpReceiver::Impl {
     Impl(const UdpTransportConfig& config, std::function<void()> notify)
-        : udp(config), protection(config.keys.videoC2H, config.keys.videoH2C),
-          pmtu(PmtuRole::Controller, udp.ipv6, protection), frameReady(std::move(notify)),
+        : udp({config.localAddress, UdpReceiveMode::EventDriven}), protection(config.keys.videoC2H, config.keys.videoH2C),
+          pmtu(PmtuRole::Controller, udp.ipv6(), protection), frameReady(std::move(notify)),
           maxFrame(config.maxFrameBytes)
     {
-        if (event == WSA_INVALID_EVENT || !timer || !maxFrame || maxFrame > 4 * 1024 * 1024
-            || WSAEventSelect(udp.socket, event, FD_READ)) {
-            if (event != WSA_INVALID_EVENT) WSACloseEvent(event);
-            if (timer) CloseHandle(timer);
+        if (!maxFrame || maxFrame > 4 * 1024 * 1024)
             throw std::runtime_error("Could not initialize video UDP receiver");
-        }
     }
 
     ~Impl()
     {
         if (thread.joinable()) {
             thread.request_stop();
-            WSASetEvent(event);
+            udp.wake();
             thread.join();
         }
-        WSACloseEvent(event);
-        CloseHandle(timer);
     }
 
     void send(PacketType type, std::span<const std::byte> payload, TransportTime now = TransportClock::now())
@@ -89,10 +83,10 @@ struct UdpReceiver::Impl {
         }
         if (header->type != PacketType::Data && header->type != PacketType::Fec && header->type != PacketType::Retx) return;
         ++packets;
-        const auto wire = static_cast<unsigned>(packet.size()) + (udp.ipv6 ? 48 : 28);
+        const auto wire = static_cast<unsigned>(packet.size()) + (udp.ipv6() ? 48 : 28);
         wireBytes += wire;
         feedback.record(*opened, at, wire);
-        if (FrameAssembly::valid(*header, opened->payload.size(), maxFrame, udp.ipv6)
+        if (FrameAssembly::valid(*header, opened->payload.size(), maxFrame, udp.ipv6())
             && (!waitingKeyframe || (header->flags & keyframeFlag))
             && wrappedDifference(header->frameId, expectedFrame) >= 0) {
             // A missing frame must still be able to enter a full reorder window on retransmission.
@@ -300,8 +294,6 @@ struct UdpReceiver::Impl {
                 probeSent = now;
                 if (udp.send(std::span(probe).first(size)) == WSAEMSGSIZE) pmtu.onProbeTooBig(now);
             }
-            WSANETWORKEVENTS events{};
-            WSAEnumNetworkEvents(udp.socket, event, &events);
             std::size_t count = 0;
             for (auto attempts = batch.size(); attempts > 0; --attempts) {
                 auto& entry = batch[count];
@@ -333,11 +325,7 @@ struct UdpReceiver::Impl {
                 const auto wake = std::min({now + (frames.empty() || decode.full() ? 10ms : 1ms), feedback.deadline(),
                                             receivingRecovery ? TransportTime::max() : lossRecovery.deadline(waitingKeyframe),
                                             waitingKeyframe || decode.full() ? TransportTime::max() : absent.deadline(rtt)});
-                LARGE_INTEGER due;
-                due.QuadPart = -std::max<std::int64_t>(1, (wake - now) / 100ns);
-                SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-                const HANDLE handles[]{event, timer};
-                WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                udp.waitUntil(wake);
             }
         }
     }
@@ -347,8 +335,6 @@ struct UdpReceiver::Impl {
     PmtuProber pmtu;
     std::function<void()> frameReady;
     std::uint32_t maxFrame;
-    WSAEVENT event = WSACreateEvent();
-    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     std::atomic<std::uint16_t> mtu{minSafeMtu};
     std::atomic<bool> ready{};
     std::atomic<std::uint64_t> packets{}, wireBytes{}, authFailures{}, repaired{}, lostFrames{};
@@ -407,7 +393,7 @@ bool UdpReceiver::start(const UdpPeer& peer)
     return true;
 }
 
-std::uint16_t UdpReceiver::localPort() const { return impl_->udp.port; }
+std::uint16_t UdpReceiver::localPort() const { return impl_->udp.localPort(); }
 bool UdpReceiver::videoReady() const { return impl_->ready.load(); }
 std::uint16_t UdpReceiver::mtu() const { return impl_->mtu.load(); }
 
@@ -424,14 +410,14 @@ UdpReceiverStats UdpReceiver::stats() const
 std::optional<TransportFrame> UdpReceiver::takeFrame()
 {
     auto result = impl_->decode.pop();
-    if (result) WSASetEvent(impl_->event);
+    if (result) impl_->udp.wake();
     return result;
 }
 
 void UdpReceiver::requestRecovery(std::uint32_t frame)
 {
     impl_->requestedLoss = std::max(1u, frame);
-    WSASetEvent(impl_->event);
+    impl_->udp.wake();
 }
 
 void UdpReceiver::updateRtt(std::chrono::microseconds rtt)

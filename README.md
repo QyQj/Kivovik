@@ -102,7 +102,8 @@ cmake --build build
 
 - [应用和界面](src/app/)负责 Windows 输入、远程窗口和画面呈现，界面组件在 [qml/](qml/)。
 - [会话](src/session/)负责配对、授权与重连。[文件传输](src/file_transfer/)处理目录浏览和传输任务。
-- [视频引擎](src/video/)负责采集、编解码、EjyStream 传输和 EjyCC 拥塞控制。
+- [公共传输](src/transport/)提供 EjyStream 包头、加密认证、防重放、UDP 端点和 Reed-Solomon 纠错。键鼠与视频共用协议和加密实现，各自维护收发状态。
+- [视频引擎](src/video/)负责采集、编解码、视频分片与重组、丢包恢复和 EjyCC 拥塞控制。
 
 构建完成后，在同一个终端运行软件编解码、回环网络和 QML 测试。QML 测试需要 Qt Quick Test 和 `qmltestrunner`，请在 Windows 桌面会话中使用与程序相同的 FluentWinUI3 样式。
 

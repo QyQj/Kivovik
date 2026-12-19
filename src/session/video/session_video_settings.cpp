@@ -14,6 +14,7 @@ import :state;
 import :reconnect_plan;
 import :identity;
 import :stream_log;
+import kivovik.transport;
 import kivovik.stream_transport;
 import std;
 

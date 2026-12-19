@@ -2,7 +2,7 @@ module;
 #include <windows.h>
 #include <bcrypt.h>
 
-module kivovik.stream_transport;
+module kivovik.transport;
 
 import :replay;
 

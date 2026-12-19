@@ -4,7 +4,7 @@ module;
 #include <intrin.h>
 #endif
 
-module kivovik.stream_transport;
+module kivovik.transport;
 
 import std;
 

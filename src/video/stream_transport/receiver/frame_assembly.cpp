@@ -1,7 +1,7 @@
 module kivovik.stream_transport:assembly;
 
 import kivovik.stream_transport;
-import :endpoint;
+import kivovik.transport;
 import std;
 
 namespace kivovik::stream {

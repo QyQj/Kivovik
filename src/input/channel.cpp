@@ -8,7 +8,7 @@ module;
 module kivovik.input;
 
 import std;
-import kivovik.stream_transport;
+import kivovik.transport;
 
 namespace kivovik {
 namespace {

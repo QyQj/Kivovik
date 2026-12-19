@@ -8,6 +8,7 @@
 import std;
 import kivovik.video;
 import kivovik.tests;
+import kivovik.transport;
 import kivovik.stream_transport;
 
 namespace kivovik::tests {

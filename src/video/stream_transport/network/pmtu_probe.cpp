@@ -1,5 +1,6 @@
 module kivovik.stream_transport;
 
+import kivovik.transport;
 import std;
 
 namespace kivovik::stream {

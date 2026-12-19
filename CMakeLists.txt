@@ -105,6 +105,7 @@ endif()
 target_link_libraries(Kivovik PRIVATE kivovik_core Qt6::Quick Qt6::QuickControls2 user32 comctl32 shell32 d3d11)
 
 add_subdirectory(src/discovery)
+add_subdirectory(src/transport)
 add_subdirectory(src/input)
 add_subdirectory(src/file_transfer)
 add_subdirectory(src/session)

@@ -1,6 +1,6 @@
-module kivovik.stream_transport:replay;
+module kivovik.transport:replay;
 
-import kivovik.stream_transport;
+import :packet;
 
 import std;
 

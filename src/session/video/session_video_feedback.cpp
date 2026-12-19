@@ -7,6 +7,7 @@ module kivovik.session;
 
 import :state;
 import :stream_log;
+import kivovik.transport;
 import kivovik.stream_transport;
 import std;
 

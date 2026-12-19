@@ -1,11 +1,10 @@
 module;
 #include <winsock2.h>
-#include <ws2tcpip.h>
-#include <mswsock.h>
 
 module kivovik.stream_transport:batch_writer;
 
-import :endpoint;
+import kivovik.transport;
+import kivovik.stream_transport;
 import std;
 
 namespace kivovik::stream {
@@ -14,14 +13,7 @@ public:
     static constexpr std::size_t maxPackets = 10;
 
     explicit GsoBatchWriter(UdpEndpoint& endpoint)
-        : udp(endpoint), enabled(udp.options.gsoAvailable)
-    {
-        GUID id = WSAID_WSASENDMSG;
-        DWORD bytes = 0;
-        if (enabled && WSAIoctl(udp.socket, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id),
-                                &sendMessage, sizeof(sendMessage), &bytes, nullptr, nullptr))
-            enabled = false;
-    }
+        : udp(endpoint), enabled(udp.supportsSegmentation()) {}
 
     void begin(std::size_t segment)
     {
@@ -43,28 +35,13 @@ public:
     {
         if (count == 0) return 0;
         if (enabled && count > 1) {
-            WSABUF data{static_cast<ULONG>(used), reinterpret_cast<char*>(slab.data())};
-            alignas(WSACMSGHDR) char control[WSA_CMSG_SPACE(sizeof(DWORD))]{};
-            WSAMSG message{};
-            message.name = reinterpret_cast<sockaddr*>(&udp.peer);
-            message.namelen = udp.addressSize();
-            message.lpBuffers = &data;
-            message.dwBufferCount = 1;
-            message.Control = {sizeof(control), control};
-            auto* cmsg = WSA_CMSG_FIRSTHDR(&message);
-            cmsg->cmsg_level = IPPROTO_UDP;
-            cmsg->cmsg_type = UDP_SEND_MSG_SIZE;
-            cmsg->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
-            const auto segment = static_cast<DWORD>(segmentBytes);
-            std::memcpy(WSA_CMSG_DATA(cmsg), &segment, sizeof(segment));
-            DWORD written = 0;
-            if (sendMessage(udp.socket, &message, 0, &written, nullptr, nullptr) == 0) {
+            const auto error = sendSegments.load()(udp, std::span(slab).first(used), segmentBytes);
+            if (!error) {
                 ++batches;
                 segments += count;
                 if (lengths[count - 1] < segmentBytes) ++shortTailBatches;
                 return 0;
             }
-            const auto error = WSAGetLastError();
             if (error != WSAEINVAL && error != WSAENOPROTOOPT && error != WSAEOPNOTSUPP)
                 return error;
             enabled = false;
@@ -88,7 +65,11 @@ public:
 
 private:
     friend struct TransportTestAccess;
-    LPFN_WSASENDMSG sendMessage = nullptr;
+    using SendSegments = int (*)(const UdpEndpoint&, std::span<const std::byte>, std::size_t);
+    std::atomic<SendSegments> sendSegments{[](const UdpEndpoint& endpoint, std::span<const std::byte> bytes,
+                                             std::size_t segment) {
+        return endpoint.sendSegments(bytes, segment);
+    }};
     std::array<std::byte, maxProbeMtu * maxPackets> slab{};
     std::array<std::size_t, maxPackets> lengths{};
     std::size_t count = 0, used = 0, segmentBytes = 0;

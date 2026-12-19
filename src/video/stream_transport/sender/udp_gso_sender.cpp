@@ -7,7 +7,7 @@ module kivovik.stream_transport;
 
 import :send_state;
 import :batch_writer;
-import :endpoint;
+import kivovik.transport;
 import :packetizer;
 import :sent_ring;
 import std;
@@ -31,7 +31,7 @@ void TransportSendThread::send(std::stop_token stop)
     std::uint64_t epoch = 0;
     std::optional<MediaShard> next;
     std::optional<std::chrono::duration<double>> queuedLimit;
-    const auto ipOverhead = udp.ipv6 ? 48u : 28u;
+    const auto ipOverhead = udp.ipv6() ? 48u : 28u;
     const auto finishFrame = [&] {
         const std::scoped_lock lock(queueMutex);
         activeFrameFlags.reset();
@@ -135,7 +135,7 @@ void TransportSendThread::send(std::stop_token stop)
                 queuedBytes -= bytes;
                 activeBytes = bytes;
                 const auto kAndM = fec.load();
-                const auto stride = shardStrideForMtu(mtu, udp.ipv6);
+                const auto stride = shardStrideForMtu(mtu, udp.ipv6());
                 burstLeft = value.burst.burstCapBytes;
                 burstPeak = value.burst.peakBps;
                 activeFrameId = value.frameId;
@@ -260,7 +260,7 @@ void TransportSendThread::send(std::stop_token stop)
 UdpGsoSender::UdpGsoSender(const UdpTransportConfig& config, const UdpPeer& peer, UdpSenderCallbacks callbacks)
     : impl_(std::make_unique<TransportSendThread>(config, peer, std::move(callbacks))) {}
 UdpGsoSender::~UdpGsoSender() = default;
-std::uint16_t UdpGsoSender::localPort() const { return impl_->udp.port; }
+std::uint16_t UdpGsoSender::localPort() const { return impl_->udp.localPort(); }
 bool UdpGsoSender::videoReady() const { return impl_->ready.load(); }
 std::uint16_t UdpGsoSender::mtu() const { return impl_->mtu.load(); }
 
@@ -297,7 +297,7 @@ double TransportSendThread::wireFactor() const
 {
     const auto kAndM = fec.load();
     const auto pathMtu = mtu.load();
-    return double(pathMtu) / shardStrideForMtu(pathMtu, udp.ipv6) * (1.0 + double(kAndM & 255) / (kAndM >> 8));
+    return double(pathMtu) / shardStrideForMtu(pathMtu, udp.ipv6()) * (1.0 + double(kAndM & 255) / (kAndM >> 8));
 }
 
 double UdpGsoSender::pendingMs() const
@@ -317,7 +317,7 @@ std::size_t TransportSendThread::frameWireBytes(std::size_t payloadBytes) const
 {
     const auto kAndM = fec.load();
     const auto pathMtu = mtu.load();
-    const auto stride = shardStrideForMtu(pathMtu, udp.ipv6);
+    const auto stride = shardStrideForMtu(pathMtu, udp.ipv6());
     const auto data = payloadBytes + frameHeaderBytes;
     const auto shards = (data + stride - 1) / stride;
     const auto k = kAndM >> 8;

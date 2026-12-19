@@ -1,5 +1,6 @@
 module kivovik.stream_transport:packetizer;
 
+import kivovik.transport;
 import kivovik.stream_transport;
 import :sent_ring;
 import std;

@@ -1,7 +1,7 @@
 module kivovik.stream_transport:loss_recovery;
 
 import kivovik.stream_transport;
-import :endpoint;
+import kivovik.transport;
 import :assembly;
 import std;
 

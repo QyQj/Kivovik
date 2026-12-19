@@ -1,41 +1,15 @@
 export module kivovik.stream_transport;
 
 import std;
+import kivovik.transport;
 export import kivovik.congestion;
 
 namespace kivovik::stream { struct TransportSendThread; struct TransportTestAccess; }
 
 export namespace kivovik::stream {
-inline constexpr std::uint8_t protocolVersion = 2;
-inline constexpr std::size_t packetHeaderBytes = 20;
-inline constexpr std::size_t authTagBytes = 16;
 inline constexpr std::size_t frameHeaderBytes = 24;
-inline constexpr std::size_t packetOverheadBytes = packetHeaderBytes + authTagBytes;
-inline constexpr std::size_t maxIpv4UdpBytes = 65'507;
-inline constexpr std::uint8_t encryptedFlag = 1;
-inline constexpr std::uint8_t keyframeFlag = 2; // Packet may restart frame assembly.
 inline constexpr std::uint8_t idrCodecFlag = 1;
 inline constexpr std::uint8_t ltrRecoveryCodecFlag = 2;
-
-enum class PacketType : std::uint8_t { Data, Fec, Retx, PmtuProbe, Feedback, Nack, LossRecover, PmtuAck };
-
-struct PacketHeader {
-    PacketType type = PacketType::Data;
-    std::uint8_t flags = 0;
-    std::uint8_t fecK = 1;
-    std::uint8_t fecM = 0;
-    std::uint16_t shardStride = 0;
-    std::uint32_t packetSeq = 0;
-    std::uint32_t frameId = 0;
-    std::uint16_t shardIndex = 0;
-    std::uint16_t dataShards = 0;
-    std::uint32_t sendTsUs = 0;
-};
-
-constexpr std::int32_t wrappedDifference(std::uint32_t newer, std::uint32_t older)
-{
-    return std::bit_cast<std::int32_t>(newer - older);
-}
 
 constexpr std::uint16_t groupDataShards(std::uint8_t fecK, std::uint16_t dataShards, std::uint16_t groupIndex)
 {
@@ -100,8 +74,6 @@ struct PmtuPayload {
     std::uint16_t probedMtu = 0; // IP total length, including IP and UDP headers.
 };
 
-bool writePacketHeader(PacketHeader header, std::span<std::byte> out);
-std::optional<PacketHeader> readPacketHeader(std::span<const std::byte> in);
 bool writeFrameHeader(const FrameHeader& header, std::span<std::byte> out);
 std::optional<FrameHeader> readFrameHeader(std::span<const std::byte> in);
 
@@ -113,65 +85,6 @@ std::size_t writeLossRecover(LossRecoverPayload loss, std::span<std::byte> out);
 std::optional<LossRecoverPayload> readLossRecover(std::span<const std::byte> in);
 std::size_t writePmtu(PacketType type, PmtuPayload pmtu, std::span<std::byte> out);
 std::optional<PmtuPayload> readPmtu(PacketType type, std::span<const std::byte> in);
-
-struct ChannelKeyMaterial {
-    std::array<std::byte, 16> key{};
-    std::array<std::byte, 12> salt{};
-};
-
-struct SessionKeys {
-    ChannelKeyMaterial videoH2C;
-    ChannelKeyMaterial videoC2H;
-    ChannelKeyMaterial inputC2H;
-    ChannelKeyMaterial inputH2C;
-};
-
-// The TLS control plane supplies fresh random master key material on every open.
-SessionKeys deriveSessionKeys(std::span<const std::byte> masterKey);
-
-struct OpenedPacket {
-    PacketHeader header;
-    std::uint64_t fullSeq;
-    std::span<const std::byte> payload;
-};
-
-class PacketProtection {
-public:
-    PacketProtection(const ChannelKeyMaterial& sendKey, const ChannelKeyMaterial& receiveKey,
-                     std::uint64_t firstSendSeq = 0);
-    ~PacketProtection();
-
-    // Seal returns the UDP size, or 0 on failure. Open returns a view into the caller's output.
-    // Either payload span may alias the packet's payload section exactly for in-place operation.
-    std::size_t seal(PacketHeader header, std::span<const std::byte> payload, std::span<std::byte> packet);
-    std::optional<OpenedPacket> open(std::span<const std::byte> packet, std::span<std::byte> payload);
-
-private:
-    struct Impl;
-    const std::unique_ptr<Impl> impl_;
-    std::uint64_t nextSendSeq_;
-};
-
-enum class FecBackend { Automatic, Scalar, Ssse3, Avx2 };
-
-class RsFecCodec {
-public:
-    explicit RsFecCodec(FecBackend backend = FecBackend::Automatic);
-    static bool supports(FecBackend backend);
-
-    // Data and parity spans must be disjoint, equal in size, and padded by the caller.
-    // Unsupported backends and invalid shard counts/sizes return false.
-    bool encode(std::span<const std::span<const std::byte>> dataShards,
-                std::span<const std::span<std::byte>> parityShards) const;
-    // Data shards precede parity shards. At least dataCount shards must be present.
-    // Recovers missing data in place. Missing parity is left for the caller to regenerate.
-    bool reconstruct(std::size_t dataCount, std::size_t parityCount,
-                     std::span<const std::span<std::byte>> shards, std::span<const bool> present) const;
-
-private:
-    using MultiplyAdd = void (*)(std::byte*, const std::byte*, std::size_t, std::uint8_t);
-    MultiplyAdd multiplyAdd_;
-};
 
 inline constexpr std::uint16_t minSafeMtu = 1200;
 inline constexpr std::uint16_t maxProbeMtu = 1440;
@@ -217,19 +130,6 @@ private:
     bool awaitingAck_ = false;
     bool recoveryNeeded_ = false;
     std::optional<TimePoint> nextAction_;
-};
-
-struct UdpSocketOptions {
-    bool connResetDisabled;
-    bool dontFragment;
-    bool gsoAvailable;
-};
-
-UdpSocketOptions configureUdpSocket(std::uintptr_t socket, bool ipv6);
-
-struct UdpPeer {
-    std::string address;
-    std::uint16_t port = 0;
 };
 
 struct UdpTransportConfig {

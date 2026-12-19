@@ -1,5 +1,6 @@
 module kivovik.stream_transport:sent_ring;
 
+import kivovik.transport;
 import kivovik.stream_transport;
 import std;
 

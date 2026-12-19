@@ -9,7 +9,7 @@ import kivovik.stream_transport;
 
 import :batch_writer;
 import :delivery_tracker;
-import :endpoint;
+import kivovik.transport;
 import :packetizer;
 import :sent_ring;
 import std;
@@ -19,8 +19,8 @@ using namespace std::chrono_literals;
 
 struct TransportSendThread {
     TransportSendThread(const UdpTransportConfig& config, const UdpPeer& peer, UdpSenderCallbacks handlers)
-        : udp(config), writer(udp), protection(config.keys.videoH2C, config.keys.videoC2H),
-          pmtu(PmtuRole::Host, udp.ipv6, protection), callbacks(std::move(handlers)),
+        : udp({config.localAddress}), writer(udp), protection(config.keys.videoH2C, config.keys.videoC2H),
+          pmtu(PmtuRole::Host, udp.ipv6(), protection), callbacks(std::move(handlers)),
           maxFrameBytes(config.maxFrameBytes), trace(GetEnvironmentVariableW(L"KIVOVIK_PACKET_TRACE", traceValue, 2) == 1 && traceValue[0] == L'1')
     {
         if (!udp.setPeer(peer) || !frameReady || !nackUrgent || !timer || !maxFrameBytes || maxFrameBytes > 4 * 1024 * 1024)
@@ -179,10 +179,7 @@ struct TransportSendThread {
         while (!stop.stop_requested()) {
             std::optional<SenderFeedback> pendingFeedback;
             for (unsigned count = 0; count < 64; ++count) {
-                if (count > 0) {
-                    u_long available = 0;
-                    if (ioctlsocket(udp.socket, FIONREAD, &available) != 0 || available == 0) break;
-                }
+                if (count && !udp.hasPendingDatagram()) break;
                 TransportTime now;
                 const int size = udp.read(packet, now);
                 if (size <= 0) break;

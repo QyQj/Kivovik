@@ -5,7 +5,7 @@ module;
 
 module kivovik.stream_transport;
 
-import :endpoint;
+import kivovik.transport;
 import :delivery_tracker;
 import :batch_writer;
 import :send_state;
@@ -16,12 +16,10 @@ namespace kivovik::stream {
 struct TransportTestAccess {
     static void useOversizedGsoBatch(UdpGsoSender& sender)
     {
-        sender.impl_->writer.sendMessage = [](SOCKET socket, LPWSAMSG message, DWORD flags,
-                LPDWORD written, LPWSAOVERLAPPED overlapped, LPWSAOVERLAPPED_COMPLETION_ROUTINE done) -> INT {
-            // Exceed the UDP length limit to obtain a real Winsock error without changing routes.
-            static std::array<char, maxIpv4UdpBytes + 1> oversized{};
-            WSABUF buffer{static_cast<ULONG>(oversized.size()), oversized.data()};
-            return WSASendTo(socket, &buffer, 1, written, flags, message->name, message->namelen, overlapped, done);
+        sender.impl_->writer.sendSegments = [](const UdpEndpoint& endpoint, std::span<const std::byte>, std::size_t) {
+            // Get a real WSAEMSGSIZE without changing routes.
+            static const std::array<std::byte, maxIpv4UdpBytes + 1> oversized{};
+            return endpoint.send(oversized);
         };
     }
     static auto holdFeedbackForBurst(UdpGsoSender& sender, TransportTime start,
@@ -41,17 +39,15 @@ struct TransportTestAccess {
     {
         sender.impl_->recover(loss, TransportClock::now());
     }
-    static auto gsoFunction(UdpGsoSender& sender) { return sender.impl_->writer.sendMessage; }
-    static void restoreGso(UdpGsoSender& sender, LPFN_WSASENDMSG function)
+    static auto gsoFunction(UdpGsoSender& sender) { return sender.impl_->writer.sendSegments.load(); }
+    static void restoreGso(UdpGsoSender& sender, GsoBatchWriter::SendSegments function)
     {
-        sender.impl_->writer.sendMessage = function;
+        sender.impl_->writer.sendSegments = function;
     }
     static void rejectGso(UdpGsoSender& sender)
     {
-        sender.impl_->writer.sendMessage = [](SOCKET, LPWSAMSG, DWORD, LPDWORD,
-                                            LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE) -> INT {
-            WSASetLastError(WSAEOPNOTSUPP);
-            return SOCKET_ERROR;
+        sender.impl_->writer.sendSegments = [](const UdpEndpoint&, std::span<const std::byte>, std::size_t) -> int {
+            return WSAEOPNOTSUPP;
         };
     }
 };
@@ -69,12 +65,9 @@ void require(bool condition, const char* message)
 class LoopbackRelay {
 public:
     explicit LoopbackRelay(const UdpTransportConfig& cfg)
-        : host(cfg), controller(cfg), feedbackProtection(cfg.keys.videoH2C, cfg.keys.videoC2H)
-    {
-        u_long one = 1;
-        require(!ioctlsocket(host.socket, FIONBIO, &one) && !ioctlsocket(controller.socket, FIONBIO, &one),
-                "Set the loopback relay sockets nonblocking");
-    }
+        : host({cfg.localAddress, UdpReceiveMode::Nonblocking}),
+          controller({cfg.localAddress, UdpReceiveMode::Nonblocking}),
+          feedbackProtection(cfg.keys.videoH2C, cfg.keys.videoC2H) {}
 
     void pump()
     {
@@ -224,13 +217,13 @@ void checkLowRateSendWindows()
 
 void checkFeedbackBurst(const UdpTransportConfig& config)
 {
-    UdpEndpoint peer(config);
+    UdpEndpoint peer({config.localAddress});
     PacketProtection protection(config.keys.videoC2H, config.keys.videoH2C);
     std::promise<SenderFeedback> result;
     auto future = result.get_future();
     std::atomic<unsigned> callbacks{};
     TransportTime expireLossAt{};
-    UdpGsoSender sender(config, {config.localAddress, peer.port}, {
+    UdpGsoSender sender(config, {config.localAddress, peer.localPort()}, {
         .feedback = [&](SenderFeedback feedback) {
             if (++callbacks == 1) result.set_value(std::move(feedback));
         },
@@ -286,11 +279,11 @@ void checkDecodeBackpressure(const UdpTransportConfig& config)
     LoopbackRelay relay(config);
     UdpReceiver receiver(config);
     std::atomic<std::uint32_t> latestAck{};
-    UdpGsoSender sender(config, {config.localAddress, relay.host.port}, {
+    UdpGsoSender sender(config, {config.localAddress, relay.host.localPort()}, {
         .feedback = [&](SenderFeedback feedback) { if (feedback.receivedPackets) latestAck = feedback.wire.ackSeq; }});
     require(relay.host.setPeer({config.localAddress, sender.localPort()})
         && relay.controller.setPeer({config.localAddress, receiver.localPort()})
-        && receiver.start({config.localAddress, relay.controller.port}), "Connect the decoder backpressure relay");
+        && receiver.start({config.localAddress, relay.controller.localPort()}), "Connect the decoder backpressure relay");
     waitFor(relay, [&] { return sender.videoReady() && receiver.videoReady(); }, "Start backpressure relay video");
 
     constexpr int width = 640, height = 360;
@@ -347,10 +340,10 @@ void checkSlowPrediction(const UdpTransportConfig& config)
     relay.oneWayDelay = 16ms;
     relay.predictionTailDelay = 16ms;
     UdpReceiver receiver(config);
-    UdpGsoSender sender(config, {config.localAddress, relay.host.port});
+    UdpGsoSender sender(config, {config.localAddress, relay.host.localPort()});
     require(relay.host.setPeer({config.localAddress, sender.localPort()})
         && relay.controller.setPeer({config.localAddress, receiver.localPort()})
-        && receiver.start({config.localAddress, relay.controller.port}), "Connect the slow prediction relay");
+        && receiver.start({config.localAddress, relay.controller.localPort()}), "Connect the slow prediction relay");
     sender.setPacingRate(2'100'000);
     sender.setFec(10, 0);
     waitFor(relay, [&] { return sender.mtu() == maxProbeMtu && receiver.mtu() == maxProbeMtu; }, "Settle slow prediction PMTU");
@@ -384,12 +377,12 @@ void checkBacklogRecovery(const UdpTransportConfig& config)
     std::atomic<std::uint32_t> confirmed{};
     std::atomic<unsigned> drops{};
     std::atomic<LossRecoverPayload> dropped{};
-    UdpGsoSender sender(config, {config.localAddress, relay.host.port}, {
+    UdpGsoSender sender(config, {config.localAddress, relay.host.localPort()}, {
         .feedback = [&](SenderFeedback feedback) { confirmed = feedback.wire.lastCompletedFrame; },
         .lossRecover = [&](LossRecoverPayload loss) { dropped = loss; ++drops; }});
     require(relay.host.setPeer({config.localAddress, sender.localPort()})
         && relay.controller.setPeer({config.localAddress, receiver.localPort()})
-        && receiver.start({config.localAddress, relay.controller.port}), "Connect backlog recovery relay");
+        && receiver.start({config.localAddress, relay.controller.localPort()}), "Connect backlog recovery relay");
     sender.setPacingRate(2'530'000);
     sender.setFec(10, 0);
     waitFor(relay, [&] { return sender.videoReady() && receiver.videoReady(); }, "Start backlog video");
@@ -430,11 +423,11 @@ void checkSlowIdr(const UdpTransportConfig& config)
     std::atomic<unsigned> callbacks{};
     std::atomic<std::uint32_t> lastLoss{};
     UdpReceiver receiver(config);
-    UdpGsoSender sender(config, {config.localAddress, relay.host.port}, {
+    UdpGsoSender sender(config, {config.localAddress, relay.host.localPort()}, {
         .lossRecover = [&](LossRecoverPayload loss) { lastLoss = loss.lostFrameId; ++callbacks; }});
     require(relay.host.setPeer({config.localAddress, sender.localPort()})
         && relay.controller.setPeer({config.localAddress, receiver.localPort()})
-        && receiver.start({config.localAddress, relay.controller.port}), "Connect the 32 ms RTT relay");
+        && receiver.start({config.localAddress, relay.controller.localPort()}), "Connect the 32 ms RTT relay");
     sender.setPacingRate(940'000);
     sender.setFec(10, 0);
     waitFor(relay, [&] { return sender.mtu() == maxProbeMtu && receiver.mtu() == maxProbeMtu; },
@@ -496,10 +489,10 @@ void checkSingleShardLossAt40msRtt(const UdpTransportConfig& config)
     LoopbackRelay relay(config);
     relay.oneWayDelay = 20ms;
     UdpReceiver receiver(config);
-    UdpGsoSender sender(config, {config.localAddress, relay.host.port});
+    UdpGsoSender sender(config, {config.localAddress, relay.host.localPort()});
     require(relay.host.setPeer({config.localAddress, sender.localPort()})
         && relay.controller.setPeer({config.localAddress, receiver.localPort()})
-        && receiver.start({config.localAddress, relay.controller.port}), "Connect the 40 ms RTT NACK relay");
+        && receiver.start({config.localAddress, relay.controller.localPort()}), "Connect the 40 ms RTT NACK relay");
     sender.setPacingRate(20'000'000);
     sender.setFec(10, 0);
     waitFor(relay, [&] { return sender.mtu() == maxProbeMtu && receiver.mtu() == maxProbeMtu; },
@@ -587,11 +580,11 @@ extern "C" void checkV2GsoTransport()
             ++reports;
         },
         [&](LossRecoverPayload) { ++losses; }};
-    UdpGsoSender sender(config, {config.localAddress, relay.host.port}, callbacks);
+    UdpGsoSender sender(config, {config.localAddress, relay.host.localPort()}, callbacks);
     UdpReceiver receiver(config);
     require(relay.host.setPeer({config.localAddress, sender.localPort()})
         && relay.controller.setPeer({config.localAddress, receiver.localPort()})
-        && receiver.start({config.localAddress, relay.controller.port}), "Connect both 127.0.0.1 endpoints");
+        && receiver.start({config.localAddress, relay.controller.localPort()}), "Connect both 127.0.0.1 endpoints");
     sender.setPacingRate(200'000'000);
     waitFor(relay, [&] { return sender.videoReady() && receiver.videoReady() && sender.mtu() == 1440 && receiver.mtu() == 1440; },
             "Authenticate the UDP handshake and converge to a 1440 B path MTU");
@@ -723,7 +716,7 @@ extern "C" void checkV2GsoTransport()
     const auto start = TransportClock::now();
     kivovik::congestion::EjyCc cc({.userCapBps = 50'000'000, .initialBps = 12'000'000});
     UdpReceiver ccReceiver(config);
-    UdpGsoSender ccSender(config, {config.localAddress, ccRelay.host.port}, {
+    UdpGsoSender ccSender(config, {config.localAddress, ccRelay.host.localPort()}, {
         .feedback = [&](SenderFeedback feedback) {
             const auto traffic = ccSender.traffic(cc.decision().currentBps);
             const auto now = std::chrono::duration_cast<kivovik::congestion::Time>(feedback.receivedAt - start);
@@ -739,7 +732,7 @@ extern "C" void checkV2GsoTransport()
     ccSender.setPacingRate(cc.decision().pacingBps);
     require(ccRelay.host.setPeer({config.localAddress, ccSender.localPort()})
         && ccRelay.controller.setPeer({config.localAddress, ccReceiver.localPort()})
-        && ccReceiver.start({config.localAddress, ccRelay.controller.port}), "Connect a second loopback for EjyCC");
+        && ccReceiver.start({config.localAddress, ccRelay.controller.localPort()}), "Connect a second loopback for EjyCC");
     waitFor(ccRelay, [&] { return ccSender.videoReady() && ccReceiver.videoReady(); }, "Start EjyCC loopback media");
     const auto large = pattern(85'000);
     const auto burst = cc.burstBudget(true, ccSender.frameWireBytes(large.size()), large.size());
