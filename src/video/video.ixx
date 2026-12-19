@@ -396,6 +396,7 @@ class DesktopVideo {
 public:
     DesktopVideo();
     ~DesktopVideo();
+    static std::jthread prepareEncoders(const std::wstring& cacheDirectory);
     static int probeHardware(std::string_view stage);
     VideoCapabilities capabilities(std::string& error);
     bool capturedNewImage() const;

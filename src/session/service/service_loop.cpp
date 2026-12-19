@@ -151,6 +151,13 @@ private:
         std::string error;
     };
 
+    struct PreparedCapabilities {
+        VideoCapabilities caps;
+        int elapsedMs;
+        std::string error;
+    };
+
+    std::optional<PreparedCapabilities> prepared;
     std::optional<PendingFrame> pendingFrame;
     std::optional<CapturePipelineStats> pipelineStats;
     Clock::time_point nextCapture{};
@@ -217,6 +224,24 @@ private:
         session->sendDesktopFrame(frame);
     }
 
+    void prepareCapabilities(Clock::time_point now)
+    {
+        // Authorization is complete. The controller can initialize its display in parallel.
+        capturing = true;
+        captureStarted = now;
+        QMetaObject::invokeMethod(&captureWorker, [this, epoch = captureEpoch] {
+            const auto start = Clock::now();
+            std::string error;
+            auto caps = captureWorker.capabilities(error);
+            const int elapsed = streamElapsedMs(start, Clock::now());
+            QMetaObject::invokeMethod(this, [this, epoch, caps = std::move(caps), elapsed, error = std::move(error)]() mutable {
+                if (epoch != captureEpoch) return;
+                capturing = false;
+                prepared.emplace(std::move(caps), elapsed, std::move(error));
+            }, Qt::QueuedConnection);
+        }, Qt::QueuedConnection);
+    }
+
     void update()
     {
         const auto entered = Clock::now();
@@ -264,6 +289,8 @@ private:
             lastTraceSample = {};
             auto* worker = &captureWorker;
             QMetaObject::invokeMethod(worker, [worker] { worker->reset(); }, Qt::QueuedConnection);
+            prepared.reset();
+            if (hosting) prepareCapabilities(now);
         }
         if (!session->status().traceId.empty()) {
             const int gap = streamElapsedMs(previousTick, now);
@@ -294,22 +321,13 @@ private:
         }
         if (!hosting || capturing || pendingFrame || (now < nextCapture && !pipelineOutputReady)) return;
 
-        if (session->needsInitialCapabilities()) {
-            capturing = true;
-            captureStarted = now;
-            QMetaObject::invokeMethod(&captureWorker, [this, epoch = captureEpoch] {
-                const auto start = Clock::now();
-                std::string error;
-                auto caps = captureWorker.capabilities(error);
-                const int elapsed = streamElapsedMs(start, Clock::now());
-                QMetaObject::invokeMethod(this, [this, epoch, caps = std::move(caps), elapsed, error = std::move(error)]() mutable {
-                    if (epoch != captureEpoch) return;
-                    capturing = false;
-                    session->publishVideoCapabilities(std::move(caps));
-                    recordStreamEvent(true, session->status().traceId, {{"event", "startup_capabilities"}, {"elapsedMs", elapsed},
-                        {"error", QString::fromStdString(error)}});
-                }, Qt::QueuedConnection);
-            }, Qt::QueuedConnection);
+        if (prepared) {
+            // Only desktopStart supplies the current display's decoder mask and trace ID.
+            if (!session->needsInitialCapabilities()) return;
+            session->publishVideoCapabilities(std::move(prepared->caps));
+            recordStreamEvent(true, session->status().traceId, {{"event", "startup_capabilities"},
+                {"elapsedMs", prepared->elapsedMs}, {"error", QString::fromStdString(prepared->error)}});
+            prepared.reset();
             return;
         }
         if (!captureReady && !(pipelineOutputReady && session->needsDesktopFrame())) return;

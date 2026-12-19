@@ -1,6 +1,6 @@
 module;
 #include <d3d11_4.h>
-#include <d3dcompiler.h>
+#include "shaders/filterNv12.inc"
 #include <winrt/base.h>
 #include <QLoggingCategory>
 
@@ -11,29 +11,6 @@ import :d3d11_encoder;
 
 namespace kivovik {
 namespace {
-constexpr char filterSource[] = R"(
-Texture2D<float4> desktop : register(t0);
-RWTexture2D<float2> chroma : register(u0);
-
-[numthreads(8, 8, 1)]
-void filter(uint3 id : SV_DispatchThreadID)
-{
-    uint width, height;
-    chroma.GetDimensions(width, height);
-    if (id.x >= width || id.y >= height) return;
-
-    uint x = id.x * 2, y = id.y * 2;
-    uint left = max(1u, x) - 1u;
-    // Center the horizontal filter on the left-sited chroma sample.
-    float3 rgb = (desktop.Load(int3(left, y, 0)).rgb
-        + 2.0 * desktop.Load(int3(x, y, 0)).rgb + desktop.Load(int3(x + 1, y, 0)).rgb
-        + desktop.Load(int3(left, y + 1, 0)).rgb
-        + 2.0 * desktop.Load(int3(x, y + 1, 0)).rgb + desktop.Load(int3(x + 1, y + 1, 0)).rgb) * 0.125;
-    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    chroma[id.xy] = float2(128.0 + (rgb.b - luma) * (112.0 / 0.9278),
-                           128.0 + (rgb.r - luma) * (112.0 / 0.7874)) / 255.0;
-}
-)";
 
 bool unsupportedView(HRESULT result)
 {
@@ -89,12 +66,7 @@ struct Nv12Preprocessor::Impl {
             return;
         }
         contextLock = context.as<ID3D11Multithread>();
-        winrt::com_ptr<ID3DBlob> code, errors;
-        const auto result = D3DCompile(filterSource, sizeof(filterSource) - 1, "NV12 chroma", nullptr, nullptr,
-                                       "filter", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, code.put(), errors.put());
-        if (FAILED(result) && errors) throw std::runtime_error(static_cast<const char*>(errors->GetBufferPointer()));
-        winrt::check_hresult(result);
-        winrt::check_hresult(device.CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, shader.put()));
+        winrt::check_hresult(device.CreateComputeShader(filterNv12, sizeof(filterNv12), nullptr, shader.put()));
     }
 
     HRESULT createSurface(bool filtered, EncoderSurface& texture, Nv12SurfaceViews& views)

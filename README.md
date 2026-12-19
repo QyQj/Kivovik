@@ -23,7 +23,9 @@
 
 ## 视频编码与色度
 
-在「编码 → 编码格式」选择 H.264、HEVC 或 AV1，再到「画质 → 色度采样」选择 4:2:0 或 4:4:4。自动模式按双方共同支持的硬件能力优先选择 AV1，其次是 HEVC，最后是 H.264。串流统计会显示实际使用的路径。被控端分项检测采集和编码能力，个别编码器超时不影响已通过的项目。
+在「编码 → 编码格式」选择 H.264、HEVC 或 AV1，再到「画质 → 色度采样」选择 4:2:0 或 4:4:4。自动模式按双方共同支持的硬件能力优先选择 AV1，其次是 HEVC，最后是 H.264。串流统计会显示实际使用的路径。
+
+程序启动后在后台用合成图像测试硬件编码，不读取桌面。检测完成后把结果保存在当前用户的本机缓存目录。显卡、驱动或程序版本变化后会重新检测。首次启动就连接时，可能需要等待检测完成。授权后，被控端检查当前桌面的采集方式和光标支持，控制端同时检查显示设备的解码能力。个别编码器超时不影响已通过的项目。
 
 | 编码格式 | 4:2:0 | 4:4:4 |
 | --- | --- | --- |
@@ -80,7 +82,7 @@
 
 在 Windows x64 上安装以下工具。首次配置需要联网，CMake 会通过 Git 获取 KCP 1.7.1、AMD AMF SDK 1.5.3、nv-codec-headers n12.1.14.1 和 Intel libvpl v2.15.0。NVENC 接口和 oneVPL 2.x 硬件实现由显卡驱动提供，oneVPL 调度库静态链接到程序。 CMake 还会从 Xiph 下载 [Opus 1.6.1 源码](https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz) 并编译静态库。
 
-- Visual Studio 的「使用 C++ 的桌面开发」工作负载、支持 C++23 标准库模块的 MSVC 和 Windows SDK。
+- Visual Studio 的「使用 C++ 的桌面开发」工作负载、支持 C++23 标准库模块的 MSVC 和带有 `fxc.exe` 的 Windows SDK。构建时编译 [HLSL 着色器](src/video/shaders/)并将字节码嵌入程序。
 - Git、CMake 4.5 或更高版本、Ninja。
 - Qt 6.8 或更高版本的 MSVC x64 套件，包含 Network、Quick、Quick Controls 和 FluentWinUI3 样式。推荐使用已验证的 Qt 6.12.1。
 - [FFmpeg 8.1 Windows x64 GPL shared SDK](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)。选择名称含 `win64-gpl-shared` 的 8.1 构建，解压后应有 `bin`、`include`、`lib` 和 `LICENSE.txt`。软件编解码使用 libx264、libx265、libaom-av1 和 libdav1d。音频转换使用同一 SDK 的 `swresample.lib` 和 `swresample-6.dll`。
@@ -121,6 +123,8 @@ Get-Content .\build\qml-tests.txt -Tail 2
 音频软件回归在内存中验证 44.1 和 48 kHz 转换、声道、静音和三档 Opus 编解码，并在加密 UDP 回环中丢弃同组两个原包，检查恢复结果与反馈超时。要实测默认立体声输出设备，单独运行 `.\build\kivovik_phase_one_tests.exe --audio-loopback`。测试会播放半秒轻声双音，回环采集系统混音并检查左右声道。采集内容只在内存中分析，不保存或回放。
 
 运行 `.\build\kivovik_phase_one_tests.exe --audio-session` 可在同一台电脑建立两个会话端点，让合成测试音经过音频 UDP 和 Opus 后在默认输出播放，再由 WASAPI 回环检查两声道。日常 `--software-only` 使用内存中的声音源和播放回调，不会打开声音设备。软件回归还会模拟两端时钟相差 ±200 和 ±1,000 ppm、设备变化和控制连接中断。模拟结果与界面的音画估算都无法替代物理出声和屏幕显示延迟实测。
+
+运行 `.\build\kivovik_phase_one_tests.exe --startup-desktop --hevc` 测量本机回环从发起连接到收到首帧和完成首帧解码的时间。再次运行可测跨进程缓存命中。测试缓存位于系统临时目录下的 `Kivovik-startup-test`，与主程序分开。结果不含窗口呈现和物理网络延迟。
 
 软件回归用 HEVC RExt 红蓝细线检查全色度码流，覆盖两端能力协商和原生首帧显示失败后的双子帧重试。运行 `.\build\kivovik_phase_one_tests.exe --startup-desktop --444` 可检查 H.264 真实桌面经本机 UDP 回环传输、硬解和刷新。追加 `--hevc` 或 `--av1` 可检查对应格式。
 

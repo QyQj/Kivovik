@@ -6,6 +6,7 @@ module kivovik.video:encoding_session;
 import kivovik.video;
 import :d3d11_encoder;
 import :paired_encoder;
+import :encoder_cache;
 import std;
 
 namespace kivovik {
@@ -29,6 +30,7 @@ class EncodingSession {
     EncoderConfig config_;
     Clock::time_point opened_{};
     bool hardware_ = false;
+    const bool desktop_;
 
     std::vector<EncoderProvider*> candidates_;
     std::size_t nextCandidate_ = 0;
@@ -56,6 +58,8 @@ class EncodingSession {
                 return;
             }
         }
+        if (desktop_ && config_.preference != EncoderPreference::software && !softwareFallback_->load())
+            encoderCache().invalidate();
         if (config_.preference == EncoderPreference::hardware)
             throw std::runtime_error("No hardware encoder for the requested format");
         hardware_ = false;
@@ -69,7 +73,8 @@ class EncodingSession {
 public:
     explicit EncodingSession(const CapturePipelineOptions& options)
         : registry_(options.registry ? options.registry : std::make_shared<EncoderRegistry>()),
-          softwareFallback_(options.softwareFallback ? options.softwareFallback : std::make_shared<std::atomic<bool>>(false)) {}
+          softwareFallback_(options.softwareFallback ? options.softwareFallback : std::make_shared<std::atomic<bool>>(false)),
+          desktop_(options.desktopSource.has_value()) {}
 
     explicit operator bool() const { return bool(backend_); }
     EncoderBackendCaps caps() const { return backend_->caps(); }
@@ -106,7 +111,11 @@ public:
                     throw std::runtime_error("Missing or incomplete low-delay access unit");
                 return *result;
             } catch (const std::runtime_error& error) {
-                if (!hardware_ || (nextCandidate_ == candidates_.size() && config_.preference == EncoderPreference::hardware)) throw;
+                if (!hardware_) throw;
+                if (nextCandidate_ == candidates_.size() && config_.preference == EncoderPreference::hardware) {
+                    if (desktop_) encoderCache().invalidate();
+                    throw;
+                }
                 qWarning("Hardware encoder failed for codec %u: %s", unsigned(config_.codec), error.what());
                 if (params.targetBitrateBps) config_.bitrateBps = params.targetBitrateBps;
                 openNext();

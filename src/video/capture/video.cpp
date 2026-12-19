@@ -14,6 +14,7 @@ import :encoding_session;
 import :frame_payload;
 import :graphics_capture;
 import :hardware_probe;
+import :encoder_cache;
 import :d3d11_encoder;
 import :desktop_cursor;
 import std;
@@ -237,6 +238,7 @@ struct DesktopVideo::Impl {
                 newEncoder = true;
                 encoder.reset();
             } catch (const std::runtime_error& failure) {
+                encoderCache().invalidate();
                 if (settings.preference == EncoderPreference::hardware) {
                     hardwareSize = {};
                     throw;
@@ -260,6 +262,7 @@ struct DesktopVideo::Impl {
                 sentHardwareFrame |= frame.has_value();
                 return frame;
             } catch (const std::runtime_error& failure) {
+                encoderCache().invalidate();
                 const bool hadStream = sentHardwareFrame;
                 const bool requiresHardware = settings.preference == EncoderPreference::hardware;
                 resetHardware();
@@ -421,6 +424,11 @@ struct DesktopVideo::Impl {
 
 DesktopVideo::DesktopVideo() : impl(std::make_unique<Impl>()) {}
 DesktopVideo::~DesktopVideo() = default;
+
+std::jthread DesktopVideo::prepareEncoders(const std::wstring& cacheDirectory)
+{
+    return prepareVideoEncoders(cacheDirectory);
+}
 
 int DesktopVideo::probeHardware(std::string_view stage)
 {

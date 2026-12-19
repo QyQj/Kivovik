@@ -1,6 +1,9 @@
 module;
 #include <d3d11_4.h>
-#include <d3dcompiler.h>
+#include "shaders/compareTiles.inc"
+#include "shaders/packLuma.inc"
+#include "shaders/packChroma.inc"
+#include "shaders/combineChroma.inc"
 #include <wrl/client.h>
 
 module kivovik.video;
@@ -20,131 +23,10 @@ void checkChroma(HRESULT result, std::string_view operation)
 
 constexpr int desktopChangeTile = 64;
 
-constexpr char packSource[] = R"(
-Texture2D<float4> desktop : register(t0);
-RWTexture2D<float> mainLuma : register(u0);
-RWTexture2D<float> auxLuma : register(u1);
-RWTexture2D<float2> mainPlane : register(u0);
-RWTexture2D<float2> auxPlane : register(u1);
-float3 yuv(uint2 p)
+ComPtr<ID3D11ComputeShader> makeShader(ID3D11Device& device, std::span<const BYTE> code)
 {
-    uint w, h;
-    desktop.GetDimensions(w, h);
-    float3 rgb = desktop.Load(int3(clamp(int2(p), int2(0, 0), int2(w - 1, h - 1)), 0)).rgb;
-    float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    return round(float3(16.0 + y * 219.0, 128.0 + (rgb.b - y) * (112.0 / 0.9278),
-                       128.0 + (rgb.r - y) * (112.0 / 0.7874))) / 255.0;
-}
-
-[numthreads(8, 8, 1)]
-void luma(uint3 id : SV_DispatchThreadID)
-{
-    uint w, h;
-    mainLuma.GetDimensions(w, h);
-    if (id.x >= w || id.y >= h) return;
-    uint2 p = id.xy;
-    mainLuma[p] = yuv(p).x;
-    float2 uv = yuv(uint2((p.x % (w / 2)) * 2 + 1, p.y)).yz;
-    auxLuma[p] = p.x < w / 2 ? uv.x : uv.y;
-}
-
-[numthreads(8, 8, 1)]
-void chroma(uint3 id : SV_DispatchThreadID)
-{
-    uint w, h;
-    mainPlane.GetDimensions(w, h);
-    if (id.x >= w || id.y >= h) return;
-    uint2 p = id.xy * 2;
-    mainPlane[id.xy] = (yuv(p).yz + yuv(p + uint2(1, 0)).yz
-        + yuv(p + uint2(0, 1)).yz + yuv(p + uint2(1, 1)).yz) * 0.25;
-    uint2 q = uint2(id.x % (w / 2) * 4, p.y + 1);
-    float2 a = yuv(q).yz, b = yuv(q + uint2(2, 0)).yz;
-    auxPlane[id.xy] = id.x < w / 2 ? float2(a.x, b.x) : float2(a.y, b.y);
-}
-)";
-
-constexpr char compareSource[] = R"(
-Texture2D<float4> desktop : register(t0);
-RWTexture2D<uint> previous : register(u0);
-RWTexture2D<uint> changed : register(u1);
-groupshared uint tileMask;
-
-[numthreads(16, 16, 1)]
-void compare(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
-{
-    if (index == 0) tileMask = 0;
-    GroupMemoryBarrierWithGroupSync();
-
-    uint w, h;
-    previous.GetDimensions(w, h);
-    uint2 start = group.xy * 64;
-    uint mask = 0;
-    for (uint y = thread.y; y < 64; y += 16) {
-        for (uint x = thread.x; x < 64; x += 16) {
-            uint2 p = start + uint2(x, y);
-            if (any(p >= uint2(w, h))) continue;
-            uint3 rgb = uint3(round(desktop.Load(int3(p, 0)).rgb * 255));
-            uint color = rgb.x | (rgb.y << 8) | (rgb.z << 16);
-            if (previous[p] == color) continue;
-            previous[p] = color;
-            mask |= 1u << (4 * (y / 16) + x / 16);
-        }
-    }
-    if (mask) InterlockedOr(tileMask, mask);
-    GroupMemoryBarrierWithGroupSync();
-    if (index == 0) changed[group.xy] = tileMask;
-}
-)";
-
-constexpr char combineSource[] = R"(
-Texture2DArray<float> mainY : register(t0);
-Texture2DArray<float2> mainUV : register(t1);
-Texture2DArray<float> auxY : register(t2);
-Texture2DArray<float2> auxUV : register(t3);
-RWTexture2D<float4> image : register(u0);
-
-float2 otherChroma(uint2 p, uint w)
-{
-    if (p.x & 1)
-        return float2(auxY.Load(int4(p.x / 2, p.y, 0, 0)), auxY.Load(int4(p.x / 2 + w / 2, p.y, 0, 0)));
-    float2 u = auxUV.Load(int4(p.x / 4, p.y / 2, 0, 0));
-    float2 v = auxUV.Load(int4(p.x / 4 + w / 4, p.y / 2, 0, 0));
-    return (p.x & 2) ? float2(u.y, v.y) : float2(u.x, v.x);
-}
-
-[numthreads(8, 8, 1)]
-void combine(uint3 id : SV_DispatchThreadID)
-{
-    uint w, h;
-    image.GetDimensions(w, h);
-    uint2 p = id.xy;
-    if (p.x >= w || p.y >= h) return;
-    uint codedWidth = (w + 15) & ~15;
-    float2 uv;
-    if ((p.x | p.y) & 1) {
-        uv = otherChroma(p, codedWidth);
-    } else {
-        float2 average = mainUV.Load(int4(p / 2, 0, 0));
-        uv = saturate(4 * average - otherChroma(p + uint2(1, 0), codedWidth)
-            - otherChroma(p + uint2(0, 1), codedWidth) - otherChroma(p + uint2(1, 1), codedWidth));
-    }
-    float y = (mainY.Load(int4(p, 0, 0)) * 255 - 16) / 219;
-    uv = (uv * 255 - 128) / 224;
-    float r = y + uv.y * 1.5748, b = y + uv.x * 1.8556;
-    float g = (y - 0.2126 * r - 0.0722 * b) / 0.7152;
-    image[p] = float4(saturate(float3(r, g, b)), 1);
-}
-)";
-
-ComPtr<ID3D11ComputeShader> makeShader(ID3D11Device& device, std::string_view source, const char* entry)
-{
-    ComPtr<ID3DBlob> code, error;
-    const auto result = D3DCompile(source.data(), source.size(), "Kivovik video", nullptr, nullptr, entry, "cs_5_0",
-                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &error);
-    if (FAILED(result) && error) throw std::runtime_error(static_cast<const char*>(error->GetBufferPointer()));
-    checkChroma(result, "Compile the AVC444v2 shader");
     ComPtr<ID3D11ComputeShader> shader;
-    checkChroma(device.CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader),
+    checkChroma(device.CreateComputeShader(code.data(), code.size(), nullptr, &shader),
                 "Create the AVC444v2 shader");
     return shader;
 }
@@ -193,7 +75,7 @@ bool canWriteNv12Planes(ID3D11Device& device)
 
 struct DesktopChanges::Impl {
     Impl(ID3D11Device& device, int width, int height)
-        : device(device), shader(makeShader(device, compareSource, "compare")),
+        : device(device), shader(makeShader(device, compareTiles)),
           columns((width + desktopChangeTile - 1) / desktopChangeTile),
           rows((height + desktopChangeTile - 1) / desktopChangeTile), masks(std::size_t(columns) * rows)
     {
@@ -258,7 +140,7 @@ std::span<const std::uint32_t> DesktopChanges::readMasks()
 
 struct Chroma444Packer::Impl {
     explicit Impl(ID3D11Device& device)
-        : luma(makeShader(device, packSource, "luma")), chroma(makeShader(device, packSource, "chroma"))
+        : luma(makeShader(device, packLuma)), chroma(makeShader(device, packChroma))
     {
         checkChroma(device.QueryInterface(IID_PPV_ARGS(&planes)), "Get the planar D3D11 device");
         device.GetImmediateContext(&context);
@@ -302,7 +184,7 @@ void Chroma444Packer::Impl::pack(ID3D11Texture2D& source, const EncoderSurfaces&
 }
 
 struct Chroma444Compositor::Impl {
-    explicit Impl(ID3D11Device& device) : device(&device), shader(makeShader(device, combineSource, "combine"))
+    explicit Impl(ID3D11Device& device) : device(&device), shader(makeShader(device, combineChroma))
     {
         device.GetImmediateContext(&context);
     }

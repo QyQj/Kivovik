@@ -9,6 +9,7 @@ module kivovik.video:hardware_probe;
 
 import kivovik.video;
 import :graphics_capture;
+import :encoder_cache;
 import :d3d11_encoder;
 import :ffmpeg_encoder;
 import std;
@@ -88,6 +89,38 @@ int probeVideoStage(std::string_view stage)
     return 1;
 }
 
+bool checkEncoders(VideoCapabilities& caps, HardwarePath path, std::stop_token stop)
+{
+    bool complete = true;
+    const auto supported = [&](std::string_view stage, DWORD timeoutMs) {
+        if (stop.stop_requested()) return false;
+        std::string reason;
+        const auto result = runStage(stage, timeoutMs, supportedFlag, reason);
+        if (!result) {
+            complete = false;
+            qWarning("%s", reason.c_str());
+        }
+        return result.value_or(0) == supportedFlag;
+    };
+    if (supported("h264", 1200)) caps.hardwareCodecs |= codecBit(VideoCodec::h264);
+    if (supported("hevc", 900)) caps.hardwareCodecs |= codecBit(VideoCodec::hevc);
+    if (supported("av1", 900)) caps.hardwareCodecs |= codecBit(VideoCodec::av1);
+    if (path == HardwarePath::nativeGpu && (caps.hardwareCodecs & codecBit(VideoCodec::hevc)))
+        caps.nativeHevc444 = supported("hevc444", 900);
+    if (path == HardwarePath::amf && (caps.hardwareCodecs & codecBit(VideoCodec::h264)))
+        caps.canUseAmfRoi = supported("roi", 900);
+    return complete && !stop.stop_requested();
+}
+
+std::jthread prepareVideoEncoders(const std::wstring& directory)
+{
+    encoderCache().configure(directory);
+    return std::jthread([](std::stop_token stop) {
+        VideoCapabilities caps;
+        encoderCache().resolve(caps, std::nullopt, checkEncoders, stop);
+    });
+}
+
 bool probeVideoHardware(VideoCapabilities& caps, HardwarePath& path, std::string& error)
 {
     const auto capture = runStage("capture", 1500,
@@ -99,20 +132,8 @@ bool probeVideoHardware(VideoCapabilities& caps, HardwarePath& path, std::string
     caps.canRenderLocalCursor = *capture & cursorFlag;
     if (*capture & firstFramePending) qInfo("WGC initialized, first frame still pending");
 
-    const auto supported = [](std::string_view stage, DWORD timeoutMs) {
-        std::string reason;
-        const auto result = runStage(stage, timeoutMs, supportedFlag, reason);
-        if (!result) qWarning("%s", reason.c_str());
-        return result.value_or(0) == supportedFlag;
-    };
-    if (supported("h264", 1200)) caps.hardwareCodecs |= codecBit(VideoCodec::h264);
-    if (supported("hevc", 900)) caps.hardwareCodecs |= codecBit(VideoCodec::hevc);
-    if (supported("av1", 900)) caps.hardwareCodecs |= codecBit(VideoCodec::av1);
+    encoderCache().resolve(caps, path, checkEncoders);
     if (*capture & pairedFlag) caps.paired444Codecs = caps.hardwareCodecs;
-    if (path == HardwarePath::nativeGpu && (caps.hardwareCodecs & codecBit(VideoCodec::hevc)))
-        caps.nativeHevc444 = supported("hevc444", 900);
-    if (path == HardwarePath::amf && (caps.hardwareCodecs & codecBit(VideoCodec::h264)))
-        caps.canUseAmfRoi = supported("roi", 900);
     return true;
 }
 }

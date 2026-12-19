@@ -2,6 +2,7 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QScopeGuard>
+#include <QStandardPaths>
 #include <QQuickStyle>
 #include <QFontDatabase>
 #include <QFont>
@@ -42,6 +43,8 @@ int main(int argc, char** argv)
     QCoreApplication::setApplicationName(QStringLiteral("Kivovik"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Kivovik · 回映"));
     try {
+        auto encoders = DesktopVideo::prepareEncoders(
+            QStandardPaths::writableLocation(QStandardPaths::CacheLocation).toStdWString());
         return runInterface();
     } catch (const std::exception& error) {
         const auto message = QString::fromUtf8(error.what()).toStdWString();

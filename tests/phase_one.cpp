@@ -349,6 +349,9 @@ int main(int argc, char** argv)
             checkAudioLoopback(true);
             return 0;
         }
+        std::jthread encoders;
+        if (app.arguments().contains("--startup-desktop") && !app.arguments().contains("--stall-hardware"))
+            encoders = DesktopVideo::prepareEncoders(QDir::temp().filePath("Kivovik-startup-test").toStdWString());
         checkSettings();
         checkLocalAudio();
         checkGameMouseMotion();
@@ -358,9 +361,13 @@ int main(int argc, char** argv)
         if (softwareOnly) checkPresentationQueue();
         if (softwareOnly && !app.arguments().contains("--startup-desktop")) {
             qputenv("KIVOVIK_TEST_STALLED_HARDWARE", "av1");
+            auto partial = DesktopVideo::prepareEncoders(settings.path().toStdWString());
+            partial.join();
             std::string error;
             const auto caps = DesktopVideo{}.capabilities(error);
             qunsetenv("KIVOVIK_TEST_STALLED_HARDWARE");
+            require(!QDir(settings.path()).exists("video-encoders.cache"),
+                    "Do not persist an incomplete hardware check");
             require(error.empty() && caps.canUseDxgi && caps.canRenderLocalCursor
                     && caps.hardwareCodecs == (codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc))
                     && caps.paired444Codecs == caps.hardwareCodecs,

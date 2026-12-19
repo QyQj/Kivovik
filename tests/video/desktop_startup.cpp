@@ -21,8 +21,9 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
     auto settings = refreshSettings.value_or(VideoSettings{.bitrate = 2'000'000, .localCursor = true});
     if (!refreshSettings && QCoreApplication::arguments().contains("--software-only"))
         settings.preference = EncoderPreference::software;
-    const auto hardware = availableHardwareVideoDecoders();
-    controller.setDecoderCapabilities(availableVideoDecoders(), hardware);
+    HardwareDecoderCapabilities hardware;
+    controller.awaitDisplayDevice();
+    bool displayReady = false;
     Microsoft::WRL::ComPtr<ID3D11Device> displayDevice;
     const auto openDisplay = [&] {
         if (displayDevice) return;
@@ -30,9 +31,8 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
             D3D11_SDK_VERSION, &displayDevice, nullptr, nullptr)), "Create the D3D11 display device for refresh");
     };
-    if (settings.chroma444) openDisplay();
-    controller.connect({"127.0.0.1", port}, host.deviceId(), settings, !refreshSettings.has_value());
     const auto start = std::chrono::steady_clock::now();
+    controller.connect({"127.0.0.1", port}, host.deviceId(), settings, !refreshSettings.has_value());
     std::vector<EncodedVideoFrame> frames;
     std::chrono::steady_clock::time_point refreshSent;
     bool paired = false;
@@ -44,7 +44,27 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
             host.call([](Session& s) { s.confirmPairing(true); });
             paired = true;
         }
+        if (!displayReady && controller.status().state == SessionState::controlling) {
+            if (settings.preference != EncoderPreference::software) {
+                openDisplay();
+                hardware = availableHardwareVideoDecoders(displayDevice.Get());
+            }
+            controller.setDecoderCapabilities(availableVideoDecoders(), hardware);
+            displayReady = true;
+        }
         if (auto frame = controller.takeDesktopFrame(); frame && !frame->bytes.empty()) {
+            if (frames.empty()) {
+                const auto received = std::chrono::steady_clock::now();
+                const auto image = VideoDecoder(displayDevice.Get()).decode(*frame);
+                require(image && image->width == frame->width && image->height == frame->height,
+                        "Decode the first desktop frame as soon as it arrives");
+                const auto decoded = std::chrono::steady_clock::now();
+                std::cout << frame->width << 'x' << frame->height << " first frame received in "
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(received - start).count()
+                          << " ms, decoded in " << std::chrono::duration_cast<std::chrono::milliseconds>(decoded - start).count()
+                          << " ms, encoder=" << (frame->encoder == VideoEncoder::hardware ? "hardware" : "software") << '\n';
+                if (settings.chroma444) require(image->hardwareDecoded, "Decode the first 4:4:4 frame in hardware");
+            }
             if (stalledHardware) require(frame->encoder == VideoEncoder::software, "Use software after a hardware timeout");
             if (refreshSettings) {
                 if (settings.chroma444 && frames.empty()) {
@@ -53,8 +73,6 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
                     settings.selectChromaPath(*caps);
                     require(frame->chroma444 && frame->nativeHevc444 == settings.nativeHevc444,
                             "Negotiate the requested 4:4:4 path before capture");
-                    const auto image = VideoDecoder(displayDevice.Get()).decode(*frame);
-                    require(image && image->hardwareDecoded, "Decode the first loopback 4:4:4 frame in hardware");
                     controller.confirmVideoChroma(frame->codec, true, frame->nativeHevc444);
                     const auto deadline = std::chrono::steady_clock::now() + 2s;
                     while (controller.status().videoSettingsPending && std::chrono::steady_clock::now() < deadline) {
@@ -109,9 +127,6 @@ void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refr
                               << " selected=" << (expected == VideoCodec::av1 ? "AV1"
                                     : expected == VideoCodec::hevc ? "HEVC" : "H.264") << '\n';
                 }
-                std::cout << frame->width << 'x' << frame->height << " first frame received in "
-                          << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()
-                          << " ms, encoder=" << (frame->encoder == VideoEncoder::hardware ? "hardware" : "software") << '\n';
             }
             frames.push_back(std::move(*frame));
             if (frames.size() == 3) break;

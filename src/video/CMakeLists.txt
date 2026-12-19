@@ -1,3 +1,36 @@
+get_filename_component(sdk_bin "${CMAKE_RC_COMPILER}" DIRECTORY)
+find_program(FXC_EXECUTABLE fxc HINTS "${sdk_bin}" REQUIRED)
+
+function(compile_video_shader name source entry)
+    set(input "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}.hlsl")
+    set(output "${CMAKE_CURRENT_BINARY_DIR}/shaders/${name}.inc")
+    add_custom_command(
+        OUTPUT "${output}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+        COMMAND "${FXC_EXECUTABLE}" /nologo /T cs_5_0 /O3 /E "${entry}" ${ARGN}
+                /Vn "${name}" /Fh "${output}" "${input}"
+        DEPENDS "${input}"
+        VERBATIM
+    )
+    set(video_shaders ${video_shaders} "${output}" PARENT_SCOPE)
+endfunction()
+
+compile_video_shader(desktopNv12 desktop convert)
+compile_video_shader(desktopRgb desktop convert /D FULL_CHROMA=1)
+compile_video_shader(filterNv12 filter filter)
+compile_video_shader(displayNv12 display convert)
+compile_video_shader(packLuma pack luma)
+compile_video_shader(packChroma pack chroma)
+compile_video_shader(compareTiles compare compare)
+compile_video_shader(combineChroma combine combine)
+compile_video_shader(packAyuv ayuv packAyuv)
+compile_video_shader(unpackAyuv ayuv unpackAyuv)
+compile_video_shader(unpackPlanes ayuv unpackPlanes)
+
+add_custom_target(kivovik_video_shaders DEPENDS ${video_shaders})
+add_dependencies(kivovik_core kivovik_video_shaders)
+target_include_directories(kivovik_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES
         video.ixx
@@ -13,6 +46,7 @@ target_sources(kivovik_core
         capture/dxgi_pipeline_source.cpp
         capture/encode_stage.cpp
         capture/encoded_frame_queue.cpp
+        capture/encoder_cache.cpp
         capture/frame_slab_pool.cpp
         capture/graphics_capture.cpp
         capture/hardware_probe.cpp
