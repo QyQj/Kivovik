@@ -35,13 +35,11 @@ Item {
         property bool pairing: false
         property bool authorizing: false
         property bool listening: false
-        property bool audioSharing: false
         property bool audioAllowed: false
         property bool audioRequested: false
         property string audioStatus: ""
         property bool adaptiveAudio: false
         property int audioPreference: 1
-        function setAudioSharing(value) { audioSharing = value }
         property bool busy: connected || pairing || authorizing
         property bool videoSettingsPending: false
         property string computerName: "本机"
@@ -118,7 +116,7 @@ Item {
         function init() {
             bridge.connected = false
             bridge.controlling = false
-            bridge.listening = bridge.audioSharing = false
+            bridge.listening = false
             bridge.recoveryStage = ""
             bridge.pairing = bridge.authorizing = bridge.gameMouse = false
             bridge.disconnects = bridge.releases = bridge.resumes = 0
@@ -146,18 +144,13 @@ Item {
             compare(tray.active, true)
             compare(tray.sharing, !controller)
         }
-        function test_hostAudioSharing() {
-            const toggle = findChild(main, "shareSystemAudio")
-            verify(!!toggle, "Sharing toggle exists")
-            compare(toggle.visible, false)
+        function test_hostConnectionPage() {
             bridge.listening = true
-            bridge.audioSharing = true
-            tryCompare(toggle, "visible", true)
-            tryCompare(toggle, "checked", true)
-            mouseClick(toggle)
-            tryCompare(bridge, "audioSharing", false)
-            mouseClick(toggle)
-            tryCompare(bridge, "audioSharing", true)
+            verify(!findChild(main, "shareSystemAudio"))
+            connectAs(false)
+            tray.restoreRequested()
+            tryCompare(main, "visibility", Window.Windowed)
+            verify(!findChild(main, "shareSystemAudio"))
         }
         function test_windowTitles() {
             compare(main.title, "Kivovik · 回映")

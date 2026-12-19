@@ -34,7 +34,6 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString peerName READ peerName NOTIFY statusChanged)
     Q_PROPERTY(QString pairingCode READ pairingCode NOTIFY statusChanged)
     Q_PROPERTY(bool listening READ listening NOTIFY statusChanged)
-    Q_PROPERTY(bool audioSharing READ audioSharing NOTIFY statusChanged)
     Q_PROPERTY(bool audioAllowed READ audioAllowed NOTIFY statusChanged)
     Q_PROPERTY(bool audioRequested READ audioRequested NOTIFY statusChanged)
     Q_PROPERTY(QString audioStatus READ audioStatus NOTIFY statusChanged)
@@ -141,7 +140,6 @@ public:
     QString peerName() const { return QString::fromStdWString(view.peerName); }
     QString pairingCode() const { return QString::fromStdString(view.pairingCode); }
     bool listening() const { return view.listenEnabled; }
-    bool audioSharing() const { return view.audioSharing; }
     bool audioAllowed() const { return view.audioAllowed; }
     bool audioRequested() const { return view.audioRequested; }
     bool adaptiveAudio() const { return view.adaptiveAudio; }
@@ -151,9 +149,8 @@ public:
     }
     QString audioStatus() const
     {
+        if (!controlling()) return {};
         if (!view.audioMessage.empty()) return QString::fromStdWString(view.audioMessage);
-        if (view.state == SessionState::hosting)
-            return view.audioActive ? tr("正在共享系统声音") : QString{};
         if (!view.audioSupported) return tr("对方不支持系统声音");
         if (!view.audioAllowed) return tr("对方未允许共享声音");
         if (!view.audioActive && view.audioRequested) return tr("正在连接声音…");
@@ -235,11 +232,6 @@ public:
     bool videoSettingsPending() const { return view.videoSettingsPending; }
     QString videoSettingsNotice() const { return QString::fromStdWString(view.videoSettingsMessage); }
     QString desktopSource() const { return presentation.source(); }
-
-    Q_INVOKABLE void setAudioSharing(bool allow)
-    {
-        runSession([allow](Session& current) { current.setAudioSharing(allow); });
-    }
 
     Q_INVOKABLE void selectAudioQuality(int quality)
     {
@@ -594,7 +586,7 @@ private:
 
         QVariantList current{statusText(), peerName(), pairingCode(), listening(), busy(), pairing(),
                              authorizing(), connected(), controlAvailable(), capturing(), inputEngaged(),
-                             audioSharing(), audioAllowed(), audioRequested(), audioStatus(),
+                             audioAllowed(), audioRequested(), audioStatus(),
                              adaptiveAudio(), audioPreference(),
                              recoveryStage(), reconnectAttempts(), recoverySeconds(),
                              gameMouse(), cursorRendering(), inputNotice(), videoSettingsPending(), videoSettingsNotice()};
