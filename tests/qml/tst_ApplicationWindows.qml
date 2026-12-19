@@ -117,6 +117,7 @@ Item {
             bridge.connected = false
             bridge.controlling = false
             bridge.listening = false
+            bridge.statusText = ""
             bridge.recoveryStage = ""
             bridge.pairing = bridge.authorizing = bridge.gameMouse = false
             bridge.disconnects = bridge.releases = bridge.resumes = 0
@@ -147,9 +148,19 @@ Item {
         function test_hostConnectionPage() {
             bridge.listening = true
             verify(!findChild(main, "shareSystemAudio"))
+            const session = findChild(main, "currentSession")
+            const notice = findChild(main, "connectionNotice")
+            bridge.statusText = "连接失败"
+            tryCompare(notice, "visible", true)
+            compare(notice.text, bridge.statusText)
+            compare(session.visible, false)
+
+            bridge.statusText = ""
             connectAs(false)
             tray.restoreRequested()
             tryCompare(main, "visibility", Window.Windowed)
+            tryCompare(session, "visible", true)
+            compare(notice.visible, false)
             verify(!findChild(main, "shareSystemAudio"))
         }
         function test_windowTitles() {

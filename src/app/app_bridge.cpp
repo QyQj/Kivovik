@@ -127,13 +127,8 @@ public:
             if (!view.inputMessage.empty()) return QString::fromStdWString(view.inputMessage);
             if (!hostCaptureError.empty())
                 return QStringLiteral("远端画面暂不可用。") + QString::fromStdString(hostCaptureError);
-            if (hostVideoEncoder) {
-                const auto mode = *hostVideoEncoder == VideoEncoder::hardware
-                    ? QStringLiteral("硬件编码") : QStringLiteral("软件编码");
-                return QStringLiteral("%1 · %2 %3").arg(QString::fromStdWString(view.message),
-                                                        codecName(view.videoSettings.codec), mode);
-            }
         }
+        if (connected() || pairing() || authorizing()) return {};
         return QString::fromStdWString(view.message);
     }
     QString discoveryText() const { return discoveryMessage; }
@@ -489,7 +484,6 @@ private:
     ClipboardSync clipboard{session};
     QObject* filePanel = createFilePanel(session, view, this);
     std::string hostCaptureError;
-    std::optional<VideoEncoder> hostVideoEncoder;
     std::optional<VideoCapabilities> previousVideoCapabilities;
     VideoSettings previousVideoSettings;
     bool previousVideoEncrypted = true;
@@ -646,7 +640,6 @@ private:
             && controlling() && presentation.hasFrame())
             presentation.refreshDesktopStats();
         hostCaptureError = std::move(snapshot.captureError);
-        hostVideoEncoder = snapshot.videoEncoder;
         refreshStatus();
         if (snapshot.clipboard) clipboard.receive(std::move(*snapshot.clipboard));
         if (controlling() && presentation.ready() && snapshot.frame) presentation.decodeDesktop(std::move(*snapshot.frame));

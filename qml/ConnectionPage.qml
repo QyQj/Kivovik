@@ -57,9 +57,19 @@ ScrollView {
         }
 
         ConnectionSessionCard {
+            objectName: "currentSession"
             Layout.fillWidth: true
-            visible: page.bridge.busy || page.bridge.statusText.length > 0
+            visible: page.bridge.busy
             bridge: page.bridge
+        }
+
+        Label {
+            Layout.fillWidth: true
+            objectName: "connectionNotice"
+            visible: text.length > 0
+            text: page.bridge.statusText
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
         }
 
         GridLayout {

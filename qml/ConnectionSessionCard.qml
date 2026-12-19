@@ -11,30 +11,20 @@ ConnectionSection {
         Layout.fillWidth: true
         spacing: 16
         Label {
-            text: card.bridge.busy ? "\ue774" : "\ue946"
+            text: "\ue774"
             font.family: "Segoe Fluent Icons"
             font.pointSize: 18
             Accessible.ignored: true
         }
-        ColumnLayout {
+        Label {
             Layout.fillWidth: true
-            Label {
-                Layout.fillWidth: true
-                visible: text.length > 0
-                text: card.bridge.peerName
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
-                font.weight: Font.DemiBold
-            }
-            Label {
-                Layout.fillWidth: true
-                text: card.bridge.statusText
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-            }
+            text: card.bridge.peerName
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            font.weight: Font.DemiBold
         }
         Button {
-            visible: card.bridge.busy && !card.bridge.controlling
+            visible: !card.bridge.controlling
             text: qsTr("断开")
             onClicked: card.bridge.disconnectSession()
         }
