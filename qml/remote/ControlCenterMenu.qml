@@ -9,34 +9,9 @@ ControlMenu {
     readonly property var options: bridge.videoOptions
     readonly property bool settingsAvailable: bridge.controlling && options.codecs.length > 0
     title: qsTr("控制中心")
-    modal: true
-    signal toggleFullScreenRequested()
-    signal filesRequested()
-    property QtObject outsideTap: null
+    inputBridge: bridge
     property bool showSettingsStatus: false
-    onAboutToShow: {
-        showSettingsStatus = bridge.videoSettingsPending
-        bridge.release()
-        if (!outsideTap)
-            outsideTap = outsideTapComponent.createObject(Overlay.overlay)
-    }
-    onClosed: clearOutsideTap()
-    Component.onDestruction: clearOutsideTap()
-
-    function clearOutsideTap() {
-        if (outsideTap) {
-            outsideTap.destroy()
-            outsideTap = null
-        }
-    }
-
-    Component {
-        id: outsideTapComponent
-        TapHandler {
-            acceptedButtons: Qt.AllButtons
-            onTapped: if (!root.containsOverlayPoint(point.position)) root.dismiss()
-        }
-    }
+    onAboutToShow: showSettingsStatus = bridge.videoSettingsPending
 
     MenuSectionLabel {
         text: root.bridge.videoSettingsPending ? qsTr("正在应用…")
@@ -45,14 +20,6 @@ ControlMenu {
         height: root.showSettingsStatus ? Math.ceil(font.pixelSize * 1.5) + topPadding + bottomPadding : 0
     }
     QualityMenu { bridge: root.bridge; enabled: root.settingsAvailable }
-    SelectionMenu {
-        title: qsTr("显示")
-        enabled: root.settingsAvailable
-        options: root.options.resolutions
-        selectedValue: root.options.display
-        available: !root.bridge.videoSettingsPending
-        onChosen: option => root.bridge.changeVideoResolution(option.width, option.height)
-    }
     SelectionMenu {
         title: qsTr("桌面采集")
         enabled: root.settingsAvailable
@@ -118,17 +85,6 @@ ControlMenu {
             available: !root.bridge.videoSettingsPending && root.options.canSelectVideoEncryption
             onChosen: option => root.bridge.changeVideoEncryption(option.value)
         }
-    }
-    MenuItem {
-        objectName: "openFilePanel"
-        text: qsTr("文件传输")
-        onTriggered: root.filesRequested()
-    }
-    MenuItem {
-        objectName: "toggleFullScreen"
-        text: root.targetWindow.visibility === Window.FullScreen
-            ? qsTr("退出全屏    Ctrl+Alt+Shift+X") : qsTr("全屏    Ctrl+Alt+Shift+X")
-        onTriggered: root.toggleFullScreenRequested()
     }
     MenuSeparator {}
     MenuItem {

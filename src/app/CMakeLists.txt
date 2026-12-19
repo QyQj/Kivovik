@@ -1,9 +1,11 @@
 # 这些模块由应用和回归测试共用。
 target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES
+        connection_metrics.ixx
         rate_guidance.ixx
         video_preferences.ixx
         display/amd_sync.ixx
+        display/codec_load.ixx
         display/presentation_queue.ixx
         input/keyboard_route.ixx
     PRIVATE

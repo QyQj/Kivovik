@@ -431,6 +431,7 @@ int main(int argc, char** argv)
                                   : "The selected hardware codec is not available at both endpoints.\n");
             return 0;
         }
+        checkConnectionMetrics();
         checkRateGuidance();
         checkAudioSessions();
         checkSessionReconnect();

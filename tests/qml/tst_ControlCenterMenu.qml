@@ -29,6 +29,7 @@ Item {
         property var requests: []
         property var videoOptions: ({})
         function release() { releases++ }
+        function changeVideoResolution(width, height) { requests = [["resolution", width, height]] }
         function changeVideoChroma(value) { requests = [["chroma", value]]; videoSettingsPending = true }
         function changeVideoCodec(value) { requests = [["codec", value]]; videoSettingsPending = true }
         function changeVideoEncoder(value) { requests = [["encoder", value]]; videoSettingsPending = true }
@@ -40,6 +41,9 @@ Item {
         id: menuComponent
         ControlCenterMenu { bridge: testBridge; targetWindow: testWindow }
     }
+    Component { id: bitrateComponent; BitrateMenu { bridge: testBridge } }
+    Component { id: frameRateComponent; FrameRateMenu { bridge: testBridge } }
+    Component { id: resolutionComponent; ResolutionMenu { bridge: testBridge } }
     TestCase {
         name: "ControlCenterMenu"
         when: windowShown
@@ -65,8 +69,8 @@ Item {
                 canSelectVideoEncryption: true, canRenderLocalCursor: true
             }
         }
-        function openMenu(x = 20) {
-            const menu = createTemporaryObject(menuComponent, root)
+        function openMenu(component = menuComponent, x = 20) {
+            const menu = createTemporaryObject(component, root)
             verify(!!menu, "Component exists")
             menu.popup(x, 20)
             tryCompare(menu, "opened", true)
@@ -88,9 +92,9 @@ Item {
         function test_audioQualitySelection() {
             testBridge.audioAllowed = true
             const menu = openMenu()
-            const sound = menu.menuAt(6)
+            const sound = menu.menuAt(5)
             verify(!!sound, "Sound menu exists")
-            mouseClick(menu.itemAt(6))
+            mouseClick(menu.itemAt(5))
             tryCompare(sound, "opened", true)
             const quality = sound.menuAt(2)
             verify(!!quality, "Audio quality menu exists")
@@ -110,9 +114,9 @@ Item {
         }
         function test_audioPermissionAndPlayback(data) {
             const menu = openMenu()
-            const sound = menu.menuAt(6)
+            const sound = menu.menuAt(5)
             verify(!!sound, "Sound menu exists")
-            mouseClick(menu.itemAt(6))
+            mouseClick(menu.itemAt(5))
             tryCompare(sound, "opened", true)
             const toggle = sound.itemAt(1)
             verify(!!toggle, "Playback toggle exists")
@@ -162,9 +166,9 @@ Item {
                 codecs: [testBridge.videoOptions.codecs[0], {label: data.label, value: data.codec, hardware: true, software: true}]
             })
             const menu = openMenu()
-            const encoder = menu.menuAt(4)
+            const encoder = menu.menuAt(3)
             verify(!!encoder, "Object exists")
-            mouseClick(menu.itemAt(4))
+            mouseClick(menu.itemAt(3))
             tryCompare(encoder, "opened", true)
             const formats = encoder.menuAt(0)
             verify(!!formats, "Object exists")
@@ -205,8 +209,8 @@ Item {
         }
         function test_shortcutChoice() {
             const menu = openMenu()
-            const peripherals = menu.menuAt(5)
-            mouseClick(menu.itemAt(5))
+            const peripherals = menu.menuAt(4)
+            mouseClick(menu.itemAt(4))
             tryCompare(peripherals, "opened", true)
             const shortcuts = peripherals.menuAt(3)
             mouseClick(peripherals.itemAt(3))
@@ -221,66 +225,65 @@ Item {
             clickOutside(menu)
             compare(testBridge.releases, 1)
         }
-        function test_windowAndFileActions() {
+        function test_controlCenterContents() {
             const menu = openMenu()
-            let commands = []
-            menu.filesRequested.connect(() => commands.push("files"))
-            menu.toggleFullScreenRequested.connect(() => commands.push("fullScreen"))
-            const file = findChild(menu, "openFilePanel")
-            const fullScreen = findChild(menu, "toggleFullScreen")
-            verify(!!file && !!fullScreen, "Both actions are reachable")
-            mouseClick(file)
-            tryCompare(menu, "chainVisible", false)
-            menu.popup(20, 20)
-            tryCompare(menu, "opened", true)
-            mouseClick(fullScreen)
-            tryCompare(menu, "chainVisible", false)
-            compare(commands, ["files", "fullScreen"])
-            compare(testBridge.releases, 2)
+            const groups = []
+            for (let i = 0; i < menu.count; ++i) {
+                const submenu = menu.menuAt(i)
+                if (submenu)
+                    groups.push(submenu.title)
+            }
+            compare(groups, ["画质", "桌面采集", "编码", "外设", "声音", "窗口", "工具"])
+            compare(menu.count, 10)
+            compare(menu.itemAt(menu.count - 1).text, qsTr("断开连接"))
+            const quality = qualityMenu(menu)
+            compare(quality.count, 2)
+            compare(quality.menuAt(0).title, qsTr("色度采样"))
+            compare(quality.itemAt(1).text, qsTr("静止区域优先"))
+            clickOutside(menu)
+            compare(testBridge.releases, 1)
         }
         function test_customAfterPreset() {
             testBridge.videoOptions = Object.assign({}, testBridge.videoOptions, {bitrateMbps: 14, customMbps: 18})
-            const menu = openMenu()
-            const quality = qualityMenu(menu)
-            const slider = openSlider(quality, 4)
+            const menu = openMenu(bitrateComponent)
+            const slider = openSlider(menu, 4)
             compare(slider.value, 18)
-            compare(quality.itemAt(2).checked, true)
+            compare(menu.itemAt(2).checked, true)
             compare(testBridge.requests.length, 0)
             menu.dismiss()
         }
         function test_confirmedSelectionAndIndependentGroups() {
-            const menu = openMenu()
-            const quality = qualityMenu(menu)
-            compare(quality.itemAt(1).text, "8M")
-            compare(quality.itemAt(7).text, "30 FPS")
-            compare(quality.itemAt(11).text, "144 FPS")
-            compare(quality.itemAt(8).checked, true)
-            mouseClick(quality.itemAt(2))
+            const bitrate = openMenu(bitrateComponent)
+            compare(bitrate.itemAt(1).text, "8M")
+            mouseClick(bitrate.itemAt(2))
             tryCompare(testBridge, "videoSettingsPending", true)
-            compare(menu.chainVisible, true)
-            compare(quality.opened, true)
+            compare(bitrate.opened, true)
             compare(testBridge.requests, [["bitrate", 14, false]])
-            compare(quality.itemAt(2).checked, false)
-            compare(testBridge.videoOptions.frameRate, 60)
+            compare(bitrate.itemAt(2).checked, false)
+            compare(bitrate.itemAt(4).enabled, false)
             testBridge.videoOptions = Object.assign({}, testBridge.videoOptions, {bitrateMbps: 14})
             testBridge.videoSettingsPending = false
-            tryCompare(quality.itemAt(2), "checked", true)
-            tryCompare(quality.itemAt(8), "checked", true)
-            compare(menu.chainVisible, true)
-            clickOutside(menu)
+            tryCompare(bitrate.itemAt(2), "checked", true)
+            clickOutside(bitrate)
+
+            const frameRate = openMenu(frameRateComponent)
+            compare(frameRate.itemAt(1).text, "30 FPS")
+            compare(frameRate.itemAt(5).text, "144 FPS")
+            compare(frameRate.itemAt(2).checked, true)
+            clickOutside(frameRate)
         }
         function test_positionAfterSettingsReply() {
             testBridge.videoSettingsPending = true
             const menu = openMenu()
             const quality = menu.itemAt(1)
-            const files = findChild(menu, "openFilePanel")
-            verify(!!quality && !!files, "Menu actions exist")
+            const disconnect = menu.itemAt(menu.count - 1)
+            verify(!!quality && !!disconnect, "Menu actions exist")
             const beforeQuality = quality.mapToItem(root, 0, 0)
-            const beforeFiles = files.mapToItem(root, 0, 0)
+            const beforeDisconnect = disconnect.mapToItem(root, 0, 0)
             testBridge.videoSettingsPending = false
             verify(waitForRendering(menu.contentItem), "Render the reply")
             compare(quality.mapToItem(root, 0, 0), beforeQuality)
-            compare(files.mapToItem(root, 0, 0), beforeFiles)
+            compare(disconnect.mapToItem(root, 0, 0), beforeDisconnect)
             menu.dismiss()
             tryCompare(menu, "chainVisible", false)
             menu.popup(20, 20)
@@ -288,32 +291,32 @@ Item {
             verify(quality.mapToItem(root, 0, 0).y < beforeQuality.y, "Next opening omits the finished status")
         }
         function test_pendingAndRejectedRequest() {
-            const menu = openMenu()
-            const quality = qualityMenu(menu)
-            mouseClick(quality.itemAt(9))
+            const menu = openMenu(frameRateComponent)
+            mouseClick(menu.itemAt(3))
             tryCompare(testBridge, "videoSettingsPending", true)
             compare(menu.chainVisible, true)
-            compare(quality.opened, true)
+            compare(menu.opened, true)
             compare(testBridge.requests, [["fps", 90]])
             compare(testBridge.videoOptions.bitrateMbps, 12)
-            compare(quality.itemAt(9).enabled, false)
-            compare(quality.itemAt(4).enabled, false)
-            compare(quality.itemAt(8).checked, true)
+            compare(menu.itemAt(3).enabled, false)
+            compare(menu.itemAt(2).checked, true)
             const position = menu.itemAt(1).mapToItem(root, 0, 0)
             testBridge.videoSettingsNotice = "未能应用画面设置"
             testBridge.videoSettingsPending = false
-            tryCompare(quality.itemAt(9), "enabled", true)
+            tryCompare(menu.itemAt(3), "enabled", true)
             verify(waitForRendering(menu.contentItem), "Render the rejected request")
             compare(menu.itemAt(1).mapToItem(root, 0, 0), position)
-            compare(quality.itemAt(9).checked, false)
+            compare(menu.itemAt(3).checked, false)
             clickOutside(menu)
         }
         function test_outsideClickIsConsumed() {
             const menu = openMenu()
-            const quality = qualityMenu(menu)
-            const slider = openSlider(quality, 4)
+            const peripherals = menu.menuAt(4)
+            mouseClick(menu.itemAt(4))
+            tryCompare(peripherals, "opened", true)
+            const slider = openSlider(peripherals, 1)
             keyClick(Qt.Key_End)
-            compare(slider.value, 100)
+            compare(slider.value, 300)
             const point = Qt.point(menu.margins / 2, Math.min(root.height, root.Window.window.height) / 2)
             verify(!menu.containsOverlayPoint(point), "Click inside the window and outside all three menus")
             mouseClick(root, point.x, point.y)
@@ -334,10 +337,9 @@ Item {
         }
 
         function test_bitrateSlider() {
-            const menu = openMenu()
-            const quality = qualityMenu(menu)
-            const slider = openSlider(quality, 4)
-            const readout = findChild(quality.menuAt(4), "settingReadout")
+            const menu = openMenu(bitrateComponent)
+            const slider = openSlider(menu, 4)
+            const readout = findChild(menu.menuAt(4), "settingReadout")
             verify(!!readout, "Object exists")
             compare(slider.value, 12)
             keyClick(Qt.Key_Home)
@@ -347,10 +349,10 @@ Item {
             keyClick(Qt.Key_Left)
             compare(readout.text, "99 Mbps")
             keyClick(Qt.Key_Escape)
-            tryCompare(quality.menuAt(4), "visible", false)
+            tryCompare(menu.menuAt(4), "visible", false)
             compare(menu.chainVisible, true)
             compare(testBridge.requests.length, 0)
-            openSlider(quality, 4)
+            openSlider(menu, 4)
             compare(slider.value, 12)
             keyClick(Qt.Key_Right)
             compare(slider.value, 13)
@@ -364,9 +366,9 @@ Item {
 
         function test_mouseSpeedSlider() {
             const menu = openMenu()
-            const peripherals = menu.menuAt(5)
+            const peripherals = menu.menuAt(4)
             verify(!!peripherals, "Object exists")
-            mouseClick(menu.itemAt(5))
+            mouseClick(menu.itemAt(4))
             tryCompare(peripherals, "opened", true)
             const slider = openSlider(peripherals, 1)
             compare(slider.value, 100)
@@ -393,24 +395,26 @@ Item {
         }
         function test_smallWindowScrolling() {
             root.Window.window.height = 360
-            const menu = openMenu()
-            const quality = qualityMenu(menu)
-            verify(quality.height <= 344)
-            mouseWheel(quality.contentItem, 100, 150, 0, -1200)
-            tryVerify(() => quality.contentItem.contentY > 0)
-            tryCompare(quality.contentItem, "moving", false)
-            const item = quality.itemAt(11)
-            const position = item.mapToItem(quality.contentItem, 0, 0)
-            verify(position.y >= 0 && position.y + item.height <= quality.contentItem.height)
+            const modes = Array.from({length: 15}, (_, i) => ({
+                label: (1280 + i * 16) + " × 720", value: i, width: 1280 + i * 16, height: 720
+            }))
+            testBridge.videoOptions = Object.assign({}, testBridge.videoOptions, {resolutions: modes})
+            const menu = openMenu(resolutionComponent)
+            verify(menu.height <= 344)
+            mouseWheel(menu.contentItem, 100, 150, 0, -1200)
+            tryVerify(() => menu.contentItem.contentY > 0)
+            tryCompare(menu.contentItem, "moving", false)
+            const item = menu.itemAt(menu.count - 1)
+            const position = item.mapToItem(menu.contentItem, 0, 0)
+            verify(position.y >= 0 && position.y + item.height <= menu.contentItem.height)
             mouseClick(item)
-            tryCompare(testBridge, "videoSettingsPending", true)
-            compare(testBridge.requests, [["fps", 144]])
+            tryCompare(testBridge, "requests", [["resolution", 1504, 720]])
         }
         function cleanup() {
             root.Window.window.height = root.normalHeight
         }
         function test_keyboardAndRightEdge() {
-            const menu = openMenu(root.width - 30)
+            const menu = openMenu(menuComponent, root.width - 30)
             menu.forceActiveFocus()
             keyClick(Qt.Key_Down)
             keyClick(Qt.Key_Right)

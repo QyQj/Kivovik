@@ -6,7 +6,13 @@ ToolBar {
     id: bar
 
     required property Window targetWindow
+    required property TitleBarActions quickActions
     required property bool menuOpen
+    required property real statusWidth
+    readonly property bool compactActions: remainingWidth < quickActions.labeledWidth + centerButton.labeledWidth + 64
+    readonly property bool narrow: width < 740
+    readonly property real captionWidth: narrow ? 34 : 46
+    readonly property real remainingWidth: width - statusWidth - 3 * captionWidth - centerButton.Layout.rightMargin
     readonly property bool maximized: targetWindow.visibility === Window.Maximized
     readonly property alias dragRegion: title
     readonly property alias maximizeButton: maximize
@@ -33,7 +39,8 @@ ToolBar {
 
         Label {
             id: title
-            leftPadding: 16
+            Layout.leftMargin: bar.statusWidth
+            leftPadding: 10
             rightPadding: 8
             verticalAlignment: Text.AlignVCenter
             text: bar.targetWindow.title
@@ -42,31 +49,42 @@ ToolBar {
             Layout.fillWidth: true
             Layout.fillHeight: true
         }
+        LayoutItemProxy { target: bar.quickActions }
         ToolButton {
             id: centerButton
             objectName: "controlCenterButton"
+            readonly property real labeledWidth: centerText.implicitWidth + 30
+            readonly property bool compact: bar.remainingWidth < bar.quickActions.implicitWidth + labeledWidth + 32
             text: qsTr("控制中心")
+            Accessible.name: text
+            ToolTip.visible: compact && (hovered || visualFocus)
+            ToolTip.text: text
             onClicked: bar.controlCenterRequested(centerButton)
+            leftPadding: compact ? 8 : 6
+            rightPadding: leftPadding
             topPadding: bar.maximized ? 8 : 4
             bottomPadding: topPadding
             implicitHeight: implicitContentHeight + topPadding + bottomPadding
-            Layout.rightMargin: 8
+            Layout.rightMargin: bar.narrow ? 4 : 8
 
             contentItem: RowLayout {
                 spacing: 8
                 Label {
+                    id: centerText
+                    visible: !centerButton.compact
                     text: centerButton.text
                     Accessible.ignored: true
                 }
                 Label {
-                    text: "\ue70d"
+                    text: centerButton.compact ? "\ue713" : "\ue70d"
                     font.family: "Segoe Fluent Icons"
-                    font.pixelSize: 10
+                    font.pixelSize: centerButton.compact ? 16 : 10
                     Accessible.ignored: true
                 }
             }
         }
         CaptionButton {
+            Layout.preferredWidth: bar.captionWidth
             text: "\ue921"
             Accessible.name: qsTr("最小化")
             onClicked: bar.targetWindow.showMinimized()
@@ -74,12 +92,14 @@ ToolBar {
         }
         CaptionButton {
             id: maximize
+            Layout.preferredWidth: bar.captionWidth
             text: bar.maximized ? "\ue923" : "\ue922"
             Accessible.name: bar.maximized ? qsTr("还原") : qsTr("最大化")
             onClicked: bar.toggleMaximized()
             Layout.fillHeight: true
         }
         CaptionButton {
+            Layout.preferredWidth: bar.captionWidth
             text: "\ue8bb"
             closeAction: true
             Accessible.name: qsTr("关闭")

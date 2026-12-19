@@ -38,6 +38,7 @@ struct DesktopPresentation::Impl : QObject {
     const QString& message() const { return frameMessage; }
     const QString& diagnostics() const { return diagnosticText; }
     const QString& stats() const { return videoStats; }
+    const CodecLoad& codecLoad() const { return displayedLoad; }
 
     void resetVideo();
     void decodeDesktop(EncodedVideoFrame frame);
@@ -105,6 +106,7 @@ private:
     VideoClock::duration longestGap{};
     VideoClock::duration displayedGap{};
     int decodedThisSecond = 0;
+    CodecLoad intervalLoad, displayedLoad;
     std::optional<int> displayedFps;
     QSize displayedSourceSize;
     std::uint32_t displayedEncodeTimeUs = 0;
@@ -125,6 +127,14 @@ private:
     void commitPresentation(QueuedPresent next, VideoClock::time_point now);
     void presentDesktop(DecodedVideoFrame image, VideoCodec codec, VideoEncoder encoder,
                         bool streamStart, bool localCursor, bool chroma444, bool nativeHevc444, std::uint32_t encodeTimeUs);
+    void publishCodecLoad(bool reset = false)
+    {
+        const auto sample = std::exchange(intervalLoad, {});
+        const auto next = reset ? CodecLoad{} : sample;
+        if (next == displayedLoad) return;
+        displayedLoad = next;
+        notify(DesktopEvent::codecLoad);
+    }
     void clearDesktop(const QString& message = {});
 };
 
@@ -232,6 +242,7 @@ bool DesktopPresentation::Impl::setMinimized(bool minimized)
 {
     if (remoteMinimized == minimized) return false;
     remoteMinimized = minimized;
+    publishCodecLoad(true);
     if (controlling()) {
         session.post([minimized](Session& current) { current.setVideoPaused(minimized); });
         reportFrame({}, minimized ? "minimized" : "restored");
@@ -523,6 +534,10 @@ void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoCloc
         lastDiagnosticSample = now;
     }
     session.controllerProgress().submittedFrame.store(timing.frame.number, std::memory_order_relaxed);
+    if (next.streamStart || view.recovery != RecoveryStage::none || view.videoSettingsPending)
+        publishCodecLoad(true);
+    else
+        intervalLoad.observe(next.fps, next.encodeTimeUs, next.image.decodeTimeUs);
     presentDesktop(std::move(next.image), next.codec, next.encoder, next.streamStart,
         next.localCursor, next.chroma444, next.nativeHevc444, next.encodeTimeUs);
     if (view.recovery == RecoveryStage::restoring) {
@@ -620,6 +635,7 @@ void DesktopPresentation::Impl::sampleDesktopStats()
     if (remoteMinimized || desktopImages.size().isEmpty()) return;
     const auto elapsed = std::chrono::duration<double>(now - lastFpsSample).count();
     if (elapsed < 1.0) return;
+    publishCodecLoad();
     displayedFps = qRound(decodedThisSecond / elapsed);
     displayedGap = std::exchange(longestGap, {});
     if (lastDesktopFrame != VideoClock::time_point{})
@@ -687,6 +703,7 @@ void DesktopPresentation::Impl::refreshDesktopStats()
 void DesktopPresentation::Impl::clearDesktop(const QString& message)
 {
     discardPresentations();
+    publishCodecLoad(true);
     displayedLocalCursor = false;
     displayedSourceSize = {};
     if (!desktopImages.size().isEmpty() || frameMessage != message) {
@@ -718,6 +735,7 @@ QString DesktopPresentation::source() const { return impl->source(); }
 const QString& DesktopPresentation::message() const { return impl->message(); }
 const QString& DesktopPresentation::diagnostics() const { return impl->diagnostics(); }
 const QString& DesktopPresentation::stats() const { return impl->stats(); }
+const CodecLoad& DesktopPresentation::codecLoad() const { return impl->codecLoad(); }
 void DesktopPresentation::resetVideo() { impl->resetVideo(); }
 void DesktopPresentation::decodeDesktop(EncodedVideoFrame frame) { impl->decodeDesktop(std::move(frame)); }
 void DesktopPresentation::sampleDesktopStats() { impl->sampleDesktopStats(); }

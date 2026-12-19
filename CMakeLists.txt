@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(Kivovik VERSION 0.5.46 LANGUAGES C CXX)
+project(Kivovik VERSION 0.5.53 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_GENERATOR MATCHES "^Ninja")
     message(FATAL_ERROR "Kivovik requires Windows, MSVC and Ninja.")
@@ -141,6 +141,9 @@ qt_add_qml_module(Kivovik
         qml/ConnectionSessionCard.qml
         qml/PairedDeviceRow.qml
         qml/remote/RemoteWindow.qml
+        qml/remote/ConnectionStatusBar.qml
+        qml/remote/ConnectionAlertButton.qml
+        qml/remote/ConnectionDetails.qml
         qml/remote/RecoveryOverlay.qml
         qml/remote/FullScreenBar.qml
         qml/remote/FileWindow.qml
@@ -150,6 +153,9 @@ qt_add_qml_module(Kivovik
         qml/remote/ControlMenu.qml
         qml/remote/SettingMenuItem.qml
         qml/remote/SelectionMenu.qml
+        qml/remote/BitrateMenu.qml
+        qml/remote/FrameRateMenu.qml
+        qml/remote/ResolutionMenu.qml
         qml/remote/MenuSectionLabel.qml
         qml/remote/NumericSettingMenu.qml
         qml/remote/QualityMenu.qml
@@ -158,6 +164,8 @@ qt_add_qml_module(Kivovik
         qml/remote/ControlCenterMenu.qml
         qml/remote/CaptionButton.qml
         qml/remote/RemoteDesktopSurface.qml
+        qml/remote/TitleBarButton.qml
+        qml/remote/TitleBarActions.qml
         qml/remote/RemoteTitleBar.qml
         qml/remote/StreamDebugPanel.qml
 )

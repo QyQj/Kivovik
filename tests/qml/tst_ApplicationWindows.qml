@@ -50,6 +50,14 @@ Item {
         property string statusText: ""
         property string desktopSource: ""
         property string desktopStats: ""
+        property int connectionSeconds: 0
+        property real controlRttMs: -1
+        property real rttVariationMs: -1
+        property real videoLossPercent: -1
+        property int bandwidthDeficitPercent: 0
+        property int codecFrameRate: 0
+        property real peakEncodeMs: 0
+        property real peakDecodeMs: 0
         property string desktopMessage: ""
         property string inputNotice: ""
         property string streamDiagnostic: ""
@@ -57,6 +65,10 @@ Item {
         property int cursorRendering: 0
         property int gameMouseSpeedPercent: 100
         property int shortcutMode: 0
+        property var videoRequest: []
+        function changeVideoBitrate(value, custom) { videoRequest = ["bitrate", value, custom] }
+        function changeVideoFrameRate(value) { videoRequest = ["fps", value] }
+        function changeVideoResolution(width, height) { videoRequest = ["resolution", width, height] }
         property int disconnects: 0
         property int releases: 0
         property int resumes: 0
@@ -144,6 +156,11 @@ Item {
             bridge.listening = false
             bridge.statusText = ""
             bridge.desktopSource = ""
+            bridge.desktopStats = ""
+            bridge.connectionSeconds = 0
+            bridge.controlRttMs = bridge.rttVariationMs = bridge.videoLossPercent = -1
+            bridge.bandwidthDeficitPercent = bridge.codecFrameRate = 0
+            bridge.peakEncodeMs = bridge.peakDecodeMs = 0
             bridge.fits = 0
             bridge.recoveryStage = ""
             bridge.pairing = bridge.authorizing = bridge.gameMouse = false
@@ -285,6 +302,308 @@ Item {
             waitForRendering(bridge.titleLabel, 1000)
             compare(bridge.fits, 3)
         }
+        function test_connectionQuality() {
+            connectAs(true)
+            const bar = findChild(remote, "connectionStatusBar")
+            const signalButton = findChild(remote, "connectionSignal")
+            const duration = findChild(remote, "connectionTime")
+            const delay = findChild(remote, "latencyAlert")
+            const jitter = findChild(remote, "variationAlert")
+            const loss = findChild(remote, "lossAlert")
+            verify(!!bar && !!signalButton && !!duration && !!delay && !!jitter && !!loss, "Object exists")
+            tryCompare(bar, "visible", true)
+            compare(bar.level, 0)
+            compare(duration.text, "00:00:00")
+            bridge.connectionSeconds = 90123
+            compare(duration.text, "25:02:03")
+            for (const [ms, level] of [[0.5, 4], [30, 4], [31, 3], [60, 3], [61, 2], [99, 2], [100, 1]]) {
+                bridge.controlRttMs = ms
+                compare(bar.level, level)
+                compare(delay.visible, level === 1)
+            }
+            bridge.rttVariationMs = 30
+            bridge.videoLossPercent = 2.99
+            verify(jitter.visible && !loss.visible)
+            bridge.videoLossPercent = 3
+            verify(delay.severity === 1 && jitter.severity === 1 && loss.severity === 1)
+            bridge.controlRttMs = 140
+            bridge.rttVariationMs = 45
+            bridge.videoLossPercent = 5
+            verify(delay.severity === 2 && jitter.severity === 2 && loss.severity === 2)
+            bridge.controlRttMs = 185
+            bridge.rttVariationMs = 61
+            bridge.videoLossPercent = 10
+            verify(delay.severity === 3 && jitter.severity === 3 && loss.severity === 3)
+            remote.showNormal()
+            tryCompare(remote, "visibility", Window.Windowed)
+            remote.width = remote.minimumWidth
+            remote.height = remote.minimumHeight
+            tryVerify(() => bridge.titleLabel.x >= bar.x + bar.width)
+            bridge.desktopStats = Array(18).fill("UDP").join("\n")
+            mouseClick(loss)
+            tryCompare(remote, "detailsOpen", true)
+            const details = findChild(remote, "connectionDetails")
+            const stats = findChild(remote, "connectionStats")
+            verify(!!details && !!stats, "Object exists")
+            compare(stats.text, bridge.desktopStats)
+            tryVerify(() => details.height > 0 && details.height < details.implicitHeight)
+            const scroll = findChild(remote, "connectionDetailsScroll")
+            verify(!!scroll, "Object exists")
+            mouseWheel(scroll, 150, 80, 0, -120)
+            tryVerify(() => scroll.contentItem.contentY > 0)
+            bridge.controlRttMs = 12
+            bridge.rttVariationMs = 0
+            bridge.videoLossPercent = -1
+            verify(!delay.visible && !jitter.visible && !loss.visible)
+            mouseClick(signalButton)
+            tryCompare(remote, "detailsOpen", false)
+            signalButton.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Space)
+            tryCompare(remote, "detailsOpen", true)
+            keyClick(Qt.Key_Escape)
+            tryCompare(remote, "detailsOpen", false)
+        }
+
+        function test_streamAlerts() {
+            connectAs(true)
+            const bar = findChild(remote, "connectionStatusBar")
+            const bandwidth = findChild(remote, "bandwidthAlert")
+            const encode = findChild(remote, "encodeAlert")
+            const decode = findChild(remote, "decodeAlert")
+            const center = findChild(remote, "controlCenterButton")
+            verify(!!bar && !!bandwidth && !!encode && !!decode && !!center, "Object exists")
+            tryCompare(bar, "visible", true)
+            verify(!bandwidth.visible && !encode.visible && !decode.visible)
+            bridge.codecFrameRate = 50
+            for (const [deficit, ms, severity] of [[39, 39.99, 0], [40, 40, 1], [60, 80, 2], [80, 120, 3]]) {
+                bridge.bandwidthDeficitPercent = deficit
+                bridge.peakEncodeMs = bridge.peakDecodeMs = ms
+                compare(bandwidth.severity, severity)
+                compare(encode.severity, severity)
+                compare(decode.severity, severity)
+            }
+            bridge.codecFrameRate = 60
+            bridge.peakEncodeMs = 18
+            bridge.peakDecodeMs = 32
+            verify(!encode.visible && !decode.visible)
+            bridge.peakEncodeMs = 34
+            bridge.peakDecodeMs = 67
+            compare(encode.severity, 1)
+            compare(decode.severity, 2)
+            verify(encode.ink !== decode.ink && decode.ink !== bandwidth.ink && encode.ink !== bandwidth.ink)
+            bridge.controlRttMs = 125
+            bridge.rttVariationMs = 67
+            bridge.videoLossPercent = 5
+            remote.showNormal()
+            tryCompare(remote, "visibility", Window.Windowed)
+            remote.width = remote.minimumWidth
+            remote.height = remote.minimumHeight
+            tryCompare(center, "compact", true)
+            tryVerify(() => bridge.titleLabel.x >= bar.x + bar.width && bridge.titleLabel.width > 20)
+            let right = bridge.titleLabel.mapToItem(remote.contentItem, bridge.titleLabel.width, 0).x
+            for (const name of ["bitrateButton", "frameRateButton", "resolutionButton", "fileTransferButton", "fullScreenButton"]) {
+                const button = findChild(remote, name)
+                verify(!!button, "Object exists")
+                verify(button.visible && button.compact && button.glyph.length > 0)
+                const left = button.mapToItem(remote.contentItem, 0, 0).x
+                verify(left >= right && button.width >= 24)
+                right = left + button.width
+            }
+            verify(center.mapToItem(remote.contentItem, 0, 0).x >= right)
+            for (const alert of [bandwidth, encode, decode]) {
+                mouseClick(alert)
+                tryCompare(remote, "detailsOpen", true)
+                const details = findChild(remote, "connectionDetails")
+                verify(!!details, "Object exists")
+                compare(details.alerts.length, 6)
+                mouseClick(alert)
+                tryCompare(remote, "detailsOpen", false)
+            }
+            bridge.codecFrameRate = 30
+            verify(!encode.visible && decode.visible)
+            bridge.peakDecodeMs = 0
+            bridge.bandwidthDeficitPercent = 0
+            verify(!bandwidth.visible && !decode.visible)
+            tryCompare(center, "compact", false)
+        }
+
+        function test_connectionDetailsInput() {
+            connectAs(true)
+            tryCompare(remote, "active", true)
+            remote.showNormal()
+            tryCompare(remote, "visibility", Window.Windowed)
+            remote.width = 630
+            remote.height = 520
+            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
+            bridge.desktopChanged()
+            const area = bridge.inputArea
+            const signalButton = findChild(remote, "connectionSignal")
+            verify(!!signalButton, "Object exists")
+            tryVerify(() => area.enabled && area.height > 300)
+            mouseClick(signalButton)
+            tryCompare(remote, "detailsOpen", true)
+            const details = findChild(remote, "connectionDetails")
+            verify(!!details, "Object exists")
+            mouseMove(area, area.width / 2, area.height - 50)
+            tryCompare(area, "pointerInVideo", true)
+            bridge.clicks = 0
+            bridge.inputEngaged = bridge.capturing = true
+            mouseMove(details, 200, 30)
+            tryCompare(bridge, "inputEngaged", false)
+            mouseClick(details, 200, 30)
+            tryCompare(bridge, "clicks", 0)
+            const close = findChild(remote, "closeConnectionDetails")
+            verify(!!close, "Object exists")
+            mouseClick(close)
+            tryCompare(remote, "detailsOpen", false)
+            tryCompare(bridge, "clicks", 0)
+            remote.showFullScreen()
+            tryCompare(remote, "fullScreen", true)
+            mouseClick(signalButton)
+            tryCompare(remote, "detailsOpen", true)
+            bridge.controlling = false
+            bridge.recoveryStage = "grace"
+            bridge.statusChanged()
+            tryCompare(remote, "detailsOpen", false)
+            tryCompare(signalButton, "visible", false)
+        }
+
+        function test_titleVideoSettings_data() {
+            return [{tag: "window", fullScreen: false}, {tag: "fullscreen", fullScreen: true}]
+        }
+        function test_titleVideoSettings(data) {
+            connectAs(true)
+            tryCompare(remote, "active", true)
+            const bitrate = findChild(remote, "bitrateButton")
+            const frameRate = findChild(remote, "frameRateButton")
+            const resolution = findChild(remote, "resolutionButton")
+            const center = findChild(remote, "controlCenterMenu")
+            verify(!!bitrate && !!frameRate && !!resolution && !!center, "Object exists")
+            verify(!bitrate.enabled && !frameRate.enabled && !resolution.enabled)
+            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
+            bridge.desktopChanged()
+            tryCompare(bridge.inputArea, "enabled", true)
+            if (data.fullScreen) {
+                bridge.toggleFullScreenRequested()
+                tryCompare(remote, "fullScreen", true)
+                bridge.inputReleased()
+            }
+            tryCompare(bitrate, "visible", true)
+            const original = bridge.videoOptions
+            try {
+                bridge.videoOptions = Object.assign({}, original, {
+                    codecs: [{label: "H.264", value: 0, hardware: true, software: true}],
+                    resolutions: [{label: "1920 × 1080", value: "native", width: 1920, height: 1080},
+                                  {label: "1280 × 720", value: "720p", width: 1280, height: 720}],
+                    display: "native", maxFrameRate: 90
+                })
+                verify(waitForRendering(bitrate))
+                compare(bitrate.text, qsTr("12 Mbps"))
+                compare(frameRate.text, qsTr("60 FPS"))
+                compare(resolution.text, qsTr("1920 × 1080"))
+                const before = bridge.releases
+                mouseClick(bitrate)
+                tryCompare(bitrate.menu, "opened", true)
+                compare(center.visible, false)
+                compare(bitrate.menu.count, 5)
+                verify(bridge.releases > before)
+                tryCompare(bridge.inputArea, "enabled", false)
+                mouseClick(bitrate.menu.itemAt(2))
+                tryCompare(bridge, "videoRequest", ["bitrate", 14, false])
+                bridge.videoSettingsPending = true
+                tryCompare(bitrate.menu.itemAt(2), "enabled", false)
+                compare(bitrate.menu.itemAt(2).checked, false)
+                compare(bitrate.text, qsTr("12 Mbps"))
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {bitrateMbps: 14})
+                bridge.videoSettingsPending = false
+                tryCompare(bitrate.menu.itemAt(2), "checked", true)
+                tryCompare(bitrate, "text", qsTr("14 Mbps"))
+                mouseClick(bitrate.menu.itemAt(4))
+                tryCompare(bitrate.menu.menuAt(4), "opened", true)
+                const slider = findChild(bitrate.menu.menuAt(4), "settingSlider")
+                verify(!!slider, "Object exists")
+                tryCompare(slider, "activeFocus", true)
+                keyClick(Qt.Key_Right)
+                keyClick(Qt.Key_Return)
+                tryCompare(bridge, "videoRequest", ["bitrate", 15, true])
+                const clicks = bridge.clicks
+                mouseClick(remote.contentItem, remote.width / 2, remote.height - 24)
+                tryCompare(remote, "controlCenterVisible", false)
+                compare(bridge.clicks, clicks)
+                tryCompare(bridge.inputArea, "enabled", !data.fullScreen)
+
+                mouseClick(frameRate)
+                tryCompare(frameRate.menu, "opened", true)
+                compare(frameRate.menu.count, 6)
+                compare(frameRate.menu.itemAt(2).checked, true)
+                compare(frameRate.menu.itemAt(4).enabled, false)
+                mouseClick(frameRate.menu.itemAt(3))
+                tryCompare(bridge, "videoRequest", ["fps", 90])
+                compare(frameRate.text, qsTr("60 FPS"))
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {frameRate: 90})
+                tryCompare(frameRate, "text", qsTr("90 FPS"))
+                keyClick(Qt.Key_Escape)
+                tryCompare(remote, "controlCenterVisible", false)
+
+                mouseClick(resolution)
+                tryCompare(resolution.menu, "opened", true)
+                compare(resolution.menu.itemAt(0).checked, true)
+                mouseClick(resolution.menu.itemAt(1))
+                tryCompare(bridge, "videoRequest", ["resolution", 1280, 720])
+                compare(resolution.text, qsTr("1920 × 1080"))
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {display: "720p"})
+                tryCompare(resolution, "text", qsTr("1280 × 720"))
+                bridge.recoveryStage = "waiting"
+                bridge.statusChanged()
+                tryCompare(remote, "controlCenterVisible", false)
+                tryCompare(resolution, "enabled", false)
+            } finally {
+                bridge.videoOptions = original
+                bridge.videoSettingsPending = false
+                bridge.videoRequest = []
+            }
+        }
+        function test_titleValuesAtMinimumWidth() {
+            connectAs(true)
+            remote.showNormal()
+            tryCompare(remote, "visibility", Window.Windowed)
+            const bitrate = findChild(remote, "bitrateButton")
+            const fps = findChild(remote, "frameRateButton")
+            const resolution = findChild(remote, "resolutionButton")
+            const files = findChild(remote, "fileTransferButton")
+            verify(!!bitrate && !!fps && !!resolution && !!files, "Object exists")
+            const original = bridge.videoOptions
+            try {
+                bridge.videoOptions = Object.assign({}, original, {
+                    codecs: [{label: "H.264", value: 0, hardware: true, software: true}],
+                    resolutions: [{label: "跟随被控机当前分辨率", value: "auto", width: 0, height: 0},
+                                  {label: "3840 × 2160", value: "4k", width: 3840, height: 2160}],
+                    display: "auto", bitrateMbps: 100, frameRate: 144
+                })
+                remote.width = 1120
+                tryCompare(resolution, "text", qsTr("跟随被控机"))
+                compare(resolution.hint, qsTr("分辨率 · 跟随被控机当前分辨率"))
+                compare(bitrate.text, qsTr("100 Mbps"))
+                compare(fps.text, qsTr("144 FPS"))
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {display: "4k"})
+                tryCompare(resolution, "text", qsTr("3840 × 2160"))
+
+                remote.width = remote.minimumWidth
+                tryCompare(files, "compact", true)
+                tryCompare(bitrate, "text", qsTr("100M"))
+                compare(bitrate.hint, qsTr("码率上限 · 100 Mbps"))
+                compare(fps.text, qsTr("144 FPS"))
+                compare(resolution.text, qsTr("3840×2160"))
+                for (const button of [bitrate, fps, resolution]) {
+                    verify(button.glyph.length > 0)
+                    tryCompare(button, "compact", false)
+                    tryVerify(() => button.width >= Math.floor(button.labeledWidth))
+                }
+                tryVerify(() => bridge.titleLabel.width > 20)
+            } finally {
+                bridge.videoOptions = original
+            }
+        }
         function test_remoteTitleBar() {
             connectAs(true)
             const title = bridge.titleLabel
@@ -304,7 +623,10 @@ Item {
 
             remote.showMaximized()
             tryCompare(title, "height", 40)
-            remote.showFullScreen()
+            const fullScreen = findChild(remote, "fullScreenButton")
+            verify(!!fullScreen, "Object exists")
+            mouseClick(fullScreen)
+            tryCompare(remote, "fullScreen", true)
             tryCompare(title, "visible", false)
         }
         function test_windowTitles() {
@@ -345,16 +667,26 @@ Item {
         }
         function test_fileWindowBelongsToSession() {
             connectAs(true)
-            const menu = findChild(remote, "controlCenterMenu")
-            verify(!!menu, "Control center is available")
-            menu.filesRequested()
+            const files = findChild(remote, "fileTransferButton")
+            verify(!!files, "Object exists")
+            tryCompare(remote, "active", true)
+            verify(waitForRendering(files))
+            mouseClick(files)
+            tryVerify(() => !!bridge.files.targetWindow)
             const target = bridge.files.targetWindow
             verify(!!target)
             tryCompare(target, "visible", true)
             target.close()
             tryCompare(target, "visible", false)
             compare(bridge.disconnects, 0)
-            menu.filesRequested()
+            remote.requestActivate()
+            tryCompare(remote, "active", true)
+            bridge.toggleFullScreenRequested()
+            tryCompare(remote, "fullScreen", true)
+            bridge.inputReleased()
+            tryCompare(files, "visible", true)
+            verify(waitForRendering(files))
+            mouseClick(files)
             compare(bridge.files.targetWindow, target)
             tryCompare(target, "visible", true)
             bridge.controlling = bridge.connected = false
@@ -422,6 +754,9 @@ Item {
             const bar = findChild(remote.contentItem, "fullScreenBar")
             verify(!!bar, "Floating toolbar available")
             compare(bar.visible, false)
+            const files = findChild(remote, "fileTransferButton")
+            verify(!!files, "Object exists")
+            tryCompare(files, "visible", false)
             bridge.inputReleased()
             tryCompare(bar, "visible", true)
             tryVerify(() => bar.width > 160 && bar.height > 20, 2000, "Toolbar has usable dimensions")
@@ -432,7 +767,10 @@ Item {
             tryCompare(bar, "visible", false)
             bridge.inputReleased()
             tryCompare(bar, "visible", true)
-            mouseClick(findChild(bar, "exitFullScreen"))
+            const exitButton = findChild(bar, "exitFullScreen")
+            verify(!!exitButton, "Object exists")
+            verify(waitForRendering(exitButton))
+            mouseClick(exitButton)
             tryCompare(remote, "visibility", Window.Maximized)
             compare(bridge.disconnects, 0)
             remote.close()

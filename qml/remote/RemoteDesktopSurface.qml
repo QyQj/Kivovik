@@ -30,29 +30,16 @@ Rectangle {
         text: surface.bridge.desktopMessage || qsTr("正在等待远端画面…")
     }
 
-    Column {
+    StreamDebugPanel {
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         anchors.margins: 8
         width: 300
-        spacing: 4
-
-        StreamDebugPanel {
-            width: parent.width
-            textColor: "#ffdc9f"
-            lines: [
-                surface.bridge.inputNotice || (surface.bridge.capturing
-                    ? (surface.bridge.gameMouse ? qsTr("游戏鼠标") : qsTr("桌面指针")) : ""),
-                surface.bridge.videoSettingsPending ? qsTr("正在应用画面设置…") : surface.bridge.videoSettingsNotice,
-                surface.bridge.streamDiagnostic
-            ].join("\n").split("\n").filter(line => line.length > 0)
-        }
-
-        StreamDebugPanel {
-            width: parent.width
-            textColor: "#ffffff"
-            lines: surface.bridge.desktopStats ? surface.bridge.desktopStats.split("\n") : []
-        }
+        textColor: "#ffdc9f"
+        lines: [
+            surface.bridge.inputNotice,
+            surface.bridge.videoSettingsPending ? qsTr("正在应用画面设置…") : surface.bridge.videoSettingsNotice
+        ].join("\n").split("\n").filter(line => line.length > 0)
     }
 
     MouseArea {

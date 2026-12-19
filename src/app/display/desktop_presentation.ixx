@@ -6,13 +6,14 @@ class QString;
 class QSize;
 }
 
+export import kivovik.codec_load;
 import kivovik.session;
 import kivovik.desktop_images;
 import std;
 
 namespace kivovik {
 
-export enum class DesktopEvent { frame, stats, diagnostics, status, releaseInput };
+export enum class DesktopEvent { frame, stats, codecLoad, diagnostics, status, releaseInput };
 
 export class DesktopPresentation {
 public:
@@ -32,6 +33,7 @@ public:
     const QString& message() const;
     const QString& diagnostics() const;
     const QString& stats() const;
+    const CodecLoad& codecLoad() const;
 
     void resetVideo();
     void decodeDesktop(EncodedVideoFrame frame);

@@ -13,8 +13,9 @@ ApplicationWindow {
     minimumWidth: 580
     minimumHeight: 360
     property bool sessionShown: false
+    property bool detailsOpen: false
     readonly property bool recovering: bridge.recoveryStage.length > 0
-    readonly property bool controlCenterVisible: controlCenter.chainVisible
+    readonly property bool controlCenterVisible: controlCenter.chainVisible || sessionActions.menuOpen
 
     readonly property bool fullScreen: visibility === Window.FullScreen
     property bool released: false
@@ -43,6 +44,11 @@ ApplicationWindow {
             if (remoteWindow.fitOnFirstFrame && remoteWindow.bridge.desktopSource.length > 0)
                 remoteWindow.fitRestoredWindow()
         }
+    }
+
+    function openFiles() {
+        bridge.release()
+        bridge.files.openWindow(filesWindow)
     }
 
     function toggleFullScreen() {
@@ -86,13 +92,24 @@ ApplicationWindow {
 
     FileWindow { id: filesWindow; bridge: remoteWindow.bridge }
 
+    TitleBarActions {
+        id: sessionActions
+        enabled: !remoteWindow.recovering
+        bridge: remoteWindow.bridge
+        fullScreen: remoteWindow.fullScreen
+        compact: fullScreen || titleBar.compactActions
+        availableWidth: fullScreen
+            ? remoteWindow.width - 2 * (connectionBar.x + connectionBar.width) - floatingBar.otherControlsWidth
+            : titleBar.remainingWidth - 64
+        onFilesRequested: remoteWindow.openFiles()
+        onFullScreenRequested: remoteWindow.toggleFullScreen()
+    }
+
     ControlCenterMenu {
         id: controlCenter
         objectName: "controlCenterMenu"
         bridge: remoteWindow.bridge
         targetWindow: remoteWindow
-        onToggleFullScreenRequested: remoteWindow.toggleFullScreen()
-        onFilesRequested: remoteWindow.bridge.files.openWindow(filesWindow)
     }
 
     Connections {
@@ -103,14 +120,18 @@ ApplicationWindow {
                 remoteWindow.released = true
         }
         function onRateWarning(targetMbps, limitMbps) {
-            warning.text = qsTr("网络持续降速，当前目标 %1 Mbps，上限 %2 Mbps。可在画质菜单调整。")
+            warning.text = qsTr("网络持续降速，当前目标 %1 Mbps，上限 %2 Mbps。可点击「码率」调整上限。")
                 .arg(targetMbps.toFixed(1)).arg(limitMbps)
             warningTimer.restart()
         }
         function onStatusChanged() {
             const recovering = remoteWindow.bridge.recoveryStage.length > 0
-            if (recovering) {
+            if (recovering || !remoteWindow.bridge.controlling) {
+                remoteWindow.detailsOpen = false
                 controlCenter.dismiss()
+                sessionActions.dismiss()
+            }
+            if (recovering) {
                 warningTimer.stop()
                 hideDelay.stop()
                 remoteWindow.released = false
@@ -126,7 +147,6 @@ ApplicationWindow {
                 remoteWindow.released = false
                 hideDelay.stop()
                 warningTimer.stop()
-                controlCenter.dismiss()
                 remoteWindow.hide()
             }
         }
@@ -137,9 +157,11 @@ ApplicationWindow {
         spacing: 0
         RemoteTitleBar {
             id: titleBar
+            quickActions: sessionActions
             visible: !remoteWindow.fullScreen
             enabled: !remoteWindow.recovering
             menuOpen: remoteWindow.controlCenterVisible
+            statusWidth: connectionBar.x + connectionBar.width
             Layout.fillWidth: true
             targetWindow: remoteWindow
             onControlCenterRequested: button => controlCenter.popup(button, 0, button.height)
@@ -156,6 +178,54 @@ ApplicationWindow {
                             && !remoteWindow.controlCenterVisible && !remoteWindow.switching
                             && !remoteWindow.bridge.files.opening && !floatingBar.visible
         }
+    }
+
+    ConnectionStatusBar {
+        id: connectionBar
+        objectName: "connectionStatusBar"
+        x: 8
+        y: floating ? 8 : Math.round((titleBar.height - height) / 2)
+        visible: remoteWindow.sessionShown && !remoteWindow.recovering
+        enabled: !remoteWindow.bridge.gameMouse || !remoteWindow.bridge.inputEngaged
+        elapsedSeconds: remoteWindow.bridge.connectionSeconds
+        rttMs: remoteWindow.bridge.controlRttMs
+        variationMs: remoteWindow.bridge.rttVariationMs
+        lossPercent: remoteWindow.bridge.videoLossPercent
+        bandwidthDeficitPercent: remoteWindow.bridge.bandwidthDeficitPercent
+        codecFrameRate: remoteWindow.bridge.codecFrameRate
+        peakEncodeMs: remoteWindow.bridge.peakEncodeMs
+        peakDecodeMs: remoteWindow.bridge.peakDecodeMs
+        compact: !floating && remoteWindow.width < 680
+        floating: remoteWindow.fullScreen
+        expanded: remoteWindow.detailsOpen
+        onToggleRequested: remoteWindow.detailsOpen = !remoteWindow.detailsOpen
+    }
+
+    Loader {
+        x: connectionBar.x
+        y: (remoteWindow.fullScreen ? connectionBar.y + connectionBar.height : titleBar.height) + 6
+        width: Math.min(376, remoteWindow.width - 16)
+        height: Math.min(implicitHeight, remoteWindow.height - y - 8)
+        active: remoteWindow.detailsOpen
+        enabled: connectionBar.enabled
+        sourceComponent: ConnectionDetails {
+            objectName: "connectionDetails"
+            stats: remoteWindow.bridge.desktopStats
+            diagnostic: remoteWindow.bridge.streamDiagnostic
+            capturing: remoteWindow.bridge.capturing
+            gameMouse: remoteWindow.bridge.gameMouse
+            quality: connectionBar.quality
+            signalColor: connectionBar.signalColor
+            alerts: connectionBar.alerts
+            onCloseRequested: remoteWindow.detailsOpen = false
+        }
+    }
+
+    Shortcut {
+        sequence: "Esc"
+        enabled: remoteWindow.active && remoteWindow.detailsOpen && !remoteWindow.controlCenterVisible
+                 && !remoteWindow.bridge.inputEngaged
+        onActivated: remoteWindow.detailsOpen = false
     }
 
     Item {
@@ -187,7 +257,7 @@ ApplicationWindow {
                     remoteWindow.bridge.enterSurface()
             })
         }
-        onExitRequested: remoteWindow.toggleFullScreen()
+        quickActions: sessionActions
     }
     Timer { id: hideDelay; interval: 500 }
     ToolTip {

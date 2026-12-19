@@ -28,6 +28,7 @@ target_sources(kivovik_phase_one_tests
         input/keyboard_route.cpp
         session/background_host.cpp
         session/clipboard.cpp
+        session/connection_metrics.cpp
         session/file_transfer.cpp
         session/rate_guidance.cpp
         session/session_authorization.cpp

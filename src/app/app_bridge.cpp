@@ -16,6 +16,7 @@ import kivovik.session;
 import kivovik.desktop_images;
 import kivovik.desktop_presentation;
 import kivovik.video_preferences;
+import kivovik.connection_metrics;
 import kivovik.rate_guidance;
 import kivovik.remote_input;
 import kivovik.remote_title_bar;
@@ -59,6 +60,14 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString desktopMessage READ desktopMessage NOTIFY desktopChanged)
     Q_PROPERTY(QString streamDiagnostic READ streamDiagnostic NOTIFY streamDiagnosticChanged)
     Q_PROPERTY(QString desktopStats READ desktopStats NOTIFY desktopStatsChanged)
+    Q_PROPERTY(int connectionSeconds READ connectionSeconds NOTIFY connectionMetricsChanged)
+    Q_PROPERTY(double controlRttMs READ controlRttMs NOTIFY connectionMetricsChanged)
+    Q_PROPERTY(double rttVariationMs READ rttVariationMs NOTIFY connectionMetricsChanged)
+    Q_PROPERTY(double videoLossPercent READ videoLossPercent NOTIFY connectionMetricsChanged)
+    Q_PROPERTY(int bandwidthDeficitPercent READ bandwidthDeficitPercent NOTIFY connectionMetricsChanged)
+    Q_PROPERTY(double peakEncodeMs READ peakEncodeMs NOTIFY codecLoadChanged)
+    Q_PROPERTY(double peakDecodeMs READ peakDecodeMs NOTIFY codecLoadChanged)
+    Q_PROPERTY(int codecFrameRate READ codecFrameRate NOTIFY codecLoadChanged)
     Q_PROPERTY(QVariantMap videoOptions READ videoOptions NOTIFY videoOptionsChanged)
     Q_PROPERTY(bool videoSettingsPending READ videoSettingsPending NOTIFY statusChanged)
     Q_PROPERTY(QString videoSettingsNotice READ videoSettingsNotice NOTIFY statusChanged)
@@ -69,6 +78,7 @@ public:
             switch (event) {
             case DesktopEvent::frame: emit desktopChanged(); break;
             case DesktopEvent::stats: emit desktopStatsChanged(); break;
+            case DesktopEvent::codecLoad: emit codecLoadChanged(); break;
             case DesktopEvent::diagnostics: emit streamDiagnosticChanged(); break;
             case DesktopEvent::status: refreshStatus(); break;
             case DesktopEvent::releaseInput: release(); break;
@@ -230,6 +240,14 @@ public:
             qWarning() << "Cannot open stream log folder" << directory;
     }
     QString desktopStats() const { return presentation.stats(); }
+    int connectionSeconds() const { return metrics.seconds; }
+    double controlRttMs() const { return metrics.rttMs; }
+    double rttVariationMs() const { return metrics.variationMs; }
+    double videoLossPercent() const { return metrics.lossPercent; }
+    int bandwidthDeficitPercent() const { return metrics.bandwidthDeficitPercent; }
+    double peakEncodeMs() const { return presentation.codecLoad().peakEncodeMs; }
+    double peakDecodeMs() const { return presentation.codecLoad().peakDecodeMs; }
+    int codecFrameRate() const { return presentation.codecLoad().frameRate; }
     QVariantMap videoOptions() const
     {
         auto options = videoOptionsFor(view);
@@ -482,6 +500,8 @@ signals:
     void devicesChanged();
     void desktopChanged();
     void desktopStatsChanged();
+    void connectionMetricsChanged();
+    void codecLoadChanged();
     void streamDiagnosticChanged();
     void videoOptionsChanged();
     void gameMouseSpeedChanged();
@@ -490,6 +510,7 @@ signals:
 private:
     int shortcutSetting = 0;
     WindowMode windowMode;
+    ConnectionMetrics metrics;
     RateGuidance rateGuidance;
     bool trustedRefreshPending = false;
     SessionService session;
@@ -554,6 +575,11 @@ private:
         syncPreferences();
     }
 
+    void refreshConnectionMetrics()
+    {
+        if (metrics.update(view, std::chrono::steady_clock::now(), presentation.minimized())) emit connectionMetricsChanged();
+    }
+
     void refreshStatus()
     {
         clipboard.setSession(view);
@@ -606,6 +632,7 @@ private:
             emit videoOptionsChanged();
         }
         if (current != previousStatus) {
+            refreshConnectionMetrics();
             previousStatus = std::move(current);
             emit statusChanged();
         }
@@ -646,11 +673,13 @@ private:
     void sessionUpdated()
     {
         auto snapshot = session.takeUpdate();
-        const auto previousLoss = view.videoPacketLossPercent;
-        const auto previousTarget = view.hostTargetBps;
+        const bool newSample = view.hostSampleReceived != snapshot.status.hostSampleReceived
+            || view.videoRoundTrip != snapshot.status.videoRoundTrip
+            || view.videoPacketLossPercent != snapshot.status.videoPacketLossPercent;
+        const bool targetChanged = view.hostTargetBps != snapshot.status.hostTargetBps;
         view = std::move(snapshot.status);
-        if ((previousLoss != view.videoPacketLossPercent || previousTarget != view.hostTargetBps)
-            && controlling() && presentation.hasFrame())
+        if (newSample) refreshConnectionMetrics();
+        if ((newSample || targetChanged) && controlling() && presentation.hasFrame())
             presentation.refreshDesktopStats();
         hostCaptureError = std::move(snapshot.captureError);
         refreshStatus();
@@ -677,6 +706,7 @@ private:
         }
         if (!resolving) {
             input.takeInputWhenReady();
+            refreshConnectionMetrics();
             presentation.sampleDesktopStats();
             if (controlAvailable() && presentation.hasFrame() && view.videoCapabilities) {
                 const auto now = std::chrono::steady_clock::now();

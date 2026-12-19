@@ -5,8 +5,10 @@ import QtQuick.Layouts
 ToolBar {
     id: bar
     required property bool released
+    required property TitleBarActions quickActions
+    readonly property real otherControlsWidth: leftPadding + rightPadding + 2 * actions.spacing
+                                               + menuButton.implicitWidth + resumeButton.implicitWidth
     signal resumeRequested()
-    signal exitRequested()
     signal menuRequested(Item button)
     hoverEnabled: true
     implicitWidth: actions.implicitWidth + leftPadding + rightPadding
@@ -15,21 +17,18 @@ ToolBar {
         id: actions
         anchors.fill: parent
         spacing: 4
+        LayoutItemProxy { target: bar.quickActions }
         ToolButton {
             id: menuButton
             text: qsTr("控制中心")
             onClicked: bar.menuRequested(menuButton)
         }
         ToolButton {
+            id: resumeButton
             objectName: "resumeInput"
             text: qsTr("继续接管")
             visible: bar.released
             onClicked: bar.resumeRequested()
-        }
-        ToolButton {
-            objectName: "exitFullScreen"
-            text: qsTr("退出全屏")
-            onClicked: bar.exitRequested()
         }
     }
 }
