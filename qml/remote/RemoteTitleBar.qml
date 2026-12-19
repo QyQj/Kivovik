@@ -11,6 +11,7 @@ ToolBar {
     required property real statusWidth
     readonly property bool compactActions: remainingWidth < quickActions.labeledWidth + centerButton.labeledWidth + 64
     readonly property bool narrow: width < 740
+    readonly property real reservedTitleWidth: narrow ? 24 : 32
     readonly property real captionWidth: narrow ? 34 : 46
     readonly property real remainingWidth: width - statusWidth - 3 * captionWidth - centerButton.Layout.rightMargin
     readonly property bool maximized: targetWindow.visibility === Window.Maximized
@@ -54,7 +55,7 @@ ToolBar {
             id: centerButton
             objectName: "controlCenterButton"
             readonly property real labeledWidth: centerText.implicitWidth + 30
-            readonly property bool compact: bar.remainingWidth < bar.quickActions.implicitWidth + labeledWidth + 32
+            readonly property bool compact: bar.remainingWidth < bar.quickActions.implicitWidth + labeledWidth + bar.reservedTitleWidth
             text: qsTr("控制中心")
             Accessible.name: text
             ToolTip.visible: compact && (hovered || visualFocus)

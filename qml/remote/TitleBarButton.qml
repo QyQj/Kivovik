@@ -12,10 +12,11 @@ ToolButton {
     property string hint: text
     property ControlMenu menu: null
 
-    readonly property real labelPadding: dense ? 4 : 10
-    readonly property real labeledWidth: iconShape.implicitWidth + row.spacing + label.implicitWidth + 2 * labelPadding
+    readonly property real labelPadding: dense ? 2 : 10
+    readonly property real glyphSize: dense ? 16 : 20
+    readonly property real labeledWidth: glyphSize + row.spacing + label.implicitWidth + 2 * labelPadding
 
-    implicitWidth: compact ? 28 : labeledWidth
+    implicitWidth: compact ? (dense ? 24 : 28) : labeledWidth
     implicitHeight: Math.max(28, implicitContentHeight + 6)
     leftPadding: compact ? 4 : labelPadding
     rightPadding: leftPadding
@@ -31,12 +32,13 @@ ToolButton {
 
     contentItem: RowLayout {
         id: row
-        spacing: button.dense ? 4 : 6
+        spacing: button.dense ? 2 : 6
         Shape {
-            id: iconShape
             Layout.alignment: Qt.AlignCenter
-            implicitWidth: 20
-            implicitHeight: 20
+            Layout.preferredWidth: button.glyphSize
+            Layout.preferredHeight: button.glyphSize
+            transformOrigin: Item.TopLeft
+            scale: button.glyphSize / 20
             preferredRendererType: Shape.CurveRenderer
             ShapePath {
                 strokeColor: button.palette.buttonText

@@ -117,7 +117,7 @@ void checkAudioSessions()
 
     std::atomic<unsigned> opened{}, rendered{}, stopped{};
     std::atomic<bool> changeInput{}, changeOutput{};
-    std::atomic<bool> stall{}, unavailable{}, skipCapture{};
+    std::atomic<bool> stall{}, unavailable{}, skipCapture{}, silent{};
     Devices devices;
     devices.capture = [&](std::stop_token stop, const auto& consume) {
         if (unavailable) throw std::runtime_error("No output device");
@@ -130,7 +130,11 @@ void checkAudioSessions()
             frame.deviceTime = std::chrono::steady_clock::now() - 5ms;
             frame.rawDeviceTime = frame.deviceTime + 275ms;
             if (skipCapture.exchange(false)) frame.firstSample += 12 * audio::samplesPerChannel;
-            if (!stall) consume(frame);
+            if (!stall) {
+                auto captured = frame;
+                if (silent) captured.samples.fill(0);
+                consume(captured);
+            }
             frame.firstSample += 240;
             std::this_thread::sleep_for(5ms);
         }
@@ -149,14 +153,15 @@ void checkAudioSessions()
         return DeviceStats{};
     };
     Session controller(L"audio-controller", {}, AuthorizationPolicy::explicitApproval, devices);
-    Session host(L"audio-host", {}, AuthorizationPolicy::explicitApproval, devices);
+    Session host(L"audio-host", [](InputEvent) { return true; }, AuthorizationPolicy::explicitApproval, devices);
     openDesktop(controller, host);
     require(host.status().audioSharing && controller.status().audioAllowed && controller.status().audioRequested,
             "Remote control approval enables sharing and playback by default");
     const auto waitAudio = [&] {
         const auto before = rendered.load();
         waitFor(controller, host, [&] {
-            return controller.status().audioActive && host.status().audioActive && rendered >= before + 5;
+            return controller.status().audioActive && controller.status().audioPlaying
+                && host.status().audioActive && rendered >= before + 5;
         }, "Receive decoded audio over authenticated UDP");
         require(host.status().audioReservedBps == audio::wireRate(false, controller.status().audioQuality,
                                                                  host.status().audioParity),
@@ -164,7 +169,7 @@ void checkAudioSessions()
     };
     const auto waitStopped = [&] {
         waitFor(controller, host, [&] {
-            return !controller.status().audioActive && !host.status().audioReservedBps;
+            return !controller.status().audioActive && !controller.status().audioPlaying && !host.status().audioReservedBps;
         }, "Stop both workers and release audio bandwidth");
     };
     waitAudio();
@@ -203,6 +208,23 @@ void checkAudioSessions()
         return v.audioOffsetMs && v.audioSettled && v.audioBufferMs && v.audioWireKbps;
     }, "Match TLS audio time with an actually presented frame and publish playout counters");
     require(std::abs(*controller.status().audioOffsetMs) < 150, "Keep raw loopback QPC out of audio marks");
+    capture(controller, host);
+    controller.sendInput({InputKind::wheel, 120});
+    waitFor(controller, host, [&] {
+        const auto& status = controller.status();
+        return status.audioPlaying && status.mouseActive && !status.keyboardActive;
+    }, "A scroll lights only the mouse alongside playing audio");
+    controller.sendInput({InputKind::keyDown, 0x1e});
+    silent = true;
+    waitFor(controller, host, [&] {
+        const auto& status = controller.status();
+        return status.audioActive && !status.audioPlaying && !status.mouseActive && status.keyboardActive;
+    }, "A held key stays active after the mouse goes idle and the audio stream goes silent");
+    silent = false;
+    waitAudio();
+    controller.releaseInput();
+    require(!controller.status().keyboardActive && !controller.status().mouseActive && controller.status().audioPlaying,
+            "Releasing input clears both input indicators without interrupting playback");
     controller.setVideoPaused(true);
     waitStopped();
     controller.setVideoPaused(false);

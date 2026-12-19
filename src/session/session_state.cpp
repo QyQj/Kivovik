@@ -98,6 +98,8 @@ struct Context : QObject {
     std::atomic<MouseMode> hostInputMode{MouseMode::desktop};
     std::atomic<std::uint32_t> hostInputGeneration{};
     std::mutex inputSendMutex;
+    std::set<std::int32_t> sentKeysDown, sentButtonsDown;
+    Clock::time_point lastKeyboardInput{}, lastMouseInput{};
     std::atomic<bool> inputSendActive{};
     std::atomic<std::uint32_t> inputGeneration{};
     std::uint64_t inputEpoch = 0;
@@ -210,6 +212,7 @@ struct Context : QObject {
     void receiveOnController(InputEvent event, bool releaseAck);
     bool handleInputControl(const QJsonObject& message);
     void stopSendingInput();
+    void sampleInputActivity(Clock::time_point now);
     void samplePointer(Clock::time_point now);
     void sampleCursor(Clock::time_point now);
     bool readCursor();

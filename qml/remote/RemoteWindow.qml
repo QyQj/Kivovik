@@ -102,7 +102,7 @@ ApplicationWindow {
         compact: fullScreen || titleBar.compactActions
         availableWidth: fullScreen
             ? remoteWindow.width - 2 * (connectionBar.x + connectionBar.width) - floatingBar.otherControlsWidth
-            : titleBar.remainingWidth - 64
+            : titleBar.remainingWidth - titleBar.reservedTitleWidth - 32
         onFilesRequested: remoteWindow.openFiles()
         onFullScreenRequested: remoteWindow.toggleFullScreen()
     }
@@ -190,6 +190,9 @@ ApplicationWindow {
         y: floating ? 8 : Math.round((titleBar.height - height) / 2)
         visible: remoteWindow.sessionShown && !remoteWindow.recovering
         enabled: !remoteWindow.bridge.gameMouse || !remoteWindow.bridge.inputEngaged
+        audioPlaying: remoteWindow.bridge.audioPlaying
+        mouseActive: remoteWindow.bridge.mouseActive
+        keyboardActive: remoteWindow.bridge.keyboardActive
         elapsedSeconds: remoteWindow.bridge.connectionSeconds
         rttMs: remoteWindow.bridge.controlRttMs
         variationMs: remoteWindow.bridge.rttVariationMs
@@ -198,7 +201,7 @@ ApplicationWindow {
         codecFrameRate: remoteWindow.bridge.codecFrameRate
         peakEncodeMs: remoteWindow.bridge.peakEncodeMs
         peakDecodeMs: remoteWindow.bridge.peakDecodeMs
-        compact: !floating && remoteWindow.width < 680
+        compact: !floating && remoteWindow.width < 760
         floating: remoteWindow.fullScreen
         expanded: remoteWindow.detailsOpen
         onToggleRequested: remoteWindow.detailsOpen = !remoteWindow.detailsOpen

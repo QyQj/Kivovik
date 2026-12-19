@@ -95,13 +95,18 @@ struct Channel::Impl {
                         if (result == Playout::Result::waiting) {
                             const auto report = playout->report();
                             if (report.underruns) drift.rebuffer();
-                            stats.playback({}, 0, 0, 0, report);
+                            stats.playback({}, 0, 0, 0, false, report);
                         } else {
                             const auto pending = std::chrono::duration<double, std::milli>(at - TransportClock::now()).count();
                             const auto queued = playout->queuedSamples(frame.firstSample) / 48.;
                             const auto depth = queued + std::clamp(pending, 0., 100.);
                             frame.correctionPpm = at == TransportTime{} ? 0 : drift.update(depth, bufferTargetMs.load());
-                            stats.playback(at, frame.firstSample, int(std::lround(depth)), frame.correctionPpm, playout->report());
+                            // Ignore the residual noise of decoded silence below -60 dBFS.
+                            const bool audible = std::ranges::any_of(frame.samples, [](float sample) {
+                                return std::abs(sample) >= .001f;
+                            });
+                            stats.playback(at, frame.firstSample, int(std::lround(depth)), frame.correctionPpm,
+                                           audible, playout->report());
                         }
                         return true;
                     });

@@ -141,6 +141,7 @@ qt_add_qml_module(Kivovik
         qml/ConnectionSessionCard.qml
         qml/PairedDeviceRow.qml
         qml/remote/RemoteWindow.qml
+        qml/remote/ActivityIcon.qml
         qml/remote/ConnectionStatusBar.qml
         qml/remote/ConnectionAlertButton.qml
         qml/remote/ConnectionDetails.qml

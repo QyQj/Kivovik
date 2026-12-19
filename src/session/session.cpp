@@ -182,6 +182,7 @@ void session_detail::Context::update()
         }
     }
     if (view.state == SessionState::controlling) sampleVideo(now);
+    if (inputSendActive) sampleInputActivity(now);
     samplePointer(now);
     sampleCursor(now);
 }

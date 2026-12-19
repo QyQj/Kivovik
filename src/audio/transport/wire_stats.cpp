@@ -43,11 +43,12 @@ public:
         metrics_.rawDeviceTime = raw;
     }
 
-    void playback(stream::TransportTime at, std::uint64_t sample, int bufferMs, int ppm, const Report& report)
+    void playback(stream::TransportTime at, std::uint64_t sample, int bufferMs, int ppm, bool audible, const Report& report)
     {
         std::lock_guard lock(mutex_);
         metrics_.deviceTime = at;
         metrics_.deviceSample = sample;
+        if (audible) metrics_.lastAudible = at;
         metrics_.bufferMs = bufferMs;
         metrics_.correctionPpm = ppm;
         metrics_.received = report;

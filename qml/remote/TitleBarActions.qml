@@ -77,6 +77,7 @@ RowLayout {
         text: qsTr("文件传输")
         glyph: "M6 16 H3 Q2 16 2 15 V4 Q2 3 3 3 H7 L9 5 H17 Q18 5 18 6 V7 M9 10 H18 M16 8 L18 10 L16 12 M18 15 H9 M11 13 L9 15 L11 17"
         compact: actions.compact
+        dense: actions.denseValues
         onClicked: actions.filesRequested()
     }
     TitleBarButton {
@@ -87,6 +88,7 @@ RowLayout {
         glyph: actions.fullScreen ? "M3 8 H8 V3 M12 3 V8 H17 M17 12 H12 V17 M8 17 V12 H3"
                                   : "M3 8 V3 H8 M12 3 H17 V8 M17 12 V17 H12 M8 17 H3 V12"
         compact: actions.compact && !actions.fullScreen
+        dense: actions.denseValues
         onClicked: actions.fullScreenRequested()
     }
 }

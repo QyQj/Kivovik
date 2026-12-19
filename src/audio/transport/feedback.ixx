@@ -31,6 +31,7 @@ struct Metrics {
     unsigned parity{};
     stream::TransportTime deviceTime{};
     stream::TransportTime rawDeviceTime{};
+    stream::TransportTime lastAudible{};
     std::uint64_t deviceSample{};
     int bufferMs{}, correctionPpm{};
 };

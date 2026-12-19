@@ -77,6 +77,7 @@ void session_detail::Context::stopAudio(bool notify, std::wstring message)
     sound.reset();
     audioKey.clear();
     view.audioActive = false;
+    view.audioPlaying = false;
     view.audioParity = 0;
     view.audioSync.reset();
     view.audioOffsetMs.reset();

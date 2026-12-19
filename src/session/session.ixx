@@ -89,6 +89,9 @@ struct SessionStatus {
     bool audioAllowed = false;
     bool audioRequested = false;
     bool audioActive = false;
+    bool audioPlaying = false;
+    bool mouseActive = false;
+    bool keyboardActive = false;
     unsigned audioReservedBps = 0;
     bool adaptiveAudio = false;
     audio::Quality audioPreference = audio::Quality::standard;

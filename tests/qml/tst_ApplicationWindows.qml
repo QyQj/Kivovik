@@ -35,6 +35,9 @@ Item {
         property bool pairing: false
         property bool authorizing: false
         property bool listening: false
+        property bool audioPlaying: false
+        property bool mouseActive: false
+        property bool keyboardActive: false
         property bool audioAllowed: false
         property bool audioRequested: false
         property string audioStatus: ""
@@ -165,6 +168,7 @@ Item {
             bridge.statusText = ""
             bridge.desktopSource = ""
             bridge.desktopStats = ""
+            bridge.audioPlaying = bridge.mouseActive = bridge.keyboardActive = false
             bridge.connectionSeconds = 0
             bridge.controlRttMs = bridge.rttVariationMs = bridge.videoLossPercent = -1
             bridge.bandwidthDeficitPercent = bridge.codecFrameRate = 0
@@ -340,6 +344,37 @@ Item {
             tryCompare(remote, "visibility", Window.Windowed)
             waitForRendering(bridge.titleLabel, 1000)
             compare(bridge.fits, 3)
+        }
+        function test_activityIcons() {
+            connectAs(true)
+            const audio = findChild(remote, "audioActivity")
+            const mouse = findChild(remote, "mouseActivity")
+            const keyboard = findChild(remote, "keyboardActivity")
+            verify(!!audio && !!mouse && !!keyboard, "Object exists")
+            tryVerify(() => audio.visible && mouse.visible && keyboard.visible)
+            const gray = audio.dark ? "#a1a1a1" : "#767676"
+            const green = audio.dark ? "#50e2aa" : "#06734d"
+            compare(audio.ink, gray)
+            compare(mouse.ink, gray)
+            compare(keyboard.ink, gray)
+            bridge.audioPlaying = true
+            compare(audio.ink, green)
+            compare(mouse.ink, gray)
+            bridge.mouseActive = true
+            compare(mouse.ink, green)
+            compare(keyboard.ink, gray)
+            remote.showFullScreen()
+            tryCompare(remote, "visibility", Window.FullScreen)
+            bridge.audioPlaying = false
+            bridge.keyboardActive = true
+            compare(audio.ink, gray)
+            compare(mouse.ink, green)
+            bridge.mouseActive = false
+            compare(mouse.ink, gray)
+            compare(keyboard.ink, green)
+            verify(audio.visible && mouse.visible && keyboard.visible)
+            bridge.keyboardActive = false
+            compare(keyboard.ink, gray)
         }
         function test_connectionQuality() {
             connectAs(true)

@@ -86,6 +86,10 @@ void session_detail::Context::closeInput()
     {
         std::lock_guard lock(inputSendMutex);
         inputSendActive = false;
+        sentKeysDown.clear();
+        sentButtonsDown.clear();
+        lastKeyboardInput = lastMouseInput = {};
+        view.keyboardActive = view.mouseActive = false;
         ++inputEpoch;
     }
     hostInputCaptured = false;
@@ -204,6 +208,14 @@ void session_detail::Context::receiveOnController(InputEvent event, bool release
     }
 }
 
+void session_detail::Context::sampleInputActivity(Clock::time_point now)
+{
+    constexpr auto hold = std::chrono::milliseconds(300);
+    std::lock_guard lock(inputSendMutex);
+    view.keyboardActive = !sentKeysDown.empty() || now - lastKeyboardInput < hold;
+    view.mouseActive = !sentButtonsDown.empty() || now - lastMouseInput < hold;
+}
+
 void session_detail::Context::samplePointer(Clock::time_point now)
 {
     if (!incoming || !remoteCaptured || requestedMode != MouseMode::automatic
@@ -315,7 +327,14 @@ void Session::sendInput(InputEvent event)
     std::lock_guard lock(state.inputSendMutex);
     if (!state.inputSendActive) return;
     event.modeGeneration = state.inputGeneration;
-    if (state.input.send(event)) return;
+    if (state.input.send(event)) {
+        const bool key = event.kind == InputKind::keyDown || event.kind == InputKind::keyUp;
+        auto& pressed = key ? state.sentKeysDown : state.sentButtonsDown;
+        if (event.kind == InputKind::keyDown || event.kind == InputKind::buttonDown) pressed.insert(event.x);
+        if (event.kind == InputKind::keyUp || event.kind == InputKind::buttonUp) pressed.erase(event.x);
+        (key ? state.lastKeyboardInput : state.lastMouseInput) = Clock::now();
+        return;
+    }
     state.inputSendActive = false;
     QMetaObject::invokeMethod(&state, [&state, epoch = state.inputEpoch] {
         if (state.inputEpoch != epoch) return;

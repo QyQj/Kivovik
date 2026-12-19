@@ -35,6 +35,9 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString peerName READ peerName NOTIFY statusChanged)
     Q_PROPERTY(QString pairingCode READ pairingCode NOTIFY statusChanged)
     Q_PROPERTY(bool listening READ listening NOTIFY statusChanged)
+    Q_PROPERTY(bool audioPlaying READ audioPlaying NOTIFY activityChanged)
+    Q_PROPERTY(bool mouseActive READ mouseActive NOTIFY activityChanged)
+    Q_PROPERTY(bool keyboardActive READ keyboardActive NOTIFY activityChanged)
     Q_PROPERTY(bool audioAllowed READ audioAllowed NOTIFY statusChanged)
     Q_PROPERTY(bool audioRequested READ audioRequested NOTIFY statusChanged)
     Q_PROPERTY(QString audioStatus READ audioStatus NOTIFY statusChanged)
@@ -146,6 +149,9 @@ public:
     QString peerName() const { return QString::fromStdWString(view.peerName); }
     QString pairingCode() const { return QString::fromStdString(view.pairingCode); }
     bool listening() const { return view.listenEnabled; }
+    bool audioPlaying() const { return view.audioPlaying; }
+    bool mouseActive() const { return view.mouseActive; }
+    bool keyboardActive() const { return view.keyboardActive; }
     bool audioAllowed() const { return view.audioAllowed; }
     bool audioRequested() const { return view.audioRequested; }
     bool adaptiveAudio() const { return view.adaptiveAudio; }
@@ -501,6 +507,7 @@ signals:
     void devicesChanged();
     void desktopChanged();
     void desktopStatsChanged();
+    void activityChanged();
     void connectionMetricsChanged();
     void codecLoadChanged();
     void streamDiagnosticChanged();
@@ -537,6 +544,7 @@ private:
     QString localMessage;
     QString discoveryMessage;
     QVariantList previousStatus;
+    std::array<bool, 3> previousActivity{};
     DesktopPresentation presentation;
     RemoteInput input;
 
@@ -618,6 +626,8 @@ private:
                 view = session.call([settings](Session& current) { current.requestVideoSettings(settings); });
         }
 
+        const std::array activity{audioPlaying(), mouseActive(), keyboardActive()};
+        if (std::exchange(previousActivity, activity) != activity) emit activityChanged();
         QVariantList current{statusText(), peerName(), pairingCode(), listening(), busy(), pairing(),
                              authorizing(), connected(), controlAvailable(), capturing(), inputEngaged(),
                              audioAllowed(), audioRequested(), audioStatus(),

@@ -35,6 +35,7 @@ void session_detail::Context::sendAudioMark(const EncodedVideoFrame& frame, std:
 void session_detail::Context::sampleAudio(Clock::time_point now)
 {
     audioMetrics = sound->metrics();
+    view.audioPlaying = now - audioMetrics.lastAudible < 150ms;
     view.audioParity = audioMetrics.parity;
     if (view.audioSync) {
         view.audioOffsetMs = view.audioSync->measure(now, audioMetrics.deviceSample, audioMetrics.deviceTime);
