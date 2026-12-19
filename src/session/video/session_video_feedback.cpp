@@ -64,7 +64,11 @@ void session_detail::Context::applyCongestionDecision()
 
 congestion::Traffic session_detail::Context::videoTraffic() const
 {
-    auto traffic = videoSender->traffic(congestionControl->decision().currentBps);
+    const auto videoTarget = std::max(1.0, congestionControl->decision().currentBps - view.audioReservedBps);
+    auto traffic = videoSender->traffic(videoTarget);
+    // Preserve the video-only appLimited/awaitingAck decisions on a static desktop.
+    traffic.sentBps += audioMetrics.sentBps;
+    traffic.sustainedSentBps += audioMetrics.sustainedBps;
     traffic.videoPaused = videoPaused;
     if (videoPaused) traffic.appLimited = true;
     traffic.drsAtLowestTier = drsAtLowestTier;
@@ -83,8 +87,15 @@ void session_detail::Context::readMediaReport(const stream::SenderFeedback& feed
     const auto count = feedback.receivedPackets + feedback.lostPackets;
     if (count) view.videoPacketLossPercent = 100.0 * feedback.lostPackets / count;
     const auto traffic = videoTraffic();
+    auto delivery = feedback.delivery;
+    if (delivery.bytes && !traffic.appLimited && audioMetrics.deliveredBps > 0) {
+        // Project the latest receiver byte delta onto the video delivery span.
+        // Never feed an audio-only sample, RTT, loss sequence or ACK into video.
+        const auto span = std::max(delivery.ackElapsed, delivery.sendElapsed);
+        delivery.bytes += std::uint64_t(audioMetrics.deliveredBps * span.count() / 8'000'000.);
+    }
     congestionControl->onFeedback(std::chrono::duration_cast<congestion::Time>(now.time_since_epoch()),
-        {.rtt = feedback.rtt, .delivery = feedback.delivery, .groups = feedback.groups,
+        {.rtt = feedback.rtt, .delivery = delivery, .groups = feedback.groups,
          .receivedPackets = feedback.receivedPackets, .lostPackets = feedback.lostPackets,
          .maxLossRun = feedback.maxLossRun, .latestLostSeq = feedback.latestLostSeq,
          .highestSentSeq = feedback.highestSentSeq}, traffic);

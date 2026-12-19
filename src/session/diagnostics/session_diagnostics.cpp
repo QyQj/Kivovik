@@ -79,6 +79,17 @@ void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emp
             sample.insert("wireTargetBps", qint64(rate.wireTargetBps));
             sample.insert("encoderBudgetBps", qint64(rate.encoderBps));
             sample.insert("audioReservedBps", qint64(s.view.audioReservedBps));
+            if (s.view.audioReservedBps) {
+                const auto& audio = s.audioMetrics;
+                sample.insert("audioDataBytes", qint64(audio.sentData));
+                sample.insert("audioParityBytes", qint64(audio.sentParity));
+                sample.insert("audioFeedbackBytes", qint64(audio.feedbackBytes));
+                sample.insert("audioDeliveredBps", qint64(audio.deliveredBps));
+                sample.insert("audioMissing", qint64(audio.received.missing));
+                sample.insert("audioRecovered", qint64(audio.received.recovered));
+                sample.insert("audioPlcMs", qint64(audio.received.plcMs));
+                sample.insert("audioLateParity", qint64(audio.received.lateParity));
+            }
             sample.insert("sustainablePacingBps", qint64(rate.currentBps) - s.view.audioReservedBps);
             sample.insert("sentWireBps", qint64(s.sentBps));
             sample.insert("targetBitrate", qint64(rate.encoderBps));

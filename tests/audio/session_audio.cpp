@@ -28,6 +28,10 @@ void openDesktop(Session& controller, Session& host, bool share)
 void checkAudioBudget()
 {
     static_assert(audio::wireRate(false) == 230'400 && audio::wireRate(true) == 262'400);
+    using enum audio::Quality;
+    static_assert(audio::wireRate(false, smooth) == 115'200 && audio::wireRate(true, smooth, 1) == 196'800);
+    static_assert(audio::wireRate(false, standard, 1) == 288'000 && audio::wireRate(true, standard, 2) == 393'600);
+    static_assert(audio::wireRate(false, high) == 358'400 && audio::wireRate(true, high, 2) == 585'600);
     for (bool ipv6 : {false, true}) {
         congestion::EjyCc cc({.userCapBps = 8'000'000, .initialBps = 8'000'000, .minEncoderBps = 400'000,
                               .ipv6 = ipv6});
@@ -76,8 +80,11 @@ void checkBlockedAudio()
 }
 }
 
+void checkAudioNetwork();
+
 void checkAudioSessions()
 {
+    checkAudioNetwork();
     checkAudioPackets();
     checkAudioBudget();
     checkBlockedAudio();
@@ -122,7 +129,9 @@ void checkAudioSessions()
         waitFor(controller, host, [&] {
             return controller.status().audioActive && host.status().audioActive && rendered >= before + 5;
         }, "Receive decoded audio over authenticated UDP");
-        require(host.status().audioReservedBps == 230'400, "Reserve full IPv4 audio wire rate");
+        require(host.status().audioReservedBps == audio::wireRate(false, controller.status().audioQuality,
+                                                                 host.status().audioParity),
+                "Reserve negotiated IPv4 audio wire rate");
     };
     const auto waitStopped = [&] {
         waitFor(controller, host, [&] {
@@ -178,6 +187,14 @@ void checkAudioSessions()
     waitStopped();
     controller.requestAudio(true);
     waitAudio();
+    require(controller.status().adaptiveAudio && host.status().adaptiveAudio, "Negotiate adaptive sound");
+    for (const auto quality : {audio::Quality::smooth, audio::Quality::high, audio::Quality::standard}) {
+        controller.selectAudioQuality(quality);
+        waitAudio();
+        require(controller.status().audioQuality == quality && controller.status().audioPreference == quality
+                && host.status().audioQuality == quality && !host.status().audioParity,
+                "Reopen audio with fresh keys and the negotiated Opus profile");
+    }
     controller.disconnect();
     const auto last = rendered.load();
     waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "Stop capture on disconnect");

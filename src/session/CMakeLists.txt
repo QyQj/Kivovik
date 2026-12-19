@@ -12,6 +12,7 @@ target_sources(kivovik_core
     PRIVATE
         session.cpp
         control/session_audio.cpp
+        control/audio_allocation.cpp
         control/session_clipboard.cpp
         control/session_control.cpp
         control/session_files.cpp

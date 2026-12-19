@@ -1,6 +1,9 @@
 module kivovik.audio_transport;
 
 import :playout;
+import :packetizer;
+import :report_codec;
+import :wire_stats;
 import kivovik.audio;
 import kivovik.transport;
 import std;
@@ -13,12 +16,15 @@ namespace {
 constexpr std::byte hello{1}, ready{2}, confirm{3};
 constexpr auto timeout = 1500ms;
 
+bool isFeedback(const PacketHeader& h)
+{
+    return h.type == PacketType::Feedback && h.flags == encryptedFlag && h.fecK == 1 && !h.fecM
+        && !h.shardStride && !h.shardIndex && !h.dataShards && !h.frameId;
+}
+
 bool isSignal(const OpenedPacket& packet, std::byte code)
 {
-    const auto& h = packet.header;
-    return h.type == PacketType::Feedback && h.flags == encryptedFlag && h.fecK == 1 && !h.fecM
-        && !h.shardStride && !h.shardIndex && !h.dataShards && !h.frameId
-        && packet.payload.size() == 1 && packet.payload.front() == code;
+    return isFeedback(packet.header) && packet.payload.size() == 1 && packet.payload.front() == code;
 }
 }
 
@@ -27,7 +33,11 @@ struct Channel::Impl {
     std::optional<PacketProtection> protection;
     std::atomic<LinkState> state{LinkState::opening};
     std::mutex captureMutex;
-    std::array<Frame, groupFrames> captureQueue;
+    Quality quality{Quality::standard};
+    bool adaptive{};
+    WireStats stats;
+    std::atomic<unsigned> requestedParity{};
+    std::array<Frame, 4> captureQueue;
     std::size_t head{}, queued{};
     std::optional<Playout> playout;
     std::stop_source stop;
@@ -53,7 +63,7 @@ struct Channel::Impl {
 
     void openDevice(bool sender, Devices devices)
     {
-        if (!sender) playout.emplace();
+        if (!sender) playout.emplace(quality, adaptive, endpoint.ipv6());
         device = std::jthread([this, sender, devices = std::move(devices)] {
             const auto token = stop.get_token();
             if (token.stop_requested()) return;
@@ -88,12 +98,14 @@ struct Channel::Impl {
 
     void send(PacketHeader header, std::span<const std::byte> bytes)
     {
-        std::array<std::byte, packetOverheadBytes + packetBytes> datagram;
+        std::array<std::byte, packetOverheadBytes + maxPacketBytes> datagram;
         header.flags = encryptedFlag;
         header.sendTsUs = timestampUs(TransportClock::now());
         const auto size = protection->seal(header, bytes, datagram);
         if (!size || endpoint.send(std::span(datagram).first(size)))
             throw std::runtime_error("Audio UDP send failed");
+        if (header.type != PacketType::Feedback || bytes.size() == reportSize)
+            stats.sent(header.type, unsigned(size) + (endpoint.ipv6() ? 48 : 28), header.fecM, TransportClock::now());
     }
 
     void signal(std::byte code)
@@ -101,9 +113,9 @@ struct Channel::Impl {
         send({.type = PacketType::Feedback}, {&code, 1});
     }
 
-    void sendCaptured(Encoder& encoder)
+    void sendCaptured(Packetizer& encoder)
     {
-        for (unsigned n = 0; n < groupFrames && !stop.stop_requested(); ++n) {
+        for (unsigned n = 0; n < captureQueue.size() && !stop.stop_requested(); ++n) {
             Frame frame;
             {
                 std::lock_guard lock(captureMutex);
@@ -112,19 +124,21 @@ struct Channel::Impl {
                 head = (head + 1) % captureQueue.size();
                 --queued;
             }
-            const auto packet = encoder.encode(frame);
-            const auto index = (packet.firstSample / samplesPerChannel) % groupFrames;
-            send({.fecK = groupFrames, .shardStride = packetBytes,
-                  .frameId = static_cast<std::uint32_t>(packet.firstSample - index * samplesPerChannel),
-                  .shardIndex = static_cast<std::uint16_t>(index), .dataShards = groupFrames}, packet.bytes);
+            if (!encoder.push(frame, requestedParity.load(), [this](auto header, auto data) { send(header, data); })) {
+                fail(LinkState::interrupted);
+                return;
+            }
         }
     }
 
     void run(bool sender, Devices devices)
     {
-        std::optional<Encoder> encoder;
+        std::optional<Packetizer> encoder;
+        TransportTime connectedAt{};
+        std::uint32_t reportSequence{};
+        const auto liveTimeout = adaptive ? 3000ms : timeout;
         std::array<std::byte, maxIpv4UdpBytes> datagram;
-        std::array<std::byte, packetBytes> payload;
+        std::array<std::byte, maxPacketBytes> payload;
         auto expires = TransportClock::now() + timeout;
         auto nextSignal = TransportTime::min();
         bool answered = false;
@@ -136,8 +150,16 @@ struct Channel::Impl {
                 return;
             }
             if (!sender && now >= nextSignal) {
-                signal(connected ? confirm : hello);
-                nextSignal = now + (connected ? 250ms : 50ms);
+                if (adaptive && connected) {
+                    auto report = playout->report();
+                    report.sequence = ++reportSequence;
+                    report.elapsedMs = (now - connectedAt) / 1ms;
+                    send({.type = PacketType::Feedback}, encodeReport(report));
+                    nextSignal = now + 200ms;
+                } else {
+                    signal(connected ? confirm : hello);
+                    nextSignal = now + (connected ? 250ms : 50ms);
+                }
             }
             if (encoder) sendCaptured(*encoder);
             // A capture wake can coincide with resetting the socket event.
@@ -148,29 +170,36 @@ struct Channel::Impl {
                 TransportTime at;
                 const auto size = endpoint.read(datagram, at);
                 if (size < 0) break;
-                if (size != packetOverheadBytes + 1 && size != packetOverheadBytes + packetBytes) continue;
+                if (size < packetOverheadBytes + 1 || size > packetOverheadBytes + maxPacketBytes) continue;
                 const auto packet = protection->open(std::span(datagram).first(size), payload);
                 if (!packet || packet->header.flags != encryptedFlag) continue;
                 if (sender && !connected && isSignal(*packet, hello)) {
                     signal(ready);
                     answered = true;
-                } else if (sender && answered && isSignal(*packet, confirm)) {
+                } else if (sender && answered) {
+                    const bool confirmation = (!adaptive || !connected) && isSignal(*packet, confirm);
+                    if (!confirmation && !(adaptive && isFeedback(packet->header)
+                        && stats.acknowledge(packet->payload, at, unsigned(size) + (endpoint.ipv6() ? 48 : 28))))
+                        continue;
                     if (!connected) {
-                        encoder.emplace();
+                        encoder.emplace(quality);
                         connected = true;
                         state = LinkState::active;
                         openDevice(true, std::move(devices));
                     }
-                    expires = at + timeout;
+                    expires = at + liveTimeout;
                 } else if (!sender && !connected && isSignal(*packet, ready)) {
                     connected = true;
                     signal(confirm);
-                    nextSignal = at + 100ms;
+                    connectedAt = at;
+                    expires = at + liveTimeout;
+                    nextSignal = at + (adaptive ? 200ms : 100ms);
                     openDevice(false, std::move(devices));
                 } else if (!sender && connected && playout->insert(*packet)) {
                     auto opening = LinkState::opening;
                     state.compare_exchange_strong(opening, LinkState::active);
-                    expires = at + timeout;
+                    stats.receivedParity(playout->parity());
+                    expires = at + liveTimeout;
                 }
             }
         }
@@ -183,13 +212,25 @@ std::uint16_t Channel::port() const { return impl_->endpoint.localPort(); }
 bool Channel::ipv6() const { return impl_->endpoint.ipv6(); }
 LinkState Channel::state() const { return impl_->state.load(); }
 
-void Channel::start(bool sender, const UdpPeer& peer, std::span<const std::byte> secret, Devices devices)
+void Channel::setParity(unsigned parity)
+{
+    if (!impl_->adaptive || parity > profile(impl_->quality).maxParity)
+        throw std::invalid_argument("Unsupported audio protection level");
+    impl_->requestedParity = parity;
+}
+
+Metrics Channel::metrics() const { return impl_->stats.snapshot(TransportClock::now()); }
+
+void Channel::start(bool sender, const UdpPeer& peer, std::span<const std::byte> secret, Devices devices,
+                    Quality quality, bool adaptive)
 {
     auto& s = *impl_;
     if (s.protection || secret.size() != 64 || !s.endpoint.setPeer(peer))
         throw std::runtime_error("Cannot start audio channel");
     const auto keys = deriveSessionKeys(secret);
     s.protection.emplace(sender ? keys.audioH2C : keys.audioC2H, sender ? keys.audioC2H : keys.audioH2C);
+    s.quality = quality;
+    s.adaptive = adaptive;
     s.network = std::jthread([&s, sender, devices = std::move(devices)]() mutable {
         try {
             s.run(sender, std::move(devices));

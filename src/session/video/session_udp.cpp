@@ -48,7 +48,7 @@ bool session_detail::Context::updateVideoTransport(Clock::time_point now)
         const auto traffic = videoTraffic();
         congestionControl->tick(std::chrono::duration_cast<congestion::Time>(now.time_since_epoch()), traffic);
         congestionControl->recordBurst(videoSender->takeBurstExcess());
-        sentBps = traffic.sentBps;
+        sentBps = std::max(0., traffic.sentBps - audioMetrics.sentBps);
         if (now - lastFeedback >= 2s) view.videoPacketLossPercent.reset();
         applyCongestionDecision();
     }

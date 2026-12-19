@@ -1,17 +1,13 @@
 export module kivovik.audio_transport;
 
+export import :feedback;
+export import :adaptation;
 import std;
 import kivovik.audio;
 import kivovik.transport;
 
 export namespace kivovik::audio {
-enum class LinkState { opening, active, timeout, deviceError, networkError };
-
-constexpr unsigned wireRate(bool ipv6)
-{
-    return ((ipv6 ? 40 : 20) + 8 + stream::packetOverheadBytes + packetBytes)
-           * 8 * standardFormat.sampleRate / samplesPerChannel;
-}
+enum class LinkState { opening, active, timeout, deviceError, networkError, interrupted };
 
 // Bind before the TLS exchange. Each channel starts exactly once with fresh keys.
 class Channel {
@@ -20,7 +16,10 @@ public:
     ~Channel();
     std::uint16_t port() const;
     bool ipv6() const;
-    void start(bool sender, const stream::UdpPeer& peer, std::span<const std::byte> secret, Devices devices);
+    void start(bool sender, const stream::UdpPeer& peer, std::span<const std::byte> secret, Devices devices,
+               Quality quality = Quality::standard, bool adaptive = false);
+    void setParity(unsigned parity);
+    Metrics metrics() const;
     LinkState state() const;
 
 private:

@@ -6,9 +6,14 @@ import kivovik.transport;
 import std;
 
 namespace kivovik::audio {
+extern "C" void checkAudioRecovery() noexcept(false);
+extern "C" void checkAudioAdaptation() noexcept(false);
+
 extern "C" void checkAudioPackets() noexcept(false)
 {
     using namespace kivovik::stream;
+    checkAudioRecovery();
+    checkAudioAdaptation();
     const auto require = [](bool ok, const char* operation) {
         if (!ok) throw std::runtime_error(operation);
     };
@@ -30,7 +35,7 @@ extern "C" void checkAudioPackets() noexcept(false)
     for (unsigned i = 0; i < packets.size(); ++i) {
         const PacketHeader h{.flags = encryptedFlag, .fecK = 4, .shardStride = 80,
             .frameId = (i / 4) * 960, .shardIndex = std::uint16_t(i % 4), .dataShards = 4};
-        require(sender.seal(h, encoded[i].bytes, packets[i]) == packets[i].size(), "Seal audio 4+0");
+        require(sender.seal(h, encoded[i].payload(), packets[i]) == packets[i].size(), "Seal audio 4+0");
     }
     Playout queue;
     std::array<std::byte, 80> plain;
@@ -72,7 +77,7 @@ extern "C" void checkAudioPackets() noexcept(false)
     require(queue.take(silence) == waiting && silence.samples == Frame{}.samples, "Rebuffer silently after outage");
     for (unsigned i = 0; i < 6; ++i) {
         OpenedPacket resumed{{.flags = encryptedFlag, .fecK = 4, .shardStride = 80,
-            .frameId = (10 + i / 4) * 960, .shardIndex = std::uint16_t(i % 4), .dataShards = 4}, 0, encoded[i].bytes};
+            .frameId = (10 + i / 4) * 960, .shardIndex = std::uint16_t(i % 4), .dataShards = 4}, 0, encoded[i].payload()};
         if (i == 1) encoded[i].bytes.front() = std::byte{};
         require(queue.insert(resumed), "Queue fresh audio after an extended gap");
         if (i < 5) require(queue.take(silence) == waiting, "Prefill before resuming");

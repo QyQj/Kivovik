@@ -122,7 +122,10 @@ void session_detail::Context::encrypted()
     QJsonObject hello{{"type", "hello"}, {"version", streamSessionVersion},
                       {"name", QString::fromStdWString(localName)}, {"canReconnect", true}, {"clipboard", 1},
                       {"commit", hexField(commitment(localFingerprint, localSecret))}};
-    if (soundDevices) hello.insert("systemAudio", 1);
+    if (soundDevices) {
+        hello.insert("systemAudio", 1);
+        hello.insert("audioRecovery", 1);
+    }
     if (reconnect) hello.insert("resume", QString::fromStdString(reconnect->trace));
     sendControl(std::move(hello));
 }
@@ -244,6 +247,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         peerCanReconnect = message.value("canReconnect").toBool();
         peerClipboard = message.value("clipboard").toInt() == 1;
         view.audioSupported = soundDevices && message.value("systemAudio").toInt() == 1;
+        view.adaptiveAudio = view.audioSupported && message.value("audioRecovery").toInt() == 1;
         if (incoming && message.contains("resume")) {
             const auto resume = message.value("resume").toString().toStdString();
             if (resume.empty() || resume == stoppedTrace || !store.value(peerGroup() + desktopPermission).toBool()

@@ -6,9 +6,9 @@ import std;
 export namespace kivovik::audio {
 class Encoder {
 public:
-    Encoder();
+    explicit Encoder(Quality quality = Quality::standard);
     ~Encoder();
-    Packet encode(const Frame& frame);
+    Packet encode(const Frame& frame, const Frame* second = nullptr);
 
 private:
     struct Impl;

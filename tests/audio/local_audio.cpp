@@ -43,7 +43,7 @@ void checkSampleRate(unsigned rate)
     const auto consume = [&](const Frame& frame) {
         require(frame.firstSample == decoded.size() * 240, "Continuous 5 ms PCM frame offsets");
         auto packet = encoder.encode(frame);
-        require(packet.bytes.size() == 80 && packet.firstSample == frame.firstSample, "128 kbps Opus CBR");
+        require(packet.payload().size() == 80 && packet.firstSample == frame.firstSample, "128 kbps Opus CBR");
         decoded.push_back(decoder.decode(packet));
         require(decoded.back().firstSample == frame.firstSample, "Opus preserves the sample timeline");
         rendered += render.convert(decoded.back().samples).size();

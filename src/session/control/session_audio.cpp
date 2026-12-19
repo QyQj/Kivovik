@@ -13,6 +13,37 @@ import std;
 
 namespace kivovik {
 using namespace std::chrono_literals;
+namespace {
+QString profileName(audio::Quality quality)
+{
+    switch (quality) {
+    case audio::Quality::smooth: return QStringLiteral("smooth");
+    case audio::Quality::high: return QStringLiteral("high");
+    default: return QStringLiteral("standard");
+    }
+}
+
+std::optional<audio::Quality> readQuality(const QJsonValue& value, bool adaptive)
+{
+    if (value == "standard") return audio::Quality::standard;
+    if (adaptive && value == "smooth") return audio::Quality::smooth;
+    if (adaptive && value == "high") return audio::Quality::high;
+    return {};
+}
+}
+
+void Session::selectAudioQuality(audio::Quality quality)
+{
+    auto& s = *impl;
+    if (!s.view.adaptiveAudio || s.view.state != SessionState::controlling || s.reconnect
+        || quality > audio::Quality::high || quality == s.view.audioPreference) return;
+    s.view.audioPreference = quality;
+    s.view.audioQuality = quality;
+    if (s.view.audioRequested) {
+        s.stopAudio(true);
+        requestAudio(true);
+    }
+}
 
 void Session::setAudioSharing(bool allow)
 {
@@ -30,6 +61,9 @@ void Session::requestAudio(bool enabled)
     if (s.view.state != SessionState::controlling || s.reconnect) return;
     if (enabled && (!s.view.audioAllowed || !s.view.audioSupported)) return;
     s.view.audioRequested = enabled;
+    s.audioRetries = 0;
+    s.audioRetryAt = {};
+    s.view.audioQuality = s.view.adaptiveAudio ? s.view.audioPreference : audio::Quality::standard;
     s.view.audioMessage.clear();
     if (!enabled) s.stopAudio(true);
     else s.updateAudio(Clock::now());
@@ -41,6 +75,9 @@ void session_detail::Context::stopAudio(bool notify, std::wstring message)
     sound.reset();
     audioKey.clear();
     view.audioActive = false;
+    view.audioParity = 0;
+    audioMetrics = {};
+    audioAdaptation.reset();
     view.audioMessage = std::move(message);
     if (std::exchange(view.audioReservedBps, 0u) && congestionControl) {
         congestionControl->reserveWireRate(0);
@@ -50,11 +87,18 @@ void session_detail::Context::stopAudio(bool notify, std::wstring message)
         sendControl({{"type", "audioStop"}, {"id", int(audioSequence)}});
 }
 
+void session_detail::Context::restartAudio(audio::Quality quality)
+{
+    sendControl({{"type", "audioRestart"}, {"id", int(audioSequence)}, {"profile", profileName(quality)}});
+    stopAudio(false);
+}
+
 void session_detail::Context::updateAudio(Clock::time_point now)
 {
     if (!view.audioSupported || !desktopStarted || videoPaused || reconnect) return;
     if (!sound) {
-        if (incoming || !view.audioRequested || !view.audioAllowed || !videoReady) return;
+        if (incoming || !view.audioRequested || !view.audioAllowed || !videoReady || now < audioRetryAt) return;
+        if (!view.adaptiveAudio) view.audioQuality = audio::Quality::standard;
         try {
             audioKey = secureRandom(mediaKeyBytes);
             if (audioKey.isEmpty() || audioSequence >= std::numeric_limits<int>::max())
@@ -62,7 +106,8 @@ void session_detail::Context::updateAudio(Clock::time_point now)
             sound.emplace(transport->localAddress().toString().toStdString());
             audioDeadline = now + 3s;
             sendControl({{"type", "audioStart"}, {"id", int(++audioSequence)}, {"port", sound->port()},
-                         {"profile", "standard"}, {"key", hexField(audioKey)}});
+                         {"profile", profileName(view.audioQuality)}, {"preferred", profileName(view.audioPreference)},
+                         {"key", hexField(audioKey)}});
         } catch (const std::exception&) {
             view.audioRequested = false;
             stopAudio(false, L"无法建立本地音频通道");
@@ -71,12 +116,32 @@ void session_detail::Context::updateAudio(Clock::time_point now)
     }
 
     const auto state = sound->state();
-    const bool insufficient = incoming && !congestionControl->reserveWireRate(view.audioReservedBps);
+    bool insufficient = false;
+    if (incoming) {
+        insufficient = !adjustAudio(now);
+        if (!sound) return; // A new profile needs a fresh TLS exchange.
+    } else if (view.adaptiveAudio) {
+        view.audioParity = sound->metrics().parity;
+    }
     if (!insufficient && state == audio::LinkState::active) {
         view.audioActive = true;
+        view.audioMessage.clear();
         return;
     }
     if (!insufficient && state == audio::LinkState::opening && now < audioDeadline) return;
+    if (view.adaptiveAudio && !insufficient && (state == audio::LinkState::interrupted
+        || (state == audio::LinkState::timeout && view.audioActive))) {
+        if (incoming) {
+            sendControl({{"type", "audioRetry"}, {"id", int(audioSequence)}});
+            stopAudio(false);
+            return;
+        }
+        if (audioRetries++ == 0) {
+            stopAudio(true, L"正在重新连接声音…");
+            audioRetryAt = now + 500ms;
+            return;
+        }
+    }
     const bool device = state == audio::LinkState::deviceError;
     if (incoming) {
         sendControl({{"type", "audioUnavailable"}, {"id", int(audioSequence)},
@@ -111,7 +176,9 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
             return;
         }
         auto secret = decodeHex(msg, "key", mediaKeyBytes);
-        if (!validPort || secret.isEmpty() || msg.value("profile") != "standard") {
+        auto quality = readQuality(msg.value("profile"), view.adaptiveAudio);
+        const auto preferred = view.adaptiveAudio ? readQuality(msg.value("preferred"), true) : quality;
+        if (!validPort || secret.isEmpty() || !quality || !preferred || *quality > *preferred) {
             reject("format");
             return;
         }
@@ -123,8 +190,15 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
             if (hostKey.isEmpty()) throw std::runtime_error("Audio key generation failed");
             secret.append(hostKey);
             sound.emplace(transport->localAddress().toString().toStdString());
-            const auto reserve = audio::wireRate(sound->ipv6());
-            if (!congestionControl->reserveWireRate(reserve)) {
+            hostAudioTarget = *preferred;
+            view.audioQuality = *quality;
+            auto reserve = audio::wireRate(sound->ipv6(), view.audioQuality);
+            while (!congestionControl->reserveWireRate(reserve)) {
+                if (view.adaptiveAudio && view.audioQuality > audio::Quality::smooth) {
+                    view.audioQuality = audio::Quality(std::to_underlying(view.audioQuality) - 1);
+                    reserve = audio::wireRate(sound->ipv6(), view.audioQuality);
+                    continue;
+                }
                 stopAudio(false, L"带宽不足，已暂停声音");
                 reject("budget");
                 return;
@@ -132,9 +206,10 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
             view.audioReservedBps = reserve;
             applyCongestionDecision();
             audioDeadline = Clock::now() + 3s;
-            sound->start(true, videoRemote(quint16(port)), std::as_bytes(std::span(secret)), *soundDevices);
+            sound->start(true, videoRemote(quint16(port)), std::as_bytes(std::span(secret)), *soundDevices,
+                         view.audioQuality, view.adaptiveAudio);
             sendControl({{"type", "audioReady"}, {"id", id}, {"port", sound->port()},
-                         {"profile", "standard"}, {"key", hexField(hostKey)}});
+                         {"profile", profileName(view.audioQuality)}, {"key", hexField(hostKey)}});
         } catch (const std::exception&) {
             stopAudio(false, L"无法建立音频通道");
             reject("udp");
@@ -143,7 +218,20 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
     }
 
     if (unsigned(id) != audioSequence || !sound) return;
-    if (type == "audioStop") {
+    if (type == "audioRestart" && !incoming && view.adaptiveAudio && view.audioRequested) {
+        const auto quality = readQuality(msg.value("profile"), true);
+        if (!quality || *quality > view.audioPreference || *quality == view.audioQuality) return;
+        stopAudio(false);
+        view.audioQuality = *quality;
+    } else if (type == "audioRetry" && !incoming && view.adaptiveAudio && view.audioRequested) {
+        if (audioRetries++ == 0) {
+            stopAudio(false, L"正在重新连接声音…");
+            audioRetryAt = Clock::now() + 500ms;
+        } else {
+            view.audioRequested = false;
+            stopAudio(false, L"音频连接不稳定，请稍后重试");
+        }
+    } else if (type == "audioStop") {
         stopAudio(false);
         view.audioRequested = false;
     } else if (!incoming && type == "audioUnavailable") {
@@ -155,10 +243,13 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
     } else if (!incoming && type == "audioReady" && !audioKey.isEmpty()) {
         const auto hostKey = decodeHex(msg, "key", mediaKeyBytes);
         try {
-            if (!validPort || hostKey.isEmpty() || msg.value("profile") != "standard")
+            const auto quality = readQuality(msg.value("profile"), view.adaptiveAudio);
+            if (!validPort || hostKey.isEmpty() || !quality || *quality > view.audioQuality)
                 throw std::runtime_error("Invalid audio response");
             audioKey.append(hostKey);
-            sound->start(false, videoRemote(quint16(port)), std::as_bytes(std::span(audioKey)), *soundDevices);
+            view.audioQuality = *quality;
+            sound->start(false, videoRemote(quint16(port)), std::as_bytes(std::span(audioKey)), *soundDevices,
+                         view.audioQuality, view.adaptiveAudio);
             audioKey.clear();
         } catch (const std::exception&) {
             view.audioRequested = false;

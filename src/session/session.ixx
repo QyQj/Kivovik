@@ -87,6 +87,10 @@ struct SessionStatus {
     bool audioRequested = false;
     bool audioActive = false;
     unsigned audioReservedBps = 0;
+    bool adaptiveAudio = false;
+    audio::Quality audioPreference = audio::Quality::standard;
+    audio::Quality audioQuality = audio::Quality::standard;
+    unsigned audioParity = 0;
     std::wstring audioMessage;
     std::uint64_t clipboardSession = 0;
     std::uint64_t clipboardRevision = 0;
@@ -132,6 +136,7 @@ public:
     bool setListening(bool enabled, std::uint16_t port = sessionPort, ListenScope scope = ListenScope::lan);
     void setAudioSharing(bool allow);
     void requestAudio(bool enabled);
+    void selectAudioQuality(audio::Quality quality);
     void connect(Endpoint endpoint, std::string expectedDevice = {});
     void connect(Endpoint endpoint, std::string expectedDevice, VideoSettings initialSettings, bool automaticCodec = false);
     void confirmPairing(bool matches);

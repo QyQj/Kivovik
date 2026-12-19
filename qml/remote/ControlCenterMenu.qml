@@ -78,6 +78,15 @@ ControlMenu {
             checked: root.bridge.audioRequested
             onTriggered: root.bridge.requestAudio(checked)
         }
+        SelectionMenu {
+            title: qsTr("首选音质")
+            enabled: root.bridge.controlling && root.bridge.audioAllowed && root.bridge.adaptiveAudio
+            selectedValue: root.bridge.audioPreference
+            options: [{label: qsTr("流畅 · 64 kbps"), value: 0},
+                      {label: qsTr("标准 · 128 kbps"), value: 1},
+                      {label: qsTr("高品质 · 256 kbps"), value: 2}]
+            onChosen: option => root.bridge.selectAudioQuality(option.value)
+        }
     }
     ControlMenu {
         title: qsTr("窗口")

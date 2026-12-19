@@ -38,6 +38,8 @@ class AppBridge : public QObject {
     Q_PROPERTY(bool audioAllowed READ audioAllowed NOTIFY statusChanged)
     Q_PROPERTY(bool audioRequested READ audioRequested NOTIFY statusChanged)
     Q_PROPERTY(QString audioStatus READ audioStatus NOTIFY statusChanged)
+    Q_PROPERTY(bool adaptiveAudio READ adaptiveAudio NOTIFY statusChanged)
+    Q_PROPERTY(int audioPreference READ audioPreference NOTIFY statusChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
     Q_PROPERTY(bool pairing READ pairing NOTIFY statusChanged)
     Q_PROPERTY(bool authorizing READ authorizing NOTIFY statusChanged)
@@ -142,6 +144,11 @@ public:
     bool audioSharing() const { return view.audioSharing; }
     bool audioAllowed() const { return view.audioAllowed; }
     bool audioRequested() const { return view.audioRequested; }
+    bool adaptiveAudio() const { return view.adaptiveAudio; }
+    int audioPreference() const
+    {
+        return int(view.adaptiveAudio ? view.audioPreference : audio::Quality::standard);
+    }
     QString audioStatus() const
     {
         if (!view.audioMessage.empty()) return QString::fromStdWString(view.audioMessage);
@@ -149,8 +156,13 @@ public:
             return view.audioActive ? tr("正在共享系统声音") : QString{};
         if (!view.audioSupported) return tr("对方不支持系统声音");
         if (!view.audioAllowed) return tr("对方未允许共享声音");
-        if (view.audioActive) return tr("正在播放 · 标准音质");
-        return view.audioRequested ? tr("正在连接声音…") : tr("标准音质 · 128 kbps");
+        if (!view.audioActive && view.audioRequested) return tr("正在连接声音…");
+        const auto quality = view.audioActive ? view.audioQuality : audio::Quality(audioPreference());
+        const auto name = quality == audio::Quality::smooth ? tr("流畅")
+            : quality == audio::Quality::high ? tr("高品质") : tr("标准");
+        const auto label = tr("%1 · %2 kbps").arg(name).arg(audio::profile(quality).bitrate / 1000);
+        if (!view.audioActive) return label;
+        return tr("播放中 · %1").arg(label);
     }
     bool busy() const { return resolving || recovering() || view.state != SessionState::idle; }
     bool pairing() const { return view.state == SessionState::pairing; }
@@ -227,6 +239,12 @@ public:
     Q_INVOKABLE void setAudioSharing(bool allow)
     {
         runSession([allow](Session& current) { current.setAudioSharing(allow); });
+    }
+
+    Q_INVOKABLE void selectAudioQuality(int quality)
+    {
+        if (quality < 0 || quality > int(audio::Quality::high)) return;
+        runSession([quality](Session& current) { current.selectAudioQuality(audio::Quality(quality)); });
     }
 
     Q_INVOKABLE void requestAudio(bool enabled)
@@ -578,6 +596,7 @@ private:
         QVariantList current{statusText(), peerName(), pairingCode(), listening(), busy(), pairing(),
                              authorizing(), connected(), controlAvailable(), capturing(), inputEngaged(),
                              audioSharing(), audioAllowed(), audioRequested(), audioStatus(),
+                             adaptiveAudio(), audioPreference(),
                              recoveryStage(), reconnectAttempts(), recoverySeconds(),
                              gameMouse(), cursorRendering(), inputNotice(), videoSettingsPending(), videoSettingsNotice()};
         if (previousVideoCapabilities != view.videoCapabilities || previousVideoSettings != view.videoSettings

@@ -39,6 +39,8 @@ Item {
         property bool audioAllowed: false
         property bool audioRequested: false
         property string audioStatus: ""
+        property bool adaptiveAudio: false
+        property int audioPreference: 1
         function setAudioSharing(value) { audioSharing = value }
         property bool busy: connected || pairing || authorizing
         property bool videoSettingsPending: false

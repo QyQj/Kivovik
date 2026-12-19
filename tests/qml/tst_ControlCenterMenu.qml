@@ -17,6 +17,9 @@ Item {
         property bool audioRequested: false
         property string audioStatus: "标准音质 · 128 kbps"
         function requestAudio(value) { audioRequested = value }
+        property bool adaptiveAudio: false
+        property int audioPreference: 1
+        function selectAudioQuality(value) { audioPreference = value }
         property bool videoSettingsPending: false
         property string videoSettingsNotice: ""
         property int shortcutMode: 0
@@ -45,6 +48,8 @@ Item {
             testBridge.releases = 0
             testBridge.audioAllowed = false
             testBridge.audioRequested = false
+            testBridge.adaptiveAudio = false
+            testBridge.audioPreference = 1
             testBridge.shortcutMode = 0
             testBridge.requests = []
             testBridge.gameMouseSpeedPercent = 100
@@ -79,6 +84,26 @@ Item {
             verify(!menu.containsOverlayPoint(point), "Click inside the window and outside all menus")
             mouseClick(root, point.x, point.y)
             tryCompare(menu, "chainVisible", false)
+        }
+        function test_audioQualitySelection() {
+            testBridge.audioAllowed = true
+            const menu = openMenu()
+            const sound = menu.menuAt(6)
+            verify(!!sound, "Sound menu exists")
+            mouseClick(menu.itemAt(6))
+            tryCompare(sound, "opened", true)
+            const quality = sound.menuAt(2)
+            verify(!!quality, "Audio quality menu exists")
+            compare(quality.enabled, false)
+            testBridge.adaptiveAudio = true
+            tryCompare(quality, "enabled", true)
+            mouseClick(sound.itemAt(2))
+            tryCompare(quality, "opened", true)
+            mouseClick(quality.itemAt(2))
+            tryCompare(testBridge, "audioPreference", 2)
+            testBridge.audioStatus = "播放中 · 标准 · 128 kbps"
+            tryCompare(sound.itemAt(0), "text", testBridge.audioStatus)
+            compare(quality.selectedValue, 2)
         }
         function test_audioPermissionAndPlayback() {
             const menu = openMenu()
