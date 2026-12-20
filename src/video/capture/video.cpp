@@ -50,6 +50,7 @@ struct DesktopVideo::Impl {
     Clock::time_point softwareOpened{};
     unsigned softwareBitrate = 0;
     std::optional<CapturePipeline> pipeline;
+    bool regionalChroma = false;
     HardwarePath path = HardwarePath::amf;
     std::shared_ptr<std::atomic<bool>> softwareFallback = std::make_shared<std::atomic<bool>>(false);
     PipelineRecovery pipelineRecovery;
@@ -288,11 +289,13 @@ struct DesktopVideo::Impl {
     {
         if (!pipeline) {
             auto& elapsed = settings.capture == CaptureBackend::dxgi ? setup.dxgiMs : setup.wgcMs;
+            regionalChroma = rate.regionalChroma;
             measureSetup(elapsed, [&] {
                 pipeline.emplace(CapturePipelineOptions{
                     .encoder = {.frameRate = settings.frameRate, .bitrateBps = settings.bitrate,
                         .codec = settings.codec, .preference = settings.preference,
-                        .pairedChroma = settings.chroma444 && !settings.nativeHevc444, .nativeHevc444 = settings.nativeHevc444},
+                        .pairedChroma = settings.chroma444 && !settings.nativeHevc444, .nativeHevc444 = settings.nativeHevc444,
+                        .regionalChroma = rate.regionalChroma},
                     .desktopSource = settings.capture, .localCursor = settings.localCursor,
                     .allowDynamicResolution = true, .softwareFallback = softwareFallback, .enableRoi = settings.roiEnabled,
                     .externallyScheduled = true, .enableAutoDrs = true, .outputReady = std::move(rate.outputReady)});
@@ -315,6 +318,7 @@ struct DesktopVideo::Impl {
             {bytes.begin(), bytes.end()}, result.isKeyFrame, result.isHardware ? VideoEncoder::hardware : VideoEncoder::software,
             output->streamStart, settings.codec};
         frame.chroma444 = settings.chroma444;
+        frame.usedMainReference = result.usedMainReference;
         frame.nativeHevc444 = settings.nativeHevc444;
         frame.sourceWidth = output->sourceSize.width;
         frame.sourceHeight = output->sourceSize.height;
@@ -331,11 +335,11 @@ struct DesktopVideo::Impl {
         if (result.isKeyFrame || (frame.ltrRecovery && pipelineRefreshPending && !pipelineRefreshPending->requiresIdr()))
             pipelineRefreshPending.reset();
         if (result.isHardware && settings.codec == VideoCodec::h264 && path == HardwarePath::amf) {
-            frame.amfH264 = AmfH264FrameStats{.frameBudgetRate = frame.pairedChroma() ? 2 * frame.frameRate : frame.frameRate,
+            frame.amfH264 = AmfH264FrameStats{.frameBudgetRate = frame.pairedChroma() && !regionalChroma ? 2 * frame.frameRate : frame.frameRate,
                 .minQp = result.appliedMinQp,
                 .averageQp = result.qpReported ? std::optional<int>(result.avgQp) : std::nullopt,
                 .targetBitrate = result.appliedBitrateBps,
-                .outputBytes = bytes.size() - (frame.pairedChroma() ? chromaSubframeHeaderBytes : 0),
+                .outputBytes = bytes.size() - (frame.pairedChroma() ? chromaSubframeHeaderBytes + frame.chromaTileMaps().size() : 0),
                 .maxQp = result.qpReported ? std::optional<int>(result.maxQp) : std::nullopt,
                 .maxAuBytes = result.maxAuBytes, .roiAttached = result.roiAttached,
                 .dirtyRatio = output->totalBlocks ? double(output->dirtyBlocks) / double(output->totalBlocks) : -1.0};

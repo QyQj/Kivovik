@@ -210,14 +210,20 @@ struct VideoDecoder::Impl {
         if (frame.keyFrame && ((frame.codec == VideoCodec::hevc && !hasIndependentHevcPicture((*pair)[0]))
             || (frame.codec == VideoCodec::av1 && !hasIndependentAv1Picture((*pair)[0]))))
             throw KeyFrameRequired("Expected an independent main subframe");
-        auto main = decodeUnit((*pair)[0]);
-        auto aux = decodeUnit((*pair)[1]);
-        if (!main || !aux || main->format != AV_PIX_FMT_D3D11 || aux->format != AV_PIX_FMT_D3D11)
-            throw std::runtime_error("Incomplete GPU decoded pair");
+        const auto decodeView = [&](std::span<const std::byte> bytes) -> Frame {
+            if (bytes.empty()) return {};
+            auto view = decodeUnit(bytes);
+            if (!view || view->format != AV_PIX_FMT_D3D11)
+                throw KeyFrameRequired("Incomplete GPU decoded view");
+            return view;
+        };
+        auto main = decodeView((*pair)[0]);
+        auto aux = decodeView((*pair)[1]);
         DecodedVideoFrame image{frame.width, frame.height};
         image.sourceWidth = frame.sourceWidth ? frame.sourceWidth : frame.width;
         image.sourceHeight = frame.sourceHeight ? frame.sourceHeight : frame.height;
-        image.d3d11RgbaTexture = hardwareOutput->combine(*main, *aux, image.width, image.height);
+        image.d3d11RgbaTexture = hardwareOutput->combine(main.get(), aux.get(), image.width, image.height,
+            frame.chromaTileMaps());
         image.hardwareDecoded = true;
         image.decodeTimeUs = elapsedUs(start);
         return image;

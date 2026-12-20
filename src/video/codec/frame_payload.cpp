@@ -154,17 +154,47 @@ std::span<const std::byte> EncodedVideoFrame::bytesWithoutFiller() const
     return withoutTrailingAnnexBFiller(bytes, codec == VideoCodec::hevc);
 }
 
+// The top bit of the first length signals two little-endian, row-major 16x16 tile maps.
+// In main-only updates the auxiliary map invalidates stale chroma until the refinement arrives.
+std::span<const std::byte> EncodedVideoFrame::chromaTileMaps() const
+{
+    if (!pairedChroma() || bytes.size() < chromaSubframeHeaderBytes || (bytes[0] & std::byte{0x80}) == std::byte{}
+        || !validVideoSize(width, height)) return {};
+    const auto blocks = ((width + 15) / 16) * ((height + 15) / 16);
+    const auto size = 2 * sizeof(std::uint32_t) * ((blocks + 31) / 32);
+    if (size > bytes.size() - chromaSubframeHeaderBytes) return {};
+    return std::span<const std::byte>(bytes).subspan(chromaSubframeHeaderBytes, size);
+}
+
 std::optional<std::array<std::span<const std::byte>, 2>> EncodedVideoFrame::chromaSubframes() const
 {
-    constexpr auto header = chromaSubframeHeaderBytes;
+    auto header = chromaSubframeHeaderBytes;
     if (!pairedChroma() || bytes.size() <= header || bytes.size() > maxDesktopFrameBytes) return {};
     const auto size = [this](int offset) {
         std::uint32_t result = 0;
         for (int i = 0; i < 4; ++i) result = (result << 8) | std::to_integer<unsigned>(bytes[offset + i]);
         return result;
     };
-    const auto main = size(0), aux = size(4);
-    if (!main || !aux || main >= bytes.size() - header || aux != bytes.size() - header - main) return {};
+    const auto main = size(0) & 0x7fffffffu, aux = size(4);
+    if (size(0) & 0x80000000u) {
+        const auto maps = chromaTileMaps();
+        if (maps.empty() || keyFrame || streamStart || (!main && !aux)) return {};
+        header += maps.size();
+        const auto half = maps.size() / 2;
+        const auto any = [](auto map) {
+            return std::ranges::any_of(map, [](auto b) { return b != std::byte{}; });
+        };
+        if (bool(main) != any(maps.first(half)) || (aux && !any(maps.last(half)))) return {};
+        const int tail = ((width + 15) / 16 * ((height + 15) / 16)) % 32;
+        if (tail) {
+            for (const auto end : {half, maps.size()}) {
+                std::uint32_t last;
+                std::memcpy(&last, maps.data() + end - sizeof(last), sizeof(last));
+                if (last >> tail) return {};
+            }
+        }
+    } else if (!main || !aux) return {};
+    if (main > bytes.size() - header || aux != bytes.size() - header - main) return {};
     const std::span<const std::byte> payload(bytes);
     return std::array{payload.subspan(header, main), payload.subspan(header + main, aux)};
 }

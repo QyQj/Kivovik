@@ -228,6 +228,11 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
         const auto paired = message.value("decodePaired444").toInt(0);
         if (paired < 0 || (paired & ~(extendedPairedCodecs & peerDecoderFormats))) return false;
         peerDecoder444 = (message.value("decode444").toBool() ? codecBit(VideoCodec::h264) : 0u) | paired;
+        // 0.5.61 advertises regional AVC and HEVC but rejects regional AV1 records.
+        peerRegional444Codecs = message.value("decodeRegional444").toBool()
+            ? peerDecoder444 & (codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc)) : 0u;
+        if (message.value("decodeRegionalAv1").toBool())
+            peerRegional444Codecs |= peerDecoder444 & codecBit(VideoCodec::av1);
         peerNativeHevc444 = message.value("decodeHevc444Hardware").toBool() && (peerDecoderFormats & codecBit(VideoCodec::hevc));
         const auto preferences = message.contains("preferencesHevcRoi") ? "preferencesHevcRoi"
             : message.contains("preferences444") ? "preferences444" : "preferences";
@@ -388,6 +393,8 @@ void session_detail::Context::startDesktop()
                       {"decode444", bool(hardwareDecoders.paired444Codecs & codecBit(VideoCodec::h264))},
                  {"port", videoReceiver->localPort()}, {"mediaKeys", hexField(key)}, {"traceId", QString::fromStdString(view.traceId)}};
     start.insert("decodePaired444", static_cast<int>(hardwareDecoders.paired444Codecs & extendedPairedCodecs));
+    start.insert("decodeRegional444", true);
+    start.insert("decodeRegionalAv1", bool(hardwareDecoders.paired444Codecs & codecBit(VideoCodec::av1)));
     start.insert("decodeHevc444Hardware", hardwareDecoders.nativeHevc444);
     // Older hosts reject HEVC ROI and non-AVC 4:4:4. Let them ignore these preferences until the offer.
     if (initialVideo) {

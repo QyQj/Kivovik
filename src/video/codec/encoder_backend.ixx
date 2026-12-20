@@ -27,6 +27,9 @@ struct EncodeFrameParams {
     ReferenceMode refMode = ReferenceMode::NormalP;
     std::uint8_t ltrSlot = 0;
     std::span<const RoiBlockClass> roiBlocks;
+    // Borrowed from the encode thread for one synchronous submission.
+    std::span<const std::uint32_t> mainTiles, auxTiles;
+    bool sendAux = true;
 };
 
 struct EncodeFrameResult {
@@ -45,6 +48,7 @@ struct EncodeFrameResult {
     std::size_t maxAuBytes = 0;
     // Input was consumed but no complete access unit is ready yet.
     bool needsInput = false;
+    bool usedMainReference = false;
 };
 
 struct EncoderConfig {
@@ -61,8 +65,10 @@ struct EncoderConfig {
     bool pairedChroma = false;
     bool nativeHevc444 = false;
 
-    // Paired pictures share one bitrate and one reference chain.
-    constexpr int pictureRate() const { return pairedChroma ? 2 * frameRate : frameRate; }
+    bool regionalChroma = false;
+
+    // A complete legacy pair consumes two pictures on every desktop tick.
+    constexpr int pictureRate() const { return pairedChroma && !regionalChroma ? 2 * frameRate : frameRate; }
 };
 
 struct CpuNv12View {

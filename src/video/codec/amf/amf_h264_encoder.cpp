@@ -64,7 +64,8 @@ public:
         infiniteGop_ = trySet(AMF_VIDEO_ENCODER_IDR_PERIOD, 0);
         if (!infiniteGop_) setFallbackIdrPeriod();
         // AMF's ULL preset enables intra refresh, which conflicts with user-controlled LTR.
-        const bool ltr = !config.pairedChroma && trySet(AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT, 0)
+        const bool ltr = (!config.pairedChroma || config.regionalChroma)
+            && trySet(AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT, 0)
             && trySet(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, 3)
             && trySet(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES, 2)
             && trySet(AMF_VIDEO_ENCODER_LTR_MODE, AMF_VIDEO_ENCODER_LTR_MODE_KEEP_UNUSED);

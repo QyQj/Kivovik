@@ -150,6 +150,7 @@ struct Context : QObject {
     HardwareDecoderCapabilities hardwareDecoders;
     std::uint32_t peerDecoder444 = 0;
     bool peerNativeHevc444 = false;
+    std::uint32_t peerRegional444Codecs = 0;
     MouseMode requestedMode = MouseMode::automatic;
     int stableModeSamples = 0;
     MouseMode pendingMode = MouseMode::desktop;

@@ -139,6 +139,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     peerDecoderFormats = codecBit(VideoCodec::h264);
     peerDecoder444 = 0;
     peerNativeHevc444 = false;
+    peerRegional444Codecs = 0;
     revertingChroma = false;
     hostUsingUnconfirmedNative = false;
     chromaConfirmationDeadline = {};

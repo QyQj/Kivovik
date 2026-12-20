@@ -34,7 +34,7 @@ ComPtr<ID3D11ComputeShader> makeShader(ID3D11Device& device, std::span<const BYT
 void dispatch(ID3D11DeviceContext& context, ID3D11ComputeShader* shader, UINT groupsX, UINT groupsY,
               std::span<ID3D11ShaderResourceView* const> inputs, std::span<ID3D11UnorderedAccessView* const> outputs)
 {
-    constexpr ID3D11ShaderResourceView* noInputs[4]{};
+    constexpr ID3D11ShaderResourceView* noInputs[5]{};
     constexpr ID3D11UnorderedAccessView* noOutputs[2]{};
     // Qt and Media Foundation use this immediate context too.
     ComPtr<ID3D11Multithread> lock;
@@ -189,6 +189,46 @@ struct Chroma444Compositor::Impl {
         device.GetImmediateContext(&context);
     }
 
+    void prepare(int width, int height, std::span<const std::byte> maps, bool main, bool aux)
+    {
+        if (maps.empty() && (width != size.width || height != size.height)) {
+            // One private uint4 per 2x2 cell. Never modify an RGBA texture already submitted to Qt.
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth = width * height * 4;
+            desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+            ComPtr<ID3D11Buffer> storage;
+            checkChroma(device->CreateBuffer(&desc, nullptr, &storage), "Allocate 4:4:4 history");
+            D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+            view.Format = DXGI_FORMAT_R32_TYPELESS;
+            view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+            view.Buffer.NumElements = desc.ByteWidth / 4;
+            view.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+            checkChroma(device->CreateUnorderedAccessView(storage.Get(), &view, &history), "Bind 4:4:4 history");
+            size = {width, height};
+        }
+        if (width != size.width || height != size.height)
+            throw KeyFrameRequired("Missing complete 4:4:4 desktop");
+        std::vector<std::uint32_t> update(1 + maps.size() / 4);
+        update[0] = maps.empty() ? 0u : (main ? 1u : 0u) | (aux ? 2u : 0u);
+        if (!maps.empty()) std::memcpy(update.data() + 1, maps.data(), maps.size());
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = static_cast<UINT>(update.size() * 4);
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data{update.data()};
+        ComPtr<ID3D11Buffer> buffer;
+        checkChroma(device->CreateBuffer(&desc, &data, &buffer), "Upload 4:4:4 tile maps");
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = DXGI_FORMAT_R32_UINT;
+        srv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        srv.Buffer.NumElements = static_cast<UINT>(update.size());
+        checkChroma(device->CreateShaderResourceView(buffer.Get(), &srv, &tiles), "Read 4:4:4 tile maps");
+    }
+
+    DisplayResolution size;
+    ComPtr<ID3D11UnorderedAccessView> history;
+    ComPtr<ID3D11ShaderResourceView> tiles;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11ComputeShader> shader;
     ComPtr<ID3D11DeviceContext> context;
@@ -198,8 +238,10 @@ Chroma444Compositor::Chroma444Compositor(ID3D11Device& device) : impl(std::make_
 Chroma444Compositor::~Chroma444Compositor() = default;
 
 std::shared_ptr<void> Chroma444Compositor::combine(ID3D11Texture2D& main, UINT mainSlice, ID3D11Texture2D& aux, UINT auxSlice,
-                                                  int width, int height)
+                                                  int width, int height, std::span<const std::byte> maps,
+                                                  bool hasMain, bool hasAux)
 {
+    impl->prepare(width, height, maps, hasMain, hasAux);
     std::array<ComPtr<ID3D11ShaderResourceView>, 4> views;
     for (int part = 0; part < 2; ++part) {
         auto& texture = part ? aux : main;
@@ -227,9 +269,9 @@ std::shared_ptr<void> Chroma444Compositor::combine(ID3D11Texture2D& main, UINT m
     checkChroma(impl->device->CreateTexture2D(&desc, nullptr, &rgba), "Create the AVC444v2 display texture");
     ComPtr<ID3D11UnorderedAccessView> target;
     checkChroma(impl->device->CreateUnorderedAccessView(rgba.Get(), nullptr, &target), "Write the AVC444v2 display texture");
-    ID3D11ShaderResourceView* inputs[]{views[0].Get(), views[1].Get(), views[2].Get(), views[3].Get()};
-    ID3D11UnorderedAccessView* outputs[]{target.Get()};
-    dispatch(*impl->context.Get(), impl->shader.Get(), (desc.Width + 7) / 8, (desc.Height + 7) / 8, inputs, outputs);
+    ID3D11ShaderResourceView* inputs[]{views[0].Get(), views[1].Get(), views[2].Get(), views[3].Get(), impl->tiles.Get()};
+    ID3D11UnorderedAccessView* outputs[]{target.Get(), impl->history.Get()};
+    dispatch(*impl->context.Get(), impl->shader.Get(), (desc.Width + 15) / 16, (desc.Height + 15) / 16, inputs, outputs);
     return std::shared_ptr<void>(rgba.Detach(), [](ID3D11Texture2D* texture) { texture->Release(); });
 }
 }

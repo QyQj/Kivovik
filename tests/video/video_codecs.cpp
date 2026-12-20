@@ -148,6 +148,8 @@ void checkDisplayTextures(const EncodedVideoFrame& red, const EncodedVideoFrame&
     checkCorners(*second, false);
 }
 
+void checkRegionalChroma(ID3D11Device& device, VideoCodec codec);
+
 static void checkHardwarePipeline(ID3D11Device& device, VideoCodec codec, bool paired, bool native)
 {
     constexpr DisplayResolution source{640, 360}, smaller{480, 270};
@@ -243,8 +245,10 @@ bool checkHardwareDesktop(bool chroma444, VideoCodec codec, bool switchToDxgi, b
     const bool managedGpu = desc.VendorId == 0x1002 || desc.VendorId == 0x10de || desc.VendorId == 0x8086;
     if (managedGpu) {
         checkHardwarePipeline(*device.Get(), codec, false, false);
-        if (chroma444 && (capabilities.paired444Codecs & codecBit(codec)))
+        if (chroma444 && (capabilities.paired444Codecs & codecBit(codec))) {
             checkHardwarePipeline(*device.Get(), codec, true, false);
+            checkRegionalChroma(*device.Get(), codec);
+        }
         if (chroma444 && codec == VideoCodec::hevc && capabilities.nativeHevc444)
             checkHardwarePipeline(*device.Get(), codec, false, true);
     }

@@ -61,8 +61,27 @@ void convert(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint inde
     if (all(int2(id.xy) < outputSize)) {
         float3 rgb = sampleRgb(int2(id.xy));
         outputRgb[id.xy] = float4(rgb, 1);
-        if (enableRoi && any(abs(previousRgb.Load(int3(id.xy, 0)).rgb - rgb) > 0.5 / 255.0))
+        if (enableRoi == 2) {
+            float3 prev = previousRgb.Load(int3(id.xy, 0)).rgb;
+            float3 curr = round(rgb * 255.0) / 255.0;
+            float y = dot(curr, float3(0.2126, 0.7152, 0.0722));
+            float oldY = dot(prev, float3(0.2126, 0.7152, 0.0722));
+            float2 scale = float2(112.0 / 0.9278, 112.0 / 0.7874);
+            float2 uv = round(128.0 + (curr.br - y) * scale);
+            float2 oldUv = round(128.0 + (prev.br - oldY) * scale);
+            ldsRgb[id.y % 16][id.x % 16] = float3(uv - oldUv, 0);
+            if (round(16 + 219 * y) != round(16 + 219 * oldY))
+                InterlockedOr(blockChanged, 1);
+            if (((id.x | id.y) & 1) && any(uv != oldUv))
+                InterlockedOr(blockChanged, 2);
+        } else if (enableRoi && any(abs(previousRgb.Load(int3(id.xy, 0)).rgb - rgb) > 0.5 / 255.0))
             InterlockedOr(blockChanged, 1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (enableRoi == 2 && !((id.x | id.y) & 1) && all(int2(id.xy) < outputSize)) {
+        uint x = id.x % 16, y = id.y % 16;
+        float2 delta = ldsRgb[y][x].xy + ldsRgb[y][x+1].xy + ldsRgb[y+1][x].xy + ldsRgb[y+1][x+1].xy;
+        if (any(delta != 0)) InterlockedOr(blockChanged, 1);
     }
 #else
 float luma(float3 rgb)
@@ -113,7 +132,12 @@ void convert(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint ind
 #endif
     GroupMemoryBarrierWithGroupSync();
     if (index == 0 && blockChanged) {
-        uint block = group.y * uint((outputSize.x + 15) / 16) + group.x;
-        dirtyBlocks.InterlockedOr((block / 32) * 4, 1u << (block % 32));
+        uint2 grid = (uint2(outputSize) + 15u) / 16u;
+        uint block = group.y * grid.x + group.x;
+        if (blockChanged & 1) dirtyBlocks.InterlockedOr((block / 32) * 4, 1u << (block % 32));
+#ifdef FULL_CHROMA
+        uint words = (grid.x * grid.y + 31) / 32;
+        if (blockChanged & 2) dirtyBlocks.InterlockedOr((words + block / 32) * 4, 1u << (block % 32));
+#endif
     }
 }

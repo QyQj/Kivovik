@@ -11,12 +11,12 @@ namespace kivovik {
 class PreprocessReadback {
     using Clock = std::chrono::steady_clock;
 public:
-    PreprocessReadback(CaptureGpu& gpu, DisplayResolution size)
+    PreprocessReadback(CaptureGpu& gpu, DisplayResolution size, bool regional = false)
         : size_(size), words_(((size.width + 15) / 16 * ((size.height + 15) / 16) + 31) / 32)
     {
         for (unsigned idx = 0; idx != 2; ++idx) {
             D3D11_BUFFER_DESC desc{};
-            desc.ByteWidth = std::max<UINT>(2048, (words_ + 1) * sizeof(std::uint32_t));
+            desc.ByteWidth = std::max<UINT>(2048, (regional ? 2 * words_ : words_ + 1) * sizeof(std::uint32_t));
             desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
             desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
             auto& slot = slots_[idx];
@@ -43,11 +43,16 @@ public:
     }
 
     std::size_t readDirty(CaptureGpu& gpu, unsigned idx, std::vector<std::uint32_t>& words,
-        Clock::duration& lockWait)
+        Clock::duration& lockWait, bool regional = false)
     {
-        words.resize(words_);
+        words.resize(regional ? 2 * words_ : words_);
         copyRows(gpu, *slots_[idx].dirtyStaging.get(), std::as_writable_bytes(std::span(words)),
-            words_ * sizeof(std::uint32_t), 1, &lockWait);
+            words.size() * sizeof(std::uint32_t), 1, &lockWait);
+        if (regional) {
+            std::size_t count = 0;
+            for (unsigned i = 0; i < words_; ++i) count += std::popcount(words[i] | words[words_ + i]);
+            return count;
+        }
         // The GPU ORs bits across overwrites. Count each distinct block once.
         return std::transform_reduce(words.begin(), words.end(), std::size_t{}, std::plus{},
             [](auto word) { return std::popcount(word); });

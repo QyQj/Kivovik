@@ -40,14 +40,33 @@ public:
         set(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, amf_int64(AMF_COLOR_PRIMARIES_BT709));
         set(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, amf_int64(config.vbvBufferBits ? config.vbvBufferBits
             : std::max(3u * config.bitrateBps / frameRate_, config.bitrateBps / 16)));
+        if (config.regionalChroma) {
+            const auto trySet = [&](const wchar_t* key, amf_int64 value) {
+                amf_int64 applied = -1;
+                return encoder_->SetProperty(key, value) == AMF_OK
+                    && encoder_->GetProperty(key, &applied) == AMF_OK && applied == value;
+            };
+            mainReference_ = trySet(AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE,
+                AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE__DISABLED)
+                && trySet(AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES, 3)
+                && trySet(AMF_VIDEO_ENCODER_AV1_LTR_MODE, AMF_VIDEO_ENCODER_AV1_LTR_MODE_KEEP_UNUSED)
+                && trySet(AMF_VIDEO_ENCODER_AV1_MAX_LTR_FRAMES, 2);
+        }
         setRate(config.bitrateBps);
         waitsForOutput_ = encoder_->SetProperty(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, amf_int64(2)) == AMF_OK;
         checkAmf(encoder_->Init(amf::AMF_SURFACE_NV12, config.width, config.height), L"Init AV1 encoder");
+        amf_int64 slots = 0;
+        mainReference_ = mainReference_ && encoder_->GetProperty(AMF_VIDEO_ENCODER_AV1_MAX_LTR_FRAMES, &slots) == AMF_OK
+            && slots == 2;
         ready_ = true;
     }
 
     ~AmfAv1Encoder() override { if (ready_) encoder_->Terminate(); }
-    EncoderBackendCaps caps() const noexcept override { return {.supportsLiveBitrate = true}; }
+    EncoderBackendCaps caps() const noexcept override
+    {
+        return {.maxLtrFrames = static_cast<std::uint8_t>(mainReference_ ? 2 : 0),
+            .supportsLiveBitrate = true};
+    }
 
     std::optional<EncodeFrameResult> encode(const EncodeFrameInput& input, const EncodeFrameParams& params,
         std::span<std::byte> destination) override
@@ -57,7 +76,7 @@ public:
         const auto start = std::chrono::steady_clock::now();
         if (params.targetBitrateBps) setRate(params.targetBitrateBps);
         const bool refresh = !sequence_ || params.refMode == ReferenceMode::ForceKeyFrame
-            || params.refMode == ReferenceMode::RecoverFromLtr;
+            || (params.refMode == ReferenceMode::RecoverFromLtr && !mainReference_);
         amf::AMFSurfacePtr surface;
         checkAmf(context_->CreateSurfaceFromDX11Native(input.gpuD3d11Nv12Texture, &surface, nullptr), L"Wrap NV12");
         surface->SetPts(sequence_ * AMF_SECOND / frameRate_);
@@ -65,6 +84,12 @@ public:
             checkAmf(surface->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE,
                 amf_int64(AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE_KEY)), L"Force AV1 key frame");
             checkAmf(surface->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER, true), L"Insert AV1 headers");
+        } else if (mainReference_ && params.refMode == ReferenceMode::RecoverFromLtr) {
+            mainReference_ = surface->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_LTR_REFERENCE_BITFIELD,
+                amf_int64(1u << params.ltrSlot)) == AMF_OK;
+        } else if (mainReference_ && params.refMode == ReferenceMode::MarkLtr) {
+            mainReference_ = surface->SetProperty(AMF_VIDEO_ENCODER_AV1_MARK_CURRENT_WITH_LTR_INDEX,
+                amf_int64(params.ltrSlot)) == AMF_OK;
         }
         amf::AMFDataPtr output;
         try {
@@ -85,7 +110,14 @@ public:
             || independent != (type == AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE_KEY)) return {};
         std::memcpy(destination.data(), bytes.data(), bytes.size());
         const auto time = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+        amf_int64 marked = -1, referenced = 0;
+        if (mainReference_) {
+            output->GetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_MARKED_LTR_INDEX, &marked);
+            output->GetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_REFERENCED_LTR_INDEX_BITFIELD, &referenced);
+        }
         return EncodeFrameResult{.payloadBytes = bytes.size(), .isKeyFrame = independent, .isHardware = true,
+            .markedLtrSlot = static_cast<std::int8_t>(marked >= 0 && marked < 2 ? marked : -1),
+            .referencedLtrMask = static_cast<std::uint8_t>(referenced > 0 ? referenced & 3 : 0),
             .encodeTimeUs = static_cast<unsigned>(time.count()), .appliedBitrateBps = bitrate_};
     }
 
@@ -104,6 +136,7 @@ private:
 
     std::shared_ptr<amf::AMFContext> context_;
     amf::AMFComponentPtr encoder_;
+    bool mainReference_ = false;
     int frameRate_;
     unsigned bitrate_ = 0;
     amf_pts sequence_ = 0;

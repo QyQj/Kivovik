@@ -123,7 +123,9 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
             {"bytes", qint64(std::max(frame.rejectedBytes, frame.bytes.size()))}, {"limitBytes", qint64(maxDesktopFrameBytes)}});
         return;
     }
-    if (frame.pairedChroma() && !frame.chromaSubframes()) {
+    const auto views = frame.chromaSubframes();
+    if (frame.pairedChroma() && (!views || (!frame.chromaTileMaps().empty()
+        && !(impl->peerRegional444Codecs & codecBit(frame.codec))))) {
         impl->videoSender->discardForRecovery();
         return;
     }
@@ -217,6 +219,8 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
     }
     if (auto& log = impl->udpTimings) {
         log->add("enqueue", number, log->us(now), log->us(Clock::now()), frame.bytes.size(), frame.keyFrame);
+        if (views) log->add("chroma", number, (*views)[0].size(), (*views)[1].size(),
+            frame.chromaTileMaps().size(), frame.usedMainReference);
         if (const auto& t = frame.pipelineTiming) {
             log->add("pipeline", number, t->sourceUs, t->accumulatedFrames, t->replaced, t->reused,
                 log->us(t->acquired), log->us(t->prepared), t->requested == Clock::time_point{} ? -1 : log->us(t->requested),
@@ -257,7 +261,9 @@ VideoCaptureRate Session::prepareCaptureRate(VideoSettings settings)
     impl->configureCongestion(settings, Clock::now());
     const auto decision = impl->congestionControl->decision();
     VideoCaptureRate rate{.bitrate = static_cast<unsigned>(decision.encoderBps), .frameRate = settings.frameRate,
-        .pendingMs = impl->videoSender->pendingMs(), .budget = decision};
+        .pendingMs = impl->videoSender->pendingMs(), .budget = decision,
+        .regionalChroma = settings.chroma444 && !settings.nativeHevc444
+            && (impl->peerRegional444Codecs & codecBit(settings.codec))};
     if (const auto loss = impl->recoveryRequest) {
         rate.recovery.emplace();
         if (loss->lastCompletedFrame) {

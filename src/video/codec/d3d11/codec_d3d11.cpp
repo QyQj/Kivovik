@@ -77,7 +77,8 @@ public:
     explicit Chroma444Compositor(ID3D11Device& device);
     ~Chroma444Compositor();
     std::shared_ptr<void> combine(ID3D11Texture2D& main, UINT mainSlice, ID3D11Texture2D& aux, UINT auxSlice,
-                                  int width, int height);
+                                  int width, int height, std::span<const std::byte> maps = {},
+                                  bool hasMain = true, bool hasAux = true);
 
 private:
     struct Impl;

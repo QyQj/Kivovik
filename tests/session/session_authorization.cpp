@@ -166,6 +166,34 @@ void checkChromaSession()
     controller.confirmVideoChroma(received.codec, true);
     waitFor(controller, host, [&] { return !controller.status().videoSettingsPending; }, "Confirm the presented AVC444v2 mode");
     require(controller.status().videoSettings == settings, "Expose actual AVC444v2 settings after presentation");
+    auto update = pair;
+    update.keyFrame = update.streamStart = false;
+    const auto words = ((pair.width + 15) / 16 * ((pair.height + 15) / 16) + 31) / 32;
+    update.bytes.assign(8 + 8 * words + 1, std::byte{});
+    update.bytes[0] = std::byte{0x80};
+    update.bytes[3] = std::byte{1};
+    update.bytes[8] = update.bytes.back() = std::byte{1};
+    const auto mainUpdate = update;
+    update.bytes[3] = update.bytes[8] = std::byte{};
+    update.bytes[7] = update.bytes[8 + 4 * words] = std::byte{1};
+    const auto checkUpdates = [&](VideoCodec codec) {
+        require(host.prepareCaptureRate(settings).regionalChroma, "Negotiate independent views for this codec");
+        for (auto view : {mainUpdate, update}) {
+            view.codec = codec;
+            host.sendDesktopFrame(view);
+            const auto delta = receive();
+            require(delta.codec == codec && delta.bytes == view.bytes, "Transport separate main and auxiliary updates");
+        }
+    };
+    checkUpdates(settings.codec);
+    auto malformed = update;
+    malformed.keyFrame = true;
+    require(!malformed.chromaSubframes(), "Never accept partial refreshes");
+    malformed.keyFrame = false;
+    malformed.bytes[8 + 8 * words - 1] = std::byte{0x80};
+    require(!malformed.chromaSubframes(), "Reject out-of-bounds chroma tiles");
+    malformed.bytes.resize(12);
+    require(!malformed.chromaSubframes(), "Reject a truncated chroma map");
     auto predicted = pair;
     predicted.streamStart = predicted.keyFrame = false;
     controller.invalidateVideoDecoder();
@@ -208,6 +236,7 @@ void checkChromaSession()
         require(controller.status().videoSettingsPending, "A stale presentation cannot confirm the new codec");
         controller.confirmVideoChroma(codec, true);
         waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Confirm paired 4:4:4");
+        checkUpdates(codec);
     }
     request(original);
     host.sendDesktopFrame({514, 290, {std::byte{1}}, true, VideoEncoder::hardware, true});

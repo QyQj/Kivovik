@@ -44,5 +44,6 @@ target_sources(kivovik_phase_one_tests
         video/v2_capture_pipeline.cpp
         video/v2_codec_backends.cpp
         video/v2_hw_codecs.cpp
+        video/regional_chroma.cpp
         video/video_codecs.cpp
 )

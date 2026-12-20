@@ -49,7 +49,8 @@ public:
         }
     }
 
-    explicit GpuNv12Fused(CaptureGpu& gpu, bool fullChroma = false)
+    explicit GpuNv12Fused(CaptureGpu& gpu, bool fullChroma = false, bool regional = false)
+        : comparisonMode_(regional ? 2u : 1u)
     {
         if (!fullChroma) checkPlanarSupport(gpu);
         auto& device = gpu.device();
@@ -72,7 +73,7 @@ public:
             context.ClearUnorderedAccessViewUint(dirty, zeros);
         }
         const Constants constants{sourceSize, size, cursor.x, cursor.y, cursor.width, cursor.height,
-            cursor.mode, previous ? 1u : 0u};
+            cursor.mode, previous ? comparisonMode_ : 0u};
         ID3D11ShaderResourceView* inputs[]{&source, cursor.view.get(),
             previous ? previous->srvs[0].get() : nullptr, previous ? previous->srvs[1].get() : nullptr};
         ID3D11UnorderedAccessView* outputs[]{output.uavs[0].get(), output.uavs[1].get(), dirty};
@@ -93,6 +94,7 @@ public:
     }
 
 private:
+    const UINT comparisonMode_;
     struct Constants {
         DisplayResolution sourceSize, outputSize;
         int cursorX, cursorY;

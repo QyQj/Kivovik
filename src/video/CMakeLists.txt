@@ -42,6 +42,7 @@ target_sources(kivovik_core
         capture/capture_apartment.cpp
         capture/capture_gpu.cpp
         capture/capture_source.cpp
+        capture/chroma_updates.cpp
         capture/desktop_cursor.cpp
         capture/dxgi_pipeline_source.cpp
         capture/encode_stage.cpp

@@ -15,7 +15,7 @@ namespace kivovik {
 class PairedEncoder final : public VideoEncoderBackend {
 public:
     PairedEncoder(std::unique_ptr<VideoEncoderBackend> backend, const EncoderConfig& config)
-        : encoder_(std::move(backend)), packer_(*static_cast<ID3D11Device*>(config.nativeD3d11Device))
+        : encoder_(std::move(backend)), regional_(config.regionalChroma), packer_(*static_cast<ID3D11Device*>(config.nativeD3d11Device))
     {
         auto* device = static_cast<ID3D11Device*>(config.nativeD3d11Device);
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -51,30 +51,96 @@ public:
             const auto unlock = qScopeGuard([&] { threads_->Leave(); });
             packer_.pack(*static_cast<ID3D11Texture2D*>(input.gpuD3d11RgbTexture), surfaces_);
         }
-        auto buffer = destination.subspan(chromaSubframeHeaderBytes);
-        auto main = encoder_->encode({.gpuD3d11Nv12Texture = surfaces_[0].get()}, params, buffer);
-        if (!main || !main->isHardware || main->needsInput || !main->payloadBytes || main->payloadBytes >= buffer.size()) return {};
-        buffer = buffer.subspan(main->payloadBytes);
-        // Keep the rate controls stable across the pair. Only the main picture starts a refresh.
-        auto auxParams = params;
-        auxParams.refMode = ReferenceMode::NormalP;
-        const auto aux = encoder_->encode({.gpuD3d11Nv12Texture = surfaces_[1].get()}, auxParams, buffer);
-        if (!aux || !aux->isHardware || aux->needsInput || !aux->payloadBytes || aux->payloadBytes > buffer.size()) return {};
-        writeChromaSizes(destination, main->payloadBytes, aux->payloadBytes);
-        main->payloadBytes += chromaSubframeHeaderBytes + aux->payloadBytes;
-        main->encodeTimeUs += aux->encodeTimeUs;
-        // A zero limit denotes an unrestricted picture, including a forced IDR.
-        main->maxAuBytes = main->maxAuBytes && aux->maxAuBytes ? main->maxAuBytes + aux->maxAuBytes : 0;
-        main->qpReported = main->qpReported && aux->qpReported;
-        if (main->qpReported) {
-            main->avgQp = static_cast<std::uint8_t>((main->avgQp + aux->avgQp + 1) / 2);
-            main->maxQp = std::max(main->maxQp, aux->maxQp);
+        const bool refresh = params.refMode == ReferenceMode::ForceKeyFrame;
+        bool regional = regional_ && !refresh && !params.auxTiles.empty();
+        const bool sendMain = !regional || std::ranges::any_of(params.mainTiles, [](auto word) { return word != 0; });
+        const auto mapBytes = regional ? 2 * params.auxTiles.size_bytes() : 0;
+        if (destination.size() <= chromaSubframeHeaderBytes + mapBytes) return {};
+        auto buffer = destination.subspan(chromaSubframeHeaderBytes + mapBytes);
+        EncodeFrameResult result;
+        std::size_t mainSize = 0, auxSize = 0;
+        if (sendMain) {
+            auto request = params;
+            if (regional && encoder_->caps().maxLtrFrames >= 2) {
+                if (afterAux_ && mainSlot_ >= 0) {
+                    request.refMode = ReferenceMode::RecoverFromLtr;
+                    request.ltrSlot = static_cast<std::uint8_t>(mainSlot_);
+                } else {
+                    request.refMode = ReferenceMode::MarkLtr;
+                    request.ltrSlot = mainSlot_ == 0 ? 1 : 0;
+                }
+            }
+            auto main = submit(0, request, buffer);
+            if (!main) return {};
+            result = *main;
+            result.usedMainReference = request.refMode == ReferenceMode::RecoverFromLtr
+                && (main->referencedLtrMask & (1u << request.ltrSlot));
+            if (refresh || main->isKeyFrame || main->markedLtrSlot >= 0) mainSlot_ = main->markedLtrSlot;
+            afterAux_ = false;
+            mainSize = main->payloadBytes;
+            if (regional && main->isKeyFrame) {
+                // A driver-initiated IDR must also refresh both cached views.
+                std::memmove(destination.data() + chromaSubframeHeaderBytes, buffer.data(), mainSize);
+                regional = false;
+                buffer = destination.subspan(chromaSubframeHeaderBytes);
+            }
+            buffer = buffer.subspan(mainSize);
         }
-        return main;
+        if (!regional || params.sendAux) {
+            auto request = params;
+            request.refMode = ReferenceMode::NormalP;
+            if (regional_) request.minQp = 0;
+            const auto aux = submit(1, request, buffer);
+            if (!aux) return {};
+            auxSize = aux->payloadBytes;
+            afterAux_ = true;
+            if (!sendMain) {
+                if (aux->isKeyFrame) {
+                    // An auxiliary IDR cannot restart the desktop. Replace it with a complete refresh.
+                    request.refMode = ReferenceMode::ForceKeyFrame;
+                    return encode(input, request, destination);
+                }
+                result = *aux;
+            } else {
+                result.encodeTimeUs += aux->encodeTimeUs;
+                result.maxAuBytes = result.maxAuBytes && aux->maxAuBytes ? result.maxAuBytes + aux->maxAuBytes : 0;
+                result.qpReported &= aux->qpReported;
+                if (result.qpReported) {
+                    result.avgQp = static_cast<std::uint8_t>((result.avgQp + aux->avgQp + 1) / 2);
+                    result.maxQp = std::max(result.maxQp, aux->maxQp);
+                }
+            }
+            if (aux->isKeyFrame) mainSlot_ = -1;
+        }
+        // Paired LTRs are local prediction hints, never transport recovery points.
+        result.markedLtrSlot = -1;
+        result.referencedLtrMask = 0;
+        writeChromaSizes(destination, mainSize, auxSize);
+        if (regional) {
+            destination[0] |= std::byte{0x80};
+            auto maps = destination.subspan(chromaSubframeHeaderBytes, mapBytes);
+            const auto half = mapBytes / 2;
+            if (sendMain) std::memcpy(maps.data(), params.mainTiles.data(), half);
+            else std::memset(maps.data(), 0, half);
+            std::memcpy(maps.data() + half, params.auxTiles.data(), half);
+        }
+        result.payloadBytes = chromaSubframeHeaderBytes + (regional ? mapBytes : 0) + mainSize + auxSize;
+        return result;
     }
 
 private:
+    std::optional<EncodeFrameResult> submit(int index, const EncodeFrameParams& request, std::span<std::byte> buffer)
+    {
+        auto result = encoder_->encode({.gpuD3d11Nv12Texture = surfaces_[index].get()}, request, buffer);
+        if (!result || !result->isHardware || result->needsInput || !result->payloadBytes
+            || result->payloadBytes > buffer.size()) return {};
+        return result;
+    }
+
     std::unique_ptr<VideoEncoderBackend> encoder_;
+    bool regional_;
+    bool afterAux_ = false;
+    int mainSlot_ = -1;
     Chroma444Packer packer_;
     EncoderSurfaces surfaces_;
     Microsoft::WRL::ComPtr<ID3D11Multithread> threads_;

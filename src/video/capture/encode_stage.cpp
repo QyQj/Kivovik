@@ -8,6 +8,7 @@ module kivovik.video:encode_stage;
 import std;
 import kivovik.video;
 import :capture_gpu;
+import :chroma_updates;
 import :surface_pool;
 import :preprocess_readback;
 import :frame_slab_pool;
@@ -214,6 +215,7 @@ public:
     {
         winrt::check_bool(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
         while (!stopped_.load()) {
+            DWORD timeout = INFINITE;
             if (frames_.size() < EncodedFrameQueue::capacity && slabs_.available()
                 && (!externallyScheduled_ || (frames_.size() == 0 && canTakeTicket()))
                 && pendingMs_.load() <= 1'200.0 / activeFrameRate_.load()) {
@@ -221,12 +223,14 @@ public:
                     encode(*latest, false);
                     continue;
                 }
-                if (lastEncoded_ && (referencePending() || frameRateChangePending())) {
+                const auto delay = chroma_.delay(Clock::now());
+                if (lastEncoded_ && (referencePending() || frameRateChangePending() || delay.count() <= 0)) {
                     encode(*lastEncoded_, true);
                     continue;
                 }
+                if (delay != std::chrono::milliseconds::max()) timeout = static_cast<DWORD>(delay.count());
             }
-            winrt::check_bool(WaitForSingleObject(wake_->get(), INFINITE) == WAIT_OBJECT_0);
+            winrt::check_bool(WaitForSingleObject(wake_->get(), timeout) != WAIT_FAILED);
         }
     }
 
@@ -309,7 +313,7 @@ private:
             if (allDirty) dirtyCount = blockCount;
             else if (frame.dirtyMeasured) {
                 const auto readStart = Clock::now();
-                dirtyCount = frame.readback->readDirty(gpu_, frame.dirtyIndex, dirtyWords_, timing.readLock);
+                dirtyCount = frame.readback->readDirty(gpu_, frame.dirtyIndex, dirtyWords_, timing.readLock, config_.regionalChroma);
                 timing.dirtyRead = Clock::now() - readStart - timing.readLock;
             }
             if (enableRoi_) {
@@ -330,7 +334,8 @@ private:
                     lastChangedSourceTime_ = frame.sourceTime;
                 }
             }
-            if (!dirtyCount && frame.dirtyMeasured && !newEncoder && !awaitingInput_ && !referencePending()) {
+            if (!dirtyCount && frame.dirtyMeasured && !newEncoder && !awaitingInput_ && !referencePending()
+                && !chroma_.due(Clock::now())) {
                 observeDrsFrame(frame, dirtyCount, blockCount, 0, {});
                 return;
             }
@@ -426,6 +431,10 @@ private:
             }
         }
         if (config_.codec != VideoCodec::h264) params.minQp = 0;
+        if (config_.regionalChroma) {
+            if (!reuseSurface && dirtyWords_.empty()) params.refMode = ReferenceMode::ForceKeyFrame;
+            chroma_.plan(params, reuseSurface ? std::span<const std::uint32_t>{} : std::span(dirtyWords_), Clock::now());
+        }
         const bool opening = newEncoder;
         timing.encodeStart = Clock::now();
         const auto result = encoder_.encode(prepareInput, params,
@@ -439,6 +448,7 @@ private:
             if (!ticket_) ticket_ = ticket;
             return;
         }
+        if (config_.regionalChroma && (params.sendAux || result.isKeyFrame)) chroma_.reset();
         awaitingInput_ = false;
         newEncoder |= std::exchange(pendingStart_, false);
         if (!opening && newEncoder) {
@@ -510,6 +520,7 @@ private:
     Clock::time_point requestedAt_{};
     std::optional<VideoCaptureRate> ticket_;
     bool ticketInFlight_ = false;
+    ChromaUpdates chroma_;
     LtrTracker ltr_;
     const bool externallyScheduled_;
     const std::function<void()> outputReady_;

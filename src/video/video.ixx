@@ -274,6 +274,7 @@ struct VideoCaptureRate {
     std::function<void()> outputReady;
     bool outputOnly = false;
     bool retryHardware = false;
+    bool regionalChroma = false;
 };
 
 struct AmfH264FrameStats {
@@ -317,6 +318,8 @@ struct EncodedVideoFrame {
     bool drsAtLowestTier = false;
 
     bool nativeHevc444 = false;
+    bool usedMainReference = false;
+    std::span<const std::byte> chromaTileMaps() const;
     bool pairedChroma() const { return chroma444 && !nativeHevc444; }
     std::span<const std::byte> bytesWithoutFiller() const;
     std::optional<std::array<std::span<const std::byte>, 2>> chromaSubframes() const;

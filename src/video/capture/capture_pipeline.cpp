@@ -25,10 +25,12 @@ struct CapturePipeline::Impl {
         : options_(std::move(options)),
           monitor_(options_.desktopSource ? MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) : nullptr),
           target_(options_.desktopSource == CaptureBackend::dxgi ? duplicationTarget(monitor_) : DuplicationTarget{}),
-          gpu_(target_.adapter.get()), shader_(gpu_, fullChroma()),
+          gpu_(target_.adapter.get()), shader_(gpu_, fullChroma(), options_.encoder.regionalChroma),
           wake_(std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr))),
           encode_(gpu_, options_, wake_->get())
     {
+        if (options_.encoder.regionalChroma && !options_.encoder.pairedChroma)
+            throw std::invalid_argument("Regional chroma requires a paired encoder");
         if (fullChroma() && (options_.encoder.preference != EncoderPreference::hardware
             || (options_.encoder.nativeHevc444 && (options_.encoder.pairedChroma || options_.encoder.codec != VideoCodec::hevc))))
             throw std::invalid_argument("Invalid 4:4:4 hardware pipeline settings");
@@ -246,7 +248,7 @@ private:
         if (!surfaces_ || size != size_ || source.size != sourceSize_) {
             prevPreprocessedSlot_.reset();
             surfaces_.emplace(gpu_.device(), size, fullChroma());
-            readback_ = std::make_shared<PreprocessReadback>(gpu_, size);
+            readback_ = std::make_shared<PreprocessReadback>(gpu_, size, options_.encoder.regionalChroma);
             size_ = size;
             sourceSize_ = source.size;
         }
