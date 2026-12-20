@@ -140,6 +140,48 @@ void checkBlockedInputThread(const InputMasterKey& keys)
               << std::chrono::duration_cast<std::chrono::microseconds>(latest - submitted).count() << " us.\n";
 }
 
+void checkDesktopDrag(const InputMasterKey& keys)
+{
+    std::vector<InputEvent> events;
+    std::promise<void> released;
+    std::promise<void> tail;
+    InputLink controller, host;
+    const auto from = controller.open("127.0.0.1", "127.0.0.1", keys, false);
+    const auto to = host.open("127.0.0.1", "127.0.0.1", keys, true);
+    require(from && to, "Open desktop drag loopback");
+    controller.setPeerPort(to);
+    host.setPeerPort(from);
+    host.setReceiveHandler([&](InputEvent event) {
+        events.push_back(event);
+        if (event.kind == InputKind::buttonUp) released.set_value();
+        if (event.kind == InputKind::absoluteMove && event.x == 999) tail.set_value();
+    });
+    require(controller.send({InputKind::absoluteMove, 10, 20, 1})
+            && controller.send({InputKind::buttonDown, 1, 0, 1}), "Press at the initial position");
+    const auto start = InputClock::now();
+    for (int i = 0; i < 100; ++i) {
+        std::this_thread::sleep_until(start + i * 1ms);
+        require(controller.send({InputKind::absoluteMove, 100 + i, 200 + i, 1}), "Drag at 1000 Hz");
+    }
+    const auto elapsed = InputClock::now() - start;
+    require(controller.send({InputKind::absoluteMove, 500, 600, 1})
+            && controller.send({InputKind::buttonUp, 1, 0, 1})
+            && released.get_future().wait_for(1s) == std::future_status::ready, "Release at the final position");
+    require(controller.send({InputKind::absoluteMove, 999, 888, 1})
+            && tail.get_future().wait_for(1s) == std::future_status::ready, "Flush a lone trailing position");
+    controller.close();
+    host.close();
+    require(events.size() >= 5 && events[0].kind == InputKind::absoluteMove && events[0].x == 10
+            && events[1].kind == InputKind::buttonDown && events.back().x == 999
+            && events[events.size() - 2].kind == InputKind::buttonUp,
+            "Keep desktop movement on the correct side of both button edges");
+    const auto landing = events[events.size() - 3];
+    require(landing.kind == InputKind::absoluteMove && landing.x == 500 && landing.y == 600,
+            "Apply the exact release position before button up");
+    require(events.size() - 5 <= elapsed / 4ms + 1, "Limit continuous desktop movement to 250 Hz");
+    std::cout << "Desktop drag: " << events.size() - 5 << " intermediate positions for 100 reports.\n";
+}
+
 void checkNonHolRelativeMouse(const InputMasterKey& keys)
 {
     std::mutex mutex;
@@ -230,6 +272,7 @@ void checkInputLanes()
     for (unsigned i = 0; i < keys.size(); ++i) keys[i] = static_cast<std::uint8_t>(i + 1);
     checkLostDiscreteCopy(keys);
     checkBlockedInputThread(keys);
+    checkDesktopDrag(keys);
     checkNonHolRelativeMouse(keys);
     InputLink controller, host;
     const auto from = controller.open("127.0.0.1", "127.0.0.1", keys, false);

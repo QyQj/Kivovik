@@ -129,7 +129,11 @@ Rectangle {
             surface.bridge.pointer(mouse.x, mouse.y)
             surface.bridge.button(mouse.button, true)
         }
-        onReleased: function(mouse) { surface.bridge.button(mouse.button, false) }
+        onReleased: function(mouse) {
+            if (capturing && !surface.bridge.gameMouse && pointerInVideo)
+                surface.bridge.pointer(mouse.x, mouse.y)
+            surface.bridge.button(mouse.button, false)
+        }
         onCanceled: if (surface.bridge.inputEngaged) surface.bridge.release()
         onWheel: function(wheel) {
             if (surface.bridge.capturing) {

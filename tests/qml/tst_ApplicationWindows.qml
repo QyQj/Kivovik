@@ -129,8 +129,16 @@ Item {
         property Item inputArea
         property int moves: 0
         property int clicks: 0
-        function pointer(x, y) { moves++ }
-        function button(value, down) { if (down) clicks++ }
+        property point lastPointer
+        property point releasePosition
+        function pointer(x, y) {
+            moves++
+            lastPointer = Qt.point(x, y)
+        }
+        function button(value, down) {
+            if (down) clicks++
+            else releasePosition = lastPointer
+        }
         property Item titleLabel
         property Item maximizeButton
         function observeDisplay(window, area, drag, maximize) {
@@ -370,6 +378,11 @@ Item {
                 bridge.clicks = 0
                 mouseClick(area, 45, 48)
                 compare(bridge.clicks, 1)
+                mousePress(area, 45, 48)
+                mouseMove(area, 90, 75, 1, Qt.LeftButton)
+                mouseRelease(area, 160, 120)
+                fuzzyCompare(bridge.releasePosition.x, 160, 1)
+                fuzzyCompare(bridge.releasePosition.y, 120, 1)
                 bridge.capturing = bridge.inputEngaged = false
             }
         }

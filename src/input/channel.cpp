@@ -20,6 +20,7 @@ constexpr int kcpMtu = 1024;
 constexpr auto maxDatagramBytes = kcpMtu + stream::packetOverheadBytes;
 constexpr int maxQueuedEvents = 16384;
 constexpr std::uint32_t relativeMouseChannel = 2;
+constexpr auto desktopMoveInterval = std::chrono::milliseconds(4);
 constexpr auto relativeTailRepeatDelay = std::chrono::milliseconds(10);
 
 struct RelativePacketFields {
@@ -54,6 +55,12 @@ RelativePacketFields unpackRelativePacket(std::span<const std::byte> data)
 bool keyboard(InputKind kind) { return kind == InputKind::keyDown || kind == InputKind::keyUp; }
 bool movement(InputKind kind) { return kind == InputKind::relativeMove || kind == InputKind::absoluteMove; }
 
+bool supersedesPosition(const InputEvent& next, const InputEvent& previous)
+{
+    return next.kind == InputKind::absoluteMove && previous.kind == next.kind
+        && previous.modeGeneration == next.modeGeneration;
+}
+
 template<class Duration>
 std::uint32_t clockLowBits()
 {
@@ -77,6 +84,8 @@ struct InputLink::Impl {
     std::deque<InputEvent> outbound, inbound;
     Handler handler;
     std::array<std::uint32_t, 2> nextFirstSn{};
+    Clock::time_point nextDesktopMove{};
+    std::uint32_t desktopGeneration = 0;
     bool hasTxRel = false;
     std::uint32_t txRelSeq = 0;
     std::uint32_t txRelGen = 0;
@@ -203,7 +212,8 @@ struct InputLink::Impl {
             std::lock_guard lock(queueMutex);
             receive = handler;
             if (!receive) {
-                if (event && inbound.size() < maxQueuedEvents) inbound.push_back(*event);
+                if (event && !inbound.empty() && supersedesPosition(*event, inbound.back())) inbound.back() = *event;
+                else if (event && inbound.size() < maxQueuedEvents) inbound.push_back(*event);
                 else if (event) failed = true;
                 return;
             }
@@ -223,6 +233,11 @@ struct InputLink::Impl {
             failed = true;
             return;
         }
+        // Drain the ready datagrams without replaying stale desktop positions after a stall.
+        std::optional<InputEvent> position;
+        const auto flushPosition = [&] {
+            if (position) deliver(std::exchange(position, std::nullopt));
+        };
         for (int i = 0; i < 64 && !stopping && !failed; ++i) {
             std::array<std::byte, maxDatagramBytes> buffer;
             sockaddr_in source{};
@@ -262,6 +277,7 @@ struct InputLink::Impl {
                 rxRelGen = fields.modeGeneration;
                 rxRelCumX = fields.cumX;
                 rxRelCumY = fields.cumY;
+                flushPosition();
                 do {
                     const auto stepX = std::clamp(dx, -maxRelativeMoveCounts, maxRelativeMoveCounts);
                     const auto stepY = std::clamp(dy, -maxRelativeMoveCounts, maxRelativeMoveCounts);
@@ -284,17 +300,26 @@ struct InputLink::Impl {
                 const auto kind = static_cast<InputKind>(ntohl(fields[0]));
                 if (kind < InputKind::absoluteMove || kind > InputKind::wheel || keyboard(kind) != (channel == 1))
                     continue;
-                deliver(InputEvent{kind, std::bit_cast<std::int32_t>(ntohl(fields[1])),
-                                   std::bit_cast<std::int32_t>(ntohl(fields[2])), ntohl(fields[3])});
+                const InputEvent event{kind, std::bit_cast<std::int32_t>(ntohl(fields[1])),
+                                       std::bit_cast<std::int32_t>(ntohl(fields[2])), ntohl(fields[3])};
+                if (position && !supersedesPosition(event, *position)) flushPosition();
+                if (kind == InputKind::absoluteMove) position = event;
+                else deliver(event);
             }
         }
+        if (!failed && !stopping) flushPosition();
     }
 
-    void sendQueued()
+    bool sendQueued()
     {
         std::deque<InputEvent> events;
         {
             std::lock_guard lock(queueMutex);
+            // Leave a lone position replaceable until due. A following button or wheel
+            // forces its exact position out first, even within the four-millisecond window.
+            if (outbound.size() == 1 && outbound.front().kind == InputKind::absoluteMove
+                && outbound.front().modeGeneration == desktopGeneration && Clock::now() < nextDesktopMove)
+                return true;
             events.swap(outbound);
         }
         for (auto event : events) {
@@ -325,10 +350,15 @@ struct InputLink::Impl {
             }
             ikcp_update(lane, clockLowBits<std::chrono::milliseconds>());
             ikcp_flush(lane);
+            if (event.kind == InputKind::absoluteMove) {
+                desktopGeneration = event.modeGeneration;
+                nextDesktopMove = Clock::now() + desktopMoveInterval;
+            }
         }
+        return false;
     }
 
-    void scheduleFlush()
+    void scheduleFlush(bool desktopMovePending)
     {
         const auto now = clockLowBits<std::chrono::milliseconds>();
         const auto steadyNow = Clock::now();
@@ -352,9 +382,14 @@ struct InputLink::Impl {
             if (ikcp_waitsnd(lane) || lane->ackcount)
                 delayMs = std::min(delayMs, std::clamp<unsigned>(ikcp_check(lane, now) - now, 1, 5));
         }
-        if (delayMs <= 10) {
+        if (delayMs <= 10 || desktopMovePending) {
             LARGE_INTEGER due{};
             due.QuadPart = -10'000LL * delayMs;
+            if (desktopMovePending) {
+                using TimerTick = std::chrono::duration<LONGLONG, std::ratio<1, 10'000'000>>;
+                const auto ticks = std::chrono::ceil<TimerTick>(nextDesktopMove - Clock::now()).count();
+                due.QuadPart = -std::min(-due.QuadPart, std::max(1LL, ticks));
+            }
             if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) failed = true;
             activeTimer = true;
         } else {
@@ -376,8 +411,8 @@ struct InputLink::Impl {
             if (ready == WAIT_FAILED) { failed = true; break; }
             if (ready == WAIT_OBJECT_0 + 1 || WaitForSingleObject(rxEvent, 0) == WAIT_OBJECT_0) readPackets();
             if (ready == WAIT_OBJECT_0) deliver();
-            sendQueued();
-            scheduleFlush();
+            const bool desktopMovePending = sendQueued();
+            scheduleFlush(desktopMovePending);
         }
         closesocket(std::exchange(socket, INVALID_SOCKET));
         activeTimer = false;
@@ -449,10 +484,12 @@ bool InputLink::send(InputEvent event)
     std::lock_guard lock(link->queueMutex);
     auto& queue = link->outbound;
     if (link->stopping || link->failed || !link->peerPort) return false;
-    if (event.kind == InputKind::absoluteMove && !queue.empty() && queue.back().kind == event.kind
-        && queue.back().modeGeneration == event.modeGeneration) queue.back() = event;
-    else if (queue.size() < maxQueuedEvents) queue.push_back(event);
-    else return false;
+    if (!queue.empty() && supersedesPosition(event, queue.back())) {
+        queue.back() = event;
+        return true; // The worker already has a wake event or a deadline for this position.
+    }
+    if (queue.size() >= maxQueuedEvents) return false;
+    queue.push_back(event);
     link->activeTimer = true;
     SetEvent(link->wakeEvent);
     return true;
