@@ -448,6 +448,7 @@ private:
         const auto result = encoder_.encode(prepareInput, params,
             {slab.get() + PipelineEncodedFrame::headerBytes, maxDesktopFrameBytes}, newEncoder);
         timing.encodeFinish = Clock::now();
+        timing.vplReset = result.vplReset;
         if (result.needsInput) {
             awaitingInput_ = true;
             pendingStart_ |= newEncoder;

@@ -225,11 +225,9 @@ private:
 
     void updateRate(const EncodeFrameParams& params)
     {
-        const auto requested = params.targetBitrateBps ? params.targetBitrateBps : config_.bitrateBps;
-        const bool changed = !bitrate_ || std::abs(std::int64_t(requested) - bitrate_) * 100 >= 3ll * bitrate_;
-        if (!changed && vbvOverride_ == params.vbvBufferBits && auOverride_ == params.maxPFrameBits
+        const amf_int64 bitrate = params.targetBitrateBps ? params.targetBitrateBps : config_.bitrateBps;
+        if (bitrate == bitrate_ && vbvOverride_ == params.vbvBufferBits && auOverride_ == params.maxPFrameBits
             && minQp_ == params.minQp) return;
-        const amf_int64 bitrate = changed ? requested : bitrate_;
         const amf_int64 vbv = params.vbvBufferBits ? params.vbvBufferBits : config_.vbvBufferBits;
         const amf_int64 limit = params.maxPFrameBits ? params.maxPFrameBits
             : std::min(bitrate / 8, 5 * bitrate / (2 * config_.pictureRate()));

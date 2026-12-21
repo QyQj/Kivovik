@@ -8,9 +8,9 @@ ApplicationWindow {
     visible: true
     title: qsTr("Kivovik · 视频测试")
     width: 570
-    height: root.lab.automatic ? 290 : 554
+    height: root.lab.automatic ? 290 : 600
     minimumWidth: 530
-    minimumHeight: root.lab.automatic ? 270 : 540
+    minimumHeight: root.lab.automatic ? 270 : 586
 
     ColumnLayout {
         anchors.fill: parent
@@ -56,6 +56,12 @@ ApplicationWindow {
                     text: qsTr("4:4:4 双子帧")
                 }
             }
+            Label { text: qsTr("画面生成") }
+            ComboBox {
+                id: patternMode
+                Layout.fillWidth: true
+                model: [qsTr("CPU 绘制并上传"), qsTr("GPU 直接绘制")]
+            }
             Label { text: qsTr("分辨率") }
             ComboBox {
                 id: resolution
@@ -67,10 +73,14 @@ ApplicationWindow {
                 SpinBox { id: fps; from: 15; to: 144; value: 60; editable: true }
                 Label { text: qsTr("FPS") }
             }
-            Label { text: qsTr("码率上限") }
+            Label { text: fixedRate.checked ? qsTr("目标码率") : qsTr("码率上限") }
             RowLayout {
                 SpinBox { id: bitrate; from: 1; to: 100; value: 12; editable: true }
                 Label { text: qsTr("Mbps") }
+                CheckBox {
+                    id: fixedRate
+                    text: qsTr("固定编码码率")
+                }
             }
         }
         Label {
@@ -100,7 +110,8 @@ ApplicationWindow {
                     else
                         root.lab.start(encoder.currentIndex, decoder.currentIndex,
                                        ["h264", "hevc", "av1"][codec.currentIndex],
-                                       resolution.currentText, fps.value, bitrate.value, paired.checked)
+                                       resolution.currentText, fps.value, bitrate.value, paired.checked, fixedRate.checked,
+                                       patternMode.currentIndex === 1)
                 }
             }
         }

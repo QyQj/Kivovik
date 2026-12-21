@@ -161,8 +161,9 @@ public:
         context->Terminate();
     }
 
-    void updateBitrate(unsigned bitrate)
+    void updateBitrate(unsigned bitrate, bool frameBudgetChanged = false)
     {
+        if (!frameBudgetChanged && bitrate == targetBitrate) return;
         const bool lowBitsPerPixel = amfH264LowBitsPerPixel(bitrate, frameBudgetRate, texturePixels);
         const std::array<std::pair<const wchar_t*, amf_int64>, 4> properties{{
             {AMF_VIDEO_ENCODER_TARGET_BITRATE, bitrate},
@@ -262,13 +263,13 @@ private:
         const int previous = std::exchange(frameBudgetRate, requested);
         // Radeon 780M can terminate the process during a live FrameRate change.
         try {
-            updateBitrate(targetBitrate);
+            updateBitrate(targetBitrate, true);
         } catch (const std::runtime_error& error) {
             canChangeFrameBudget = false;
             frameBudgetRate = previous;
             qWarning("Native AMF H.264 frame budget update failed: %s", error.what());
             try {
-                updateBitrate(targetBitrate);
+                updateBitrate(targetBitrate, true);
             } catch (const std::runtime_error& restoreError) {
                 qWarning("Native AMF H.264 frame budget restore failed: %s", restoreError.what());
             }

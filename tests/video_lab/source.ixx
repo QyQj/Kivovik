@@ -11,7 +11,8 @@ using namespace std::chrono_literals;
 export class Source {
 public:
     explicit Source(const Options& options)
-        : settings(options.video), luid(options.adapters[options.encoder].luid),
+        : settings(options.video), fixedBitrate(options.fixedBitrate), gpuInput(options.gpuInput),
+          luid(options.adapters[options.encoder].luid),
           encoder(std::format("#{} {} (LUID {})", options.encoder, options.adapters[options.encoder].vendor, luid)) {}
 
     VideoCapabilities capabilities() const
@@ -40,21 +41,24 @@ private:
         if (requested.display != settings.display || requested.codec != settings.codec || requested.chroma444 != settings.chroma444
             || requested.frameRate != settings.frameRate || requested.preference != EncoderPreference::hardware)
             throw std::runtime_error("协商结果与发送端配置不符，请检查两端分辨率、编码格式、帧率和色度支持");
+        const auto targetBps = fixedBitrate ? settings.bitrate : requested.bitrate;
         if (!pipeline) {
-            pipeline.emplace(CapturePipelineOptions{
-                .encoder = {.frameRate = settings.frameRate, .bitrateBps = requested.bitrate,
+            CapturePipelineOptions config{
+                .encoder = {.frameRate = settings.frameRate, .bitrateBps = targetBps,
                     .codec = settings.codec, .preference = EncoderPreference::hardware,
                     .pairedChroma = settings.chroma444},
-                .offscreenAdapterLuid = luid});
+                .offscreenAdapterLuid = luid};
+            if (gpuInput) config.drawOffscreen = gpuPattern(settings.frameRate);
+            pipeline.emplace(std::move(config));
         }
         const auto size = settings.display;
         const auto index = sequence++;
         if (!forceKeyFrame && index % (12 * settings.frameRate) > 10 * settings.frameRate)
             return {};
-        auto pixels = pattern(size, settings.frameRate, index);
-        pipeline->setEncoderRate(requested.bitrate, 0);
+        pipeline->setEncoderRate(targetBps, 0);
         if (forceKeyFrame && index) pipeline->requestReference(ReferenceMode::ForceKeyFrame, 0);
-        pipeline->submitBgra(size, std::move(pixels));
+        if (gpuInput) pipeline->submitGpuFrame(size, index);
+        else pipeline->submitBgra(size, pattern(size, settings.frameRate, index));
         auto output = pipeline->waitFrame(index == 0 ? 4s : 1s);
         if (!output) throw std::runtime_error(index == 0
             ? "硬件编码器启动超时，4 秒内没有首帧" : "硬件编码器 1 秒内没有输出画面");
@@ -66,6 +70,10 @@ private:
         frame.frameRate = settings.frameRate;
         frame.encodeTimeUs = output->result.encodeTimeUs;
         frame.pipelineTiming = output->timing;
+        frame.pipelineTiming->labFixedBitrate = fixedBitrate;
+        frame.pipelineTiming->labGpuPattern = gpuInput;
+        frame.pipelineTiming->labTargetBps = targetBps;
+        frame.pipelineTiming->labAppliedBps = output->result.appliedBitrateBps;
         frame.chroma444 = settings.chroma444;
         frame.sourceWidth = size.width;
         frame.sourceHeight = size.height;
@@ -73,6 +81,8 @@ private:
     }
 
     VideoSettings settings;
+    bool fixedBitrate;
+    bool gpuInput;
     std::uint64_t luid;
     std::string encoder;
     std::string failure;

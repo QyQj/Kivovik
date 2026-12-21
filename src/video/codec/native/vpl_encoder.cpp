@@ -18,6 +18,11 @@ namespace kivovik {
 namespace {
 using Microsoft::WRL::ComPtr;
 
+// A 16-bit kilobit field must cover the entire 100 Mbps range.
+constexpr mfxU16 rateMultiplier = 2;
+constexpr unsigned rateUnitBps = 1000u * rateMultiplier;
+static_assert(maxVideoBitrate <= std::numeric_limits<mfxU16>::max() * rateUnitBps);
+
 constexpr std::size_t bitstreamCapacity(mfxU16 bufferKB, mfxU16 multiplier)
 {
     const auto bytes = std::size_t{bufferKB} * std::max<mfxU16>(multiplier, 1) * 1024;
@@ -55,7 +60,7 @@ public:
             ? input.gpuD3d11RgbTexture : input.gpuD3d11Nv12Texture);
         if (!texture || destination.empty()) return {};
         const auto start = std::chrono::steady_clock::now();
-        if (params.targetBitrateBps) updateRate(params.targetBitrateBps);
+        const auto reset = updateRate(params.targetBitrateBps);
         mfxFrameSurface1* surface = nullptr;
         checkVpl(MFXMemory_GetSurfaceForEncode(session_.get(), &surface), "get input surface");
         const auto release = qScopeGuard([&] { surface->FrameInterface->Release(surface); });
@@ -97,7 +102,7 @@ public:
         const auto elapsed = std::chrono::steady_clock::now() - start;
         return EncodeFrameResult{.payloadBytes = stream.DataLength, .isKeyFrame = key, .isHardware = true,
             .encodeTimeUs = static_cast<unsigned>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()),
-            .appliedBitrateBps = actualBps_};
+            .appliedBitrateBps = actualBps_, .vplReset = reset};
     }
 
 private:
@@ -108,7 +113,7 @@ private:
         auto& codec = video_.mfx;
         codec.TargetUsage = MFX_TARGETUSAGE_BALANCED;
         codec.RateControlMethod = MFX_RATECONTROL_CBR;
-        codec.BRCParamMultiplier = 2; // Cover the 100 Mbps limit with 16-bit kilobit fields.
+        codec.BRCParamMultiplier = rateMultiplier;
         codec.TargetKbps = codec.MaxKbps = rateUnits(config_.bitrateBps);
         codec.GopPicSize = config_.pairedChroma ? 65534 : 65535;
         codec.GopRefDist = 1;
@@ -129,6 +134,11 @@ private:
         signal_.ColourPrimaries = signal_.TransferCharacteristics = signal_.MatrixCoefficients = 1;
         video_.ExtParam = extensions_.data();
         extensions_[video_.NumExtParam++] = &signal_.Header;
+        if (config_.codec != VideoCodec::av1) {
+            // CBR rate changes must not require a new HRD sequence header.
+            coding_.NalHrdConformance = MFX_CODINGOPTION_OFF;
+            extensions_[video_.NumExtParam++] = &coding_.Header;
+        }
         if (config_.codec == VideoCodec::h264) {
             codec.CodecId = MFX_CODEC_AVC;
             codec.CodecProfile = MFX_PROFILE_AVC_HIGH;
@@ -152,7 +162,15 @@ private:
 
     void initialize()
     {
-        const auto status = MFXVideoENCODE_Init(session_.get(), &video_);
+        auto status = MFXVideoENCODE_Init(session_.get(), &video_);
+        // Some AVC drivers reject high picture rates when writing VUI timing.
+        // The session timestamps each pair, so omit only that metadata on retry.
+        if (status == MFX_ERR_INVALID_VIDEO_PARAM && config_.codec == VideoCodec::h264
+            && config_.pairedChroma && !config_.regionalChroma && timing_.TimingInfoPresent != MFX_CODINGOPTION_OFF) {
+            timing_.TimingInfoPresent = MFX_CODINGOPTION_OFF;
+            extensions_[video_.NumExtParam++] = &timing_.Header;
+            status = MFXVideoENCODE_Init(session_.get(), &video_);
+        }
         if (status != MFX_WRN_INCOMPATIBLE_VIDEO_PARAM) checkVpl(status, "initialize encoder");
         initialized_ = true;
         readSettings();
@@ -167,6 +185,24 @@ private:
             || actual.mfx.FrameInfo.CropW != config_.width || actual.mfx.FrameInfo.CropH != config_.height
             || actual.mfx.RateControlMethod != MFX_RATECONTROL_CBR)
             throw std::runtime_error("Incompatible Intel low-delay configuration");
+        if (config_.codec == VideoCodec::h264 && config_.pairedChroma && !config_.regionalChroma
+            && (!actual.mfx.FrameInfo.FrameRateExtD || actual.mfx.FrameInfo.FrameRateExtN
+                != std::uint64_t(config_.pictureRate()) * actual.mfx.FrameInfo.FrameRateExtD))
+            throw std::runtime_error("Intel changed the paired AVC picture rate");
+        if (config_.codec == VideoCodec::h264) {
+            // AVC Reset needs the negotiated buffer size. The driver can return it in 1 KB units.
+            avcResetParams_ = actual.mfx;
+            const auto scale = std::max<unsigned>(actual.mfx.BRCParamMultiplier, 1);
+            const auto bufferUnits = [scale](mfxU16 value) {
+                const auto units = value * scale / rateMultiplier;
+                if (units > std::numeric_limits<mfxU16>::max())
+                    throw std::runtime_error("Intel AVC rate buffer exceeds the reset field");
+                return static_cast<mfxU16>(units);
+            };
+            avcResetParams_.BufferSizeInKB = bufferUnits(actual.mfx.BufferSizeInKB);
+            avcResetParams_.InitialDelayInKB = bufferUnits(actual.mfx.InitialDelayInKB);
+            avcResetParams_.BRCParamMultiplier = rateMultiplier;
+        }
         actualBps_ = actual.mfx.TargetKbps * 1000u * std::max<mfxU16>(actual.mfx.BRCParamMultiplier, 1);
         if (!actualBps_) throw std::runtime_error("Intel did not report a target bitrate");
 
@@ -185,32 +221,47 @@ private:
     static mfxU16 rateUnits(unsigned bps)
     {
         if (bps < minEncoderBitrate || bps > maxVideoBitrate) throw std::runtime_error("Invalid oneVPL bitrate");
-        return static_cast<mfxU16>((bps + 1000) / 2000);
+        return static_cast<mfxU16>((bps + rateUnitBps / 2) / rateUnitBps);
     }
 
-    void updateRate(unsigned bps)
+    std::optional<VplResetTiming> updateRate(unsigned bps)
     {
+        using namespace std::chrono;
+        if (!bps) return {};
         const auto target = rateUnits(bps);
-        if (target == video_.mfx.TargetKbps) return;
+        if (target == video_.mfx.TargetKbps) return {};
+        const auto previous = actualBps_;
         auto next = video_;
+        if (config_.codec == VideoCodec::h264) next.mfx = avcResetParams_;
         next.mfx.TargetKbps = next.mfx.MaxKbps = target;
         mfxExtEncoderResetOption reset{{MFX_EXTBUFF_ENCODER_RESET_OPTION, sizeof(reset)}};
-        reset.StartNewSequence = MFX_CODINGOPTION_OFF;
+        // A large CBR increase can require new sequence headers. Let AVC/HEVC emit an IDR in place.
+        reset.StartNewSequence = config_.codec == VideoCodec::av1 ? MFX_CODINGOPTION_OFF : MFX_CODINGOPTION_UNKNOWN;
         auto buffers = extensions_;
         buffers[next.NumExtParam++] = &reset.Header;
         next.ExtParam = buffers.data();
+        const auto start = steady_clock::now();
         const auto status = MFXVideoENCODE_Reset(session_.get(), &next);
+        const auto resetEnd = steady_clock::now();
+        ++resetCount_;
+        unsigned reopenUs = 0;
         video_.mfx.TargetKbps = video_.mfx.MaxKbps = target;
-        if (status == MFX_ERR_INCOMPATIBLE_VIDEO_PARAM || status == MFX_ERR_UNSUPPORTED
-            || status == MFX_ERR_INVALID_VIDEO_PARAM) {
+        const bool reopen = status == MFX_ERR_INCOMPATIBLE_VIDEO_PARAM || status == MFX_ERR_UNSUPPORTED
+            || status == MFX_ERR_INVALID_VIDEO_PARAM;
+        if (reopen) {
             // A larger buffer may require reallocation. Keep the device and emit a fresh IDR.
             checkVpl(MFXVideoENCODE_Close(session_.get()), "close before resize");
             initialized_ = false;
             initialize();
+            reopenUs = static_cast<unsigned>(duration_cast<microseconds>(steady_clock::now() - resetEnd).count());
+            ++reopenCount_;
         } else {
             if (status != MFX_WRN_INCOMPATIBLE_VIDEO_PARAM) checkVpl(status, "change bitrate");
             readSettings();
         }
+        return VplResetTiming{previous, bps, actualBps_, int(status),
+            static_cast<unsigned>(duration_cast<microseconds>(resetEnd - start).count()), reopenUs,
+            resetCount_, reopenCount_, reopen};
     }
 
     void fillSurface(mfxFrameSurface1& surface, ID3D11Texture2D& source)
@@ -257,13 +308,17 @@ private:
     VplSession session_{*device_.Get()};
     bool initialized_ = false;
     mfxVideoParam video_{};
+    mfxInfoMFX avcResetParams_{};
     mfxExtVideoSignalInfo signal_{{MFX_EXTBUFF_VIDEO_SIGNAL_INFO, sizeof(signal_)}};
+    mfxExtCodingOption coding_{{MFX_EXTBUFF_CODING_OPTION, sizeof(coding_)}};
+    mfxExtCodingOption3 timing_{{MFX_EXTBUFF_CODING_OPTION3, sizeof(timing_)}};
     mfxExtHEVCParam hevc_{{MFX_EXTBUFF_HEVC_PARAM, sizeof(hevc_)}};
     mfxExtAV1BitstreamParam av1_{{MFX_EXTBUFF_AV1_BITSTREAM_PARAM, sizeof(av1_)}};
     mfxExtAV1ResolutionParam resolution_{{MFX_EXTBUFF_AV1_RESOLUTION_PARAM, sizeof(resolution_)}};
     std::array<mfxExtBuffer*, 4> extensions_{};
     std::uint64_t sequence_ = 0;
     unsigned actualBps_ = 0;
+    unsigned resetCount_ = 0, reopenCount_ = 0;
     // The session slab and the second subframe have arbitrary offsets. oneVPL
     // requires 32-byte alignment and owns this output until synchronization.
     std::unique_ptr<mfxU8, decltype(&_aligned_free)> output_{nullptr, &_aligned_free};

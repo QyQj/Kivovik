@@ -27,6 +27,9 @@ int main(int argc, char** argv)
         {"size", "模拟画面尺寸", "WxH", "1280x720"},
         {"fps", "帧率上限", "fps", "60"},
         {"mbps", "码率上限", "Mbps", "12"},
+        {"swap-timing", "输出接收端换帧序号和单调时钟微秒数"},
+        {"gpu-pattern", "在编码显卡上直接绘制测试画面"},
+        {"fixed-bitrate", "发送端始终使用 --mbps 指定的编码目标码率"},
         {"444", "启用双子帧 4:4:4"},
         {"port", "本机控制端口", "port", "49761"},
         {"seconds", "首帧后自动结束，0 表示持续运行", "seconds", "0"},
@@ -38,6 +41,7 @@ int main(int argc, char** argv)
         if (!profile.isValid()) throw std::runtime_error("无法创建临时配对目录");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profile.path());
         lab::Options options;
+        options.swapTiming = cli.isSet("swap-timing");
         options.client = cli.isSet("client");
         options.hostOnly = cli.isSet("host");
         options.autoStart = options.hostOnly || cli.isSet("loopback");
@@ -53,7 +57,7 @@ int main(int argc, char** argv)
             const auto enc = options.index(cli.value(cli.isSet("encoder") ? "encoder" : "gpu"));
             const auto dec = options.index(cli.value(cli.isSet("decoder") ? "decoder" : "gpu"));
             options.configure(enc, dec, cli.value("codec"), cli.value("size"), cli.value("fps").toInt(),
-                cli.value("mbps").toInt(), cli.isSet("444"));
+                cli.value("mbps").toInt(), cli.isSet("444"), cli.isSet("fixed-bitrate"), cli.isSet("gpu-pattern"));
         }
         return options.client ? runClient(options) : runHost(std::move(options));
     } catch (const std::exception& e) {

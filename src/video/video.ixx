@@ -222,6 +222,10 @@ struct PipelineFrameTiming {
     unsigned dirtyMapBusy = 0;
     bool dirtyMapSkipped = false;
     GpuFrameTiming gpu;
+    std::optional<VplResetTiming> vplReset;
+    unsigned labTargetBps = 0, labAppliedBps = 0;
+    bool labFixedBitrate = false;
+    bool labGpuPattern = false;
 };
 
 struct RtpVideoTiming {
@@ -448,6 +452,8 @@ struct CapturePipelineOptions {
     bool enableAutoDrs = false;
     // Called by the encoder thread after publishing a frame.
     std::function<void()> outputReady;
+    // Capture thread only. Draw into the borrowed ID3D11Texture2D before returning.
+    std::function<void(void* bgraTexture, std::uint64_t sequence)> drawOffscreen;
 };
 
 struct PipelineEncodedFrame {
@@ -483,6 +489,7 @@ public:
     // Offscreen frames contain tightly packed BGRA8 rows. One capture producer
     // may replace a pending source before the capture thread picks it up.
     void submitBgra(DisplayResolution size, std::vector<std::uint32_t> pixels);
+    void submitGpuFrame(DisplayResolution size, std::uint64_t sequence);
     void setEncodedSize(DisplayResolution size);
     void setFrameRate(int frameRate);
     void setRefinementPending(bool pending);

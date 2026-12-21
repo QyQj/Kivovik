@@ -32,6 +32,14 @@ struct EncodeFrameParams {
     bool sendAux = true;
 };
 
+struct VplResetTiming {
+    unsigned previousBps, requestedBps, appliedBps;
+    int status;
+    unsigned resetUs, reopenUs;
+    unsigned resetCount, reopenCount;
+    bool reopened;
+};
+
 struct EncodeFrameResult {
     std::size_t payloadBytes = 0;
     bool isKeyFrame = false;
@@ -49,6 +57,7 @@ struct EncodeFrameResult {
     // Input was consumed but no complete access unit is ready yet.
     bool needsInput = false;
     bool usedMainReference = false;
+    std::optional<VplResetTiming> vplReset;
 };
 
 struct EncoderConfig {

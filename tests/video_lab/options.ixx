@@ -14,6 +14,9 @@ export struct Options {
     int encoder = 0;
     int decoder = 0;
     VideoSettings video{.display = {1280, 720}, .preference = EncoderPreference::hardware};
+    bool fixedBitrate = false;
+    bool gpuInput = false;
+    bool swapTiming = false;
     bool hostOnly = false;
     bool autoStart = false;
     bool client = false;
@@ -37,7 +40,7 @@ export struct Options {
         throw std::runtime_error("未找到指定显卡 " + id.toStdString());
     }
 
-    void configure(int enc, int dec, const QString& codec, const QString& size, int fps, int mbps, bool paired)
+    void configure(int enc, int dec, const QString& codec, const QString& size, int fps, int mbps, bool paired, bool fixed, bool gpu)
     {
         if (enc < 0 || dec < 0 || std::max(enc, dec) >= int(adapters.size()))
             throw std::invalid_argument("请选择可用的硬件显卡");
@@ -53,6 +56,8 @@ export struct Options {
         video.display = {dimensions[0].toInt(), dimensions[1].toInt()};
         video.frameRate = fps;
         video.chroma444 = paired;
+        fixedBitrate = fixed;
+        gpuInput = gpu;
         if (mbps < 1 || mbps > 100) throw std::invalid_argument("码率范围为 1–100 Mbps");
         video.bitrate = mbps * 1'000'000u;
         if (!validVideoSettings(video)) throw std::invalid_argument("帧率范围为 15–144 FPS");

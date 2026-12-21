@@ -30,6 +30,19 @@ public:
         const auto luid = options.adapters[options.decoder].luid;
         window->setGraphicsDevice(QQuickGraphicsDevice::fromAdapter(quint32(luid), qint32(luid >> 32)));
         presentation.observeWindow(window);
+        if (options.swapTiming) {
+            // DesktopPresentation records the frame number in its earlier direct connection.
+            connect(window, &QQuickWindow::frameSwapped, this, [this, last = std::int64_t{}]() mutable {
+                const auto frame = session.controllerProgress().swappedFrame.load();
+                if (!frame || frame == last) return;
+                last = frame;
+                using namespace std::chrono;
+                const auto us = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+                QMetaObject::invokeMethod(this, [frame, us] {
+                    std::cout << "SWAP_US " << frame << ' ' << us << '\n';
+                }, Qt::QueuedConnection);
+            }, Qt::DirectConnection);
+        }
         connect(window, &QWindow::visibilityChanged, this, [this](QWindow::Visibility visibility) {
             if (options.seconds || visibility == QWindow::Hidden) return;
             const bool minimized = visibility == QWindow::Minimized;

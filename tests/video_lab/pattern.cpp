@@ -13,16 +13,14 @@ std::vector<std::uint32_t> pattern(kivovik::DisplayResolution size, int fps, std
     const auto [w, h] = size;
     std::vector<std::uint32_t> pixels(w * h);
     QImage image(reinterpret_cast<uchar*>(pixels.data()), w, h, QImage::Format_RGB32);
-    const auto phase = sequence % (fps * 12);
-    const bool still = phase >= fps * 10;
-    const double time = std::min<double>(phase, fps * 10) / fps;
+    const double time = patternTime(sequence, fps);
+    const bool still = time >= 10;
     QPainter p(&image);
     p.scale(w / 1280., h / 720.);
     p.fillRect(0, 0, 1280, 720, time < 6 ? QColor(15, 27, 47) : QColor(53, 22, 65));
     p.setPen(QColor(255, 255, 255, 25));
     for (int x = 0; x < 1280; x += 40) p.drawLine(x, 0, x, 720);
     for (int y = 0; y < 720; y += 40) p.drawLine(0, y, 1280, y);
-    constexpr std::array<QRgb, 8> bars{0xf5f5f5, 0xffdb4b, 0x3be5ee, 0x40dc91, 0xe75fd4, 0xf9545d, 0x4466f4, 0x10131a};
     for (int i = 0; i < 8; ++i) p.fillRect(56 + i * 146, 136, 146, 144, QColor::fromRgb(bars[i]));
     for (int x = 56; x < 1224; ++x)
         p.fillRect(x, 288, 1, 44, (x / (1 + (x - 56) / 292)) % 2 ? Qt::red : Qt::blue);

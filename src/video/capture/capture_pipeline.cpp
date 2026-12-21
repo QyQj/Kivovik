@@ -62,15 +62,18 @@ struct CapturePipeline::Impl {
         });
     }
 
-    void submit(DisplayResolution size, std::vector<std::uint32_t> pixels)
+    void submit(DisplayResolution size, std::vector<std::uint32_t> pixels,
+        std::optional<std::uint64_t> gpuSequence = {})
     {
         if (options_.desktopSource || !validVideoSize(size.width, size.height)
-            || pixels.size() != static_cast<std::size_t>(size.width) * size.height)
-            throw std::invalid_argument("Expected a complete even-sized BGRA frame for the offscreen capture source");
+            || gpuSequence.has_value() != static_cast<bool>(options_.drawOffscreen)
+            || (!gpuSequence && pixels.size() != static_cast<std::size_t>(size.width) * size.height))
+            throw std::invalid_argument("Invalid frame for the configured offscreen capture source");
         {
             std::scoped_lock lock(sourceMutex_);
             const auto sourceTime = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch());
-            pendingSource_ = OffscreenFrame{size, std::move(pixels), pendingSource_ ? std::nullopt : std::optional(sourceTime)};
+            pendingSource_ = OffscreenFrame{size, std::move(pixels), gpuSequence,
+                pendingSource_ ? std::nullopt : std::optional(sourceTime)};
         }
         SetEvent(wake_->get());
     }
@@ -109,6 +112,7 @@ private:
     struct OffscreenFrame {
         DisplayResolution size;
         std::vector<std::uint32_t> pixels;
+        std::optional<std::uint64_t> gpuSequence;
         std::optional<std::chrono::microseconds> sourceTime;
     };
 
@@ -188,7 +192,15 @@ private:
             }
             if (pending) {
                 sourceTime = pending->sourceTime;
-                next = CaptureSourceFrame{createBgraTexture(gpu_, pending->size, pending->pixels), pending->size};
+                if (pending->gpuSequence) {
+                    gpu_.wait(sourceFence_);
+                    auto texture = retained && retained->size == pending->size ? retained->texture
+                        : createBgraTexture(gpu_, pending->size, {}, D3D11_BIND_RENDER_TARGET);
+                    options_.drawOffscreen(texture.get(), *pending->gpuSequence);
+                    next = CaptureSourceFrame{std::move(texture), pending->size};
+                } else {
+                    next = CaptureSourceFrame{createBgraTexture(gpu_, pending->size, pending->pixels), pending->size};
+                }
             }
 
             if (wgc) {
@@ -365,6 +377,11 @@ CapturePipeline::~CapturePipeline() = default;
 void CapturePipeline::submitBgra(DisplayResolution size, std::vector<std::uint32_t> pixels)
 {
     impl_->submit(size, std::move(pixels));
+}
+
+void CapturePipeline::submitGpuFrame(DisplayResolution size, std::uint64_t sequence)
+{
+    impl_->submit(size, {}, sequence);
 }
 
 void CapturePipeline::setEncodedSize(DisplayResolution size) { impl_->setSize(size); }

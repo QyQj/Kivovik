@@ -228,6 +228,11 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
             const auto us = [](Clock::duration elapsed) {
                 return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
             };
+            if (t->labTargetBps)
+                log->add("lab_rate", number, t->labFixedBitrate, t->labTargetBps, t->labAppliedBps, t->labGpuPattern);
+            if (const auto& r = t->vplReset)
+                log->add("vpl_reset", number, r->previousBps, r->requestedBps, r->appliedBps, r->status,
+                    r->resetUs, r->reopened, r->reopenUs, r->resetCount, r->reopenCount, frame.keyFrame);
             log->add("preprocess", number, us(t->submitLock), us(t->submit), us(t->fenceWait),
                 us(t->readLock), us(t->dirtyRead), us(t->roiBuild),
                 t->compared, t->bypassed, t->probe, t->roiBuilt);

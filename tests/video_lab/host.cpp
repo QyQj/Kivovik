@@ -53,16 +53,17 @@ public:
         if (!automatic()) return {};
         const auto video = options.video;
         const auto label = video.codec == VideoCodec::h264 ? "H.264" : video.codec == VideoCodec::hevc ? "HEVC" : "AV1";
-        return tr("%1   ·   %2   ·   %3×%4   ·   %5 FPS   ·   %6 Mbps")
+        return tr("%1   ·   %2   ·   %3×%4   ·   %5 FPS   ·   %6 Mbps %7   ·   %8")
             .arg(label).arg(video.chroma444 ? "4:4:4" : "4:2:0").arg(video.display.width)
-            .arg(video.display.height).arg(video.frameRate).arg(video.bitrate / 1'000'000);
+            .arg(video.display.height).arg(video.frameRate).arg(video.bitrate / 1'000'000)
+            .arg(options.fixedBitrate ? tr("固定") : tr("动态")).arg(options.gpuInput ? "GPU" : "CPU");
     }
 
-    Q_INVOKABLE void start(int enc, int dec, const QString& codec, const QString& size, int fps, int mbps, bool paired)
+    Q_INVOKABLE void start(int enc, int dec, const QString& codec, const QString& size, int fps, int mbps, bool paired, bool fixed, bool gpu)
     {
         if (running()) return;
         try {
-            options.configure(enc, dec, codec, size, fps, mbps, paired);
+            options.configure(enc, dec, codec, size, fps, mbps, paired, fixed, gpu);
             launch();
         } catch (const std::exception& e) {
             finish(QString::fromUtf8(e.what()), 1);
@@ -92,6 +93,7 @@ public:
         if (!manual()) {
             auto args = options.clientArguments(session->deviceId());
             if (options.video.chroma444) args << "--444";
+            if (options.swapTiming) args << "--swap-timing";
             client.start(QCoreApplication::applicationFilePath(), args);
         }
         elapsed.start();

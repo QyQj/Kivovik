@@ -25,6 +25,8 @@
 
 ## 视频编码与色度
 
+AMD AMF 的 H.264、HEVC 和 AV1 在目标码率变化时直接更新编码器。Intel QSV 的 H.264 和 HEVC 在调整码率时优先保留编码序列，减少重新初始化导致的停顿。这些设置只影响编码器，网络发送仍按会话预算调度。
+
 在「编码 → 编码格式」选择 H.264、HEVC 或 AV1，再到「画质 → 色度采样」选择 4:2:0 或 4:4:4。自动模式按双方共同支持的硬件能力优先选择 AV1，其次是 HEVC，最后是 H.264。串流统计会显示实际使用的路径。
 
 程序启动后在后台用合成图像测试硬件编码，不读取桌面。检测完成后把结果保存在当前用户的本机缓存目录。显卡、驱动或程序版本变化后会重新检测。首次启动就连接时，可能需要等待检测完成。授权后，被控端检查当前桌面的采集方式和光标支持，控制端同时检查显示设备的解码能力。个别编码器超时不影响已通过的项目。
@@ -179,6 +181,10 @@ cmake --build build --target kivovik_video_test
 .\build\Kivovik.VideoTest.exe --loopback --encoder nvidia --decoder intel --codec hevc --444 --size 1920x1080 --fps 60 --mbps 16
 ```
 
+- 「画面生成」默认选「CPU 绘制并上传」。切到「GPU 直接绘制」或给发送端加 `--gpu-pattern`，即可在编码显卡上用 Direct2D 绘制离屏纹理。两种模式共用测试图案的运动周期。对比时保持其他参数一致，例如运行 `.\build\Kivovik.VideoTest.exe --loopback --encoder intel --decoder nvidia --codec h264 --444 --size 1280x720 --fps 144 --mbps 50 --fixed-bitrate --seconds 8`，再加 `--gpu-pattern` 重跑。144 FPS 是发送上限，双子帧每帧编码两张图像。
+- 给回环命令加 `--swap-timing`，接收端会输出 `SWAP_US 帧号 单调时钟微秒数`。同机用帧号匹配发送端 `pipeline` 的 `sourceUs`，两者之差是离屏提交到 Qt 换帧的耗时，未计入物理屏幕扫描。
+- 默认由会话动态调整编码目标。勾选「固定编码码率」或给发送端加 `--fixed-bitrate` 后，从第一帧起使用指定的 Mbps。接收端的「实时预算」仍显示网络预算，实际收到的码率也会随画面变化。
+- 对照测试可运行 `.\build\Kivovik.VideoTest.exe --loopback --encoder intel --decoder nvidia --codec hevc --444 --size 1280x720 --fps 60 --mbps 50 --seconds 20`，再追加 `--fixed-bitrate` 重跑。按会话和帧号查看 `logs/video-test/host-udp.jsonl` 及其轮转文件。固定模式下 `lab_rate` 的目标应始终为 50000000 bps。Intel 的 `vpl_reset` 记录返回值、重建标志、分段耗时和累计次数，可与 `enqueue` 的关键帧标志和 `pipeline` 的编码起止时间对照。
 - 显卡参数接受 `intel`、`nvidia`、`amd` 或界面中的编号。显卡列表只保留支持渲染的硬件适配器，排除间接显示设备，不要求显卡连接显示器。同品牌有多张卡时，厂商名选第一张。格式支持 `h264`、`hevc`、`av1`，默认 4:2:0。`--444` 测试双子帧 4:4:4。只有实收硬编帧、指定显卡产出硬解纹理且窗口换帧后，才会显示「硬编与硬解已确认」。
 - 画面循环展示移动图形、色条、细线、文字和场景切换。每 12 秒按目标帧率模拟约 2 秒静屏，此时帧率和码率下降属预期。测试不采集桌面，也不验证物理网络延迟。诊断日志在程序目录 `logs/video-test/`。
 - 通过相同的 `session` 对照 `host.jsonl` 和 `controller.jsonl` 中的 `video_device`。`selected` 记录所选显卡和参数，`active` 表示发送端已产出硬编帧或接收端已核对硬解纹理。两端分别记录显卡名、LUID、后端、格式和错误。若回读变化位图时 GPU 忙，`host-udp.jsonl` 中的 `dirty_map_busy` 会记录帧号、忙碌次数、是否按整帧变化处理及回读耗时（微秒）。
