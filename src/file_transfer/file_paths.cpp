@@ -32,17 +32,23 @@ BY_HANDLE_FILE_INFORMATION inspect(HANDLE handle)
     return info;
 }
 
+const char* nameError(const QString& name)
+{
+    if (name.isEmpty() || name.size() > 255 || name.endsWith('.') || name.endsWith(' ')
+        || !name.isValidUtf16()) return "文件名无效。";
+    for (const auto ch : name)
+        if (ch.unicode() < 32 || QStringLiteral("<>:\"/\\|?*").contains(ch)) return "文件名包含非法字符。";
+    const auto stem = name.section('.', 0, 0).trimmed().toUpper();
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL"
+        || stem == "CONIN$" || stem == "CONOUT$"
+        || ((stem.startsWith("COM") || stem.startsWith("LPT")) && stem.size() == 4
+            && QStringLiteral("0123456789¹²³").contains(stem.back()))) return "不允许使用设备名。";
+    return nullptr;
+}
+
 void validateName(const QString& name)
 {
-    check(!name.isEmpty() && name.size() <= 255 && !name.endsWith('.') && !name.endsWith(' ')
-          && name.isValidUtf16(), "文件名无效。");
-    for (const auto ch : name)
-        check(ch.unicode() >= 32 && !QStringLiteral("<>:\"/\\|?*").contains(ch), "文件名包含非法字符。");
-    const auto stem = name.section('.', 0, 0).trimmed().toUpper();
-    check(stem != "CON" && stem != "PRN" && stem != "AUX" && stem != "NUL"
-          && stem != "CONIN$" && stem != "CONOUT$"
-          && !((stem.startsWith("COM") || stem.startsWith("LPT")) && stem.size() == 4
-               && QStringLiteral("0123456789¹²³").contains(stem.back())), "不允许使用设备名。");
+    if (const auto error = nameError(name)) throw std::runtime_error(error);
 }
 
 QStringList components(const QString& relative)
@@ -187,7 +193,10 @@ std::vector<FileEntry> list(const Directory& dir, const Progress& progress, bool
             check(!copying, "所选目录包含链接或重解析点，请选择普通文件。");
             continue;
         }
-        validateName(name);
+        if (const auto error = nameError(name)) {
+            if (copying) throw std::runtime_error(error);
+            continue;
+        }
         chars += name.size();
         check(result.size() < 50000 && chars <= 8 * 1024 * 1024, "目录内容过多，请选择子目录。");
         const bool folder = data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;

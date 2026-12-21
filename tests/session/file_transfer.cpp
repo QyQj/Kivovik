@@ -192,6 +192,21 @@ void checkFileTransfer()
                     .names = {path("local/empty")}, .target = FileTarget::foreground}),
                 "Reject out-of-frame drops and ambiguous destinations");
     }
+    require(root.mkpath("host/unusual"), "Create an isolated directory with mixed names");
+    create("host/unusual/visible", "ok");
+    const auto odd = LR"(\\?\)" + QDir::toNativeSeparators(root.filePath("host/unusual/trailing.")).toStdWString();
+    const auto file = CreateFileW(odd.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(file != INVALID_HANDLE_VALUE, "Create a name with a trailing dot on the test volume");
+    CloseHandle(file);
+    require(controller.startFiles({FileOperation::list, path("host/unusual")}), "Browse mixed names");
+    finish();
+    const auto mixed = controller.fileProgress().listing;
+    require(mixed && mixed->entries.size() == 1 && mixed->entries.front().name == L"visible",
+        "A skipped name must not hide ordinary entries");
+    require(controller.startFiles({FileOperation::download, path("host"), path("download"), {L"unusual"}}),
+        "Do not silently omit invalid names from recursive copies");
+    finish(false);
+    require(DeleteFileW(odd.c_str()) && !root.exists("download/unusual"), "Refuse the whole invalid copy");
     require(CreateHardLinkW(path("host/linked.bin").c_str(), path("local/资料/内容.bin").c_str(), nullptr),
             "Create hard link inside isolated test directories");
     require(controller.startFiles({FileOperation::download, path("host"), path("download"), {L"linked.bin"}}), "Request hard link");
