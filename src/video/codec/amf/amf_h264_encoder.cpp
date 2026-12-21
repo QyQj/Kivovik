@@ -40,11 +40,11 @@ constexpr std::span<const std::byte> stripFiller(std::span<const std::byte> byte
 static_assert(stripFiller(std::array{std::byte{0x65}, std::byte{0}, std::byte{0}, std::byte{1},
     std::byte{12}, std::byte{0xff}, std::byte{0x80}}).size() == 1);
 
-class AmfH264Encoder final : public VideoEncoderBackend {
+class AmfH264Encoder final : public AmfEncoder {
 public:
     AmfH264Encoder(amf::AMFFactory& factory, std::shared_ptr<amf::AMFContext> context,
         const EncoderConfig& config)
-        : config_(config), context_(std::move(context))
+        : AmfEncoder(std::move(context), config), config_(config)
     {
         checkAmf(factory.CreateComponent(context_.get(), AMFVideoEncoderVCE_AVC, &encoder_), L"Create H.264 component");
         const auto terminateOnFailure = qScopeGuard([&] { if (!ready_) encoder_->Terminate(); });
@@ -103,24 +103,18 @@ public:
     ~AmfH264Encoder() override { if (ready_) encoder_->Terminate(); }
     EncoderBackendCaps caps() const noexcept override { return caps_; }
 
-    std::optional<EncodeFrameResult> encode(const EncodeFrameInput& input, const EncodeFrameParams& params,
-        std::span<std::byte> dstBuffer) override
+private:
+    void preparePicture(AmfPicture& picture, const EncodeFrameParams& params) override
     {
-        if (!ready_ || !input.gpuD3d11Nv12Texture || params.minQp > 51
-            || (params.targetBitrateBps && (params.targetBitrateBps < minEncoderBitrate
-                || params.targetBitrateBps > maxVideoBitrate))) return {};
-        const auto start = std::chrono::steady_clock::now();
         updateRate(params);
         const bool recovering = params.refMode == ReferenceMode::RecoverFromLtr;
-        const bool forceIdr = !sequence_ || params.refMode == ReferenceMode::ForceKeyFrame
+        picture.refresh = !sequence_ || params.refMode == ReferenceMode::ForceKeyFrame
             || (recovering && params.ltrSlot >= caps_.maxLtrFrames);
-        const bool markLtr = !forceIdr && params.refMode == ReferenceMode::MarkLtr && params.ltrSlot < caps_.maxLtrFrames;
-        amf::AMFSurfacePtr surface;
-        checkAmf(context_->CreateSurfaceFromDX11Native(input.gpuD3d11Nv12Texture, &surface, nullptr), L"Wrap NV12 texture");
-        surface->SetPts(sequence_ * AMF_SECOND / config_.pictureRate());
-        const auto surfaceStats = surface->SetProperty(AMF_VIDEO_ENCODER_STATISTICS_FEEDBACK, true);
-        const bool roiAttached = roi_.attach(*surface, AMF_VIDEO_ENCODER_ROI_DATA, params.roiBlocks);
-        if (forceIdr) {
+        const bool markLtr = !picture.refresh && params.refMode == ReferenceMode::MarkLtr && params.ltrSlot < caps_.maxLtrFrames;
+        auto& surface = picture.surface;
+        picture.surfaceStats = surface->SetProperty(AMF_VIDEO_ENCODER_STATISTICS_FEEDBACK, true);
+        picture.roiAttached = roi_.attach(*surface, AMF_VIDEO_ENCODER_ROI_DATA, params.roiBlocks);
+        if (picture.refresh) {
             checkAmf(surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
                 amf_int64(AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR)), AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE);
             checkAmf(surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, true), AMF_VIDEO_ENCODER_INSERT_SPS);
@@ -133,27 +127,22 @@ public:
                 amf_int64(params.ltrSlot)), AMF_VIDEO_ENCODER_MARK_CURRENT_WITH_LTR_INDEX);
         }
 
-        if (forceIdr) setAccessUnitLimit(0);
-        amf::AMFDataPtr output;
-        try {
-            output = encodeSurface(*encoder_.GetPtr(), *surface.GetPtr(), waitsForOutput_);
-            if (forceIdr) setAccessUnitLimit(maxAuBits_);
-        } catch (...) {
-            // Terminate before releasing the borrowed texture if a submitted frame is still pending.
-            encoder_->Terminate();
-            ready_ = false;
-            throw;
-        }
-        surface = nullptr;
-        ++sequence_;
+        if (picture.refresh) setAccessUnitLimit(0);
+    }
+
+    std::optional<EncodeFrameResult> writePicture(const AmfPicture& picture,
+        std::span<std::byte> dstBuffer) override
+    {
+        if (picture.refresh) setAccessUnitLimit(maxAuBits_);
+        const auto& output = picture.output;
         amf::AMFBufferPtr packet(output);
         if (!packet) throw std::runtime_error("AMF H.264 output is not a buffer");
         const auto payload = stripFiller({static_cast<const std::byte*>(packet->GetNative()), packet->GetSize()});
         const bool idr = pictureProperty(*output, AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, -1)
             == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR;
-        if (payload.empty() || payload.size() > dstBuffer.size() || (forceIdr && !hasIndependentH264Picture(payload)))
+        if (payload.empty() || payload.size() > dstBuffer.size() || (picture.refresh && !hasIndependentH264Picture(payload)))
             throw std::runtime_error("AMF did not produce the required complete H.264 access unit");
-        if (idr && !forceIdr && infiniteGop_) {
+        if (idr && !picture.refresh && infiniteGop_) {
             infiniteGop_ = false;
             setFallbackIdrPeriod();
             qWarning("AMF emitted a periodic IDR with IDR_PERIOD=0");
@@ -176,7 +165,7 @@ public:
         }
         if (sequence_ == 1 || sequence_ == 17) {
             qInfo("AMF H.264 QP at %u bps (frame %llu): surface set=%d, native avg/max/frame=%lld/%lld/%lld, %s=%u/%u",
-                bitrate_, static_cast<unsigned long long>(sequence_), int(surfaceStats), averageQp, maxQp, frameQp,
+                bitrate_, static_cast<unsigned long long>(sequence_), int(picture.surfaceStats), averageQp, maxQp, frameQp,
                 qpSource, qp ? unsigned(qp->average) : 0u, qp ? unsigned(qp->maximum) : 0u);
         }
         std::memcpy(dstBuffer.data(), payload.data(), payload.size());
@@ -185,13 +174,10 @@ public:
             .referencedLtrMask = static_cast<std::uint8_t>(pictureProperty(*output, AMF_VIDEO_ENCODER_OUTPUT_REFERENCED_LTR_INDEX_BITFIELD, 0)),
             .avgQp = qp ? qp->average : std::uint8_t{},
             .maxQp = qp ? qp->maximum : std::uint8_t{},
-            .encodeTimeUs = static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - start).count()),
-            .appliedBitrateBps = bitrate_, .appliedMinQp = minQp_, .roiAttached = roiAttached, .qpReported = qp.has_value(),
+            .appliedBitrateBps = bitrate_, .appliedMinQp = minQp_, .roiAttached = picture.roiAttached, .qpReported = qp.has_value(),
             .maxAuBytes = idr ? 0 : static_cast<std::size_t>(maxAuBits_ / 8)};
     }
 
-private:
     void set(const wchar_t* property, auto value) { checkAmf(encoder_->SetProperty(property, value), property); }
 
     static amf_int64 pictureProperty(amf::AMFData& data, const wchar_t* property, amf_int64 fallback)
@@ -246,16 +232,13 @@ private:
     }
 
     const EncoderConfig config_;
-    std::shared_ptr<amf::AMFContext> context_;
-    amf::AMFComponentPtr encoder_;
     EncoderBackendCaps caps_;
     H264AuTracker qpTracker_;
     AmfRoiMap roi_;
-    amf_pts sequence_ = 0;
     amf_int64 maxAuBits_ = 0;
     std::uint32_t bitrate_ = 0, vbvOverride_ = 0, auOverride_ = 0;
     std::uint8_t minQp_ = 0;
-    bool ready_ = false, waitsForOutput_ = false, infiniteGop_ = false;
+    bool infiniteGop_ = false;
 };
 }
 

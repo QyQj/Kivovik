@@ -105,6 +105,14 @@ public:
     virtual EncoderBackendCaps caps() const noexcept = 0;
     virtual std::optional<EncodeFrameResult> encode(const EncodeFrameInput& input,
         const EncodeFrameParams& params, std::span<std::byte> dstBuffer) = 0;
+
+    // Two ordinary D3D11 NV12 pictures share the rate and destination. An empty
+    // result declines both inputs before submission. Failures after submission throw.
+    virtual std::optional<std::array<EncodeFrameResult, 2>> encodeNv12Pair(
+        void* mainTexture, void* auxTexture, const EncodeFrameParams& params, std::span<std::byte> destination)
+    {
+        return {};
+    }
 };
 
 class EncoderProvider {

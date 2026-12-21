@@ -57,6 +57,18 @@ public:
         const auto mapBytes = regional ? 2 * params.auxTiles.size_bytes() : 0;
         if (destination.size() <= chromaSubframeHeaderBytes + mapBytes) return {};
         auto buffer = destination.subspan(chromaSubframeHeaderBytes + mapBytes);
+        std::optional<std::array<EncodeFrameResult, 2>> pair;
+        if (!regional_ && params.refMode == ReferenceMode::NormalP)
+            pair = encoder_->encodeNv12Pair(surfaces_[0].get(), surfaces_[1].get(), params, buffer);
+
+        const auto picture = [&](int index, const EncodeFrameParams& request) -> std::optional<EncodeFrameResult> {
+            auto result = pair ? std::optional{(*pair)[index]}
+                               : encoder_->encode({.gpuD3d11Nv12Texture = surfaces_[index].get()}, request, buffer);
+            if (!result || !result->isHardware || result->needsInput || !result->payloadBytes
+                || result->payloadBytes > buffer.size()) return {};
+            return result;
+        };
+
         EncodeFrameResult result;
         std::size_t mainSize = 0, auxSize = 0;
         if (sendMain) {
@@ -70,7 +82,7 @@ public:
                     request.ltrSlot = mainSlot_ == 0 ? 1 : 0;
                 }
             }
-            auto main = submit(0, request, buffer);
+            auto main = picture(0, request);
             if (!main) return {};
             result = *main;
             result.usedMainReference = request.refMode == ReferenceMode::RecoverFromLtr
@@ -90,7 +102,7 @@ public:
             auto request = params;
             request.refMode = ReferenceMode::NormalP;
             if (regional_) request.minQp = 0;
-            const auto aux = submit(1, request, buffer);
+            const auto aux = picture(1, request);
             if (!aux) return {};
             auxSize = aux->payloadBytes;
             afterAux_ = true;
@@ -129,14 +141,6 @@ public:
     }
 
 private:
-    std::optional<EncodeFrameResult> submit(int index, const EncodeFrameParams& request, std::span<std::byte> buffer)
-    {
-        auto result = encoder_->encode({.gpuD3d11Nv12Texture = surfaces_[index].get()}, request, buffer);
-        if (!result || !result->isHardware || result->needsInput || !result->payloadBytes
-            || result->payloadBytes > buffer.size()) return {};
-        return result;
-    }
-
     std::unique_ptr<VideoEncoderBackend> encoder_;
     bool regional_;
     bool afterAux_ = false;

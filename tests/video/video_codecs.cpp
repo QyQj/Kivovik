@@ -171,9 +171,12 @@ static void checkHardwarePipeline(ID3D11Device& device, VideoCodec codec, bool p
         compressed.sourceHeight = source.height;
         compressed.chroma444 = paired || native;
         compressed.nativeHevc444 = native;
-        if (paired)
-            require(compressed.chromaSubframes() && !frame->result.roiAttached && frame->result.markedLtrSlot == -1,
-                "Deliver both subframes together without ROI or LTR");
+        if (paired) {
+            const auto views = compressed.chromaSubframes();
+            require(views && !(*views)[0].empty() && !(*views)[1].empty() && compressed.chromaTileMaps().empty()
+                    && !frame->result.roiAttached && frame->result.markedLtrSlot == -1,
+                "Deliver both complete subframes together without region maps, ROI or LTR");
+        }
         if (paired && frame->result.maxAuBytes)
             require(!key && frame->result.maxAuBytes == 2 * (5 * bps / (2 * 180) / 8),
                 "Report the combined AMF P-picture limit at 180 pictures per second");
@@ -196,6 +199,9 @@ static void checkHardwarePipeline(ID3D11Device& device, VideoCodec codec, bool p
         check(source, 4'000'000, true, true);
         return;
     }
+
+    pipeline.submitBgra(source, std::vector<std::uint32_t>(source.width * source.height, 0xff3377aa));
+    check(source, 4'000'000, false, false);
 
     // At 640x360 and 90 desktop FPS this gives 0.019 bits per pixel, below the DRS threshold.
     constexpr unsigned motionBps = 400'000;
