@@ -54,6 +54,7 @@ ToolBar {
         ToolButton {
             id: centerButton
             objectName: "controlCenterButton"
+            enabled: bar.quickActions.enabled
             readonly property real labeledWidth: centerText.implicitWidth + 30
             readonly property bool compact: bar.remainingWidth < bar.quickActions.implicitWidth + labeledWidth + bar.reservedTitleWidth
             text: qsTr("控制中心")

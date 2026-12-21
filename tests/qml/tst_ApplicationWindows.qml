@@ -793,6 +793,33 @@ Item {
                 bridge.videoOptions = original
             }
         }
+        function test_minimizedRecovery() {
+            connectAs(true)
+            bridge.recoveryStage = "waiting"
+            bridge.statusChanged()
+            tryVerify(() => !!findChild(remote, "recoveryIndicator"))
+            const indicator = findChild(remote, "recoveryIndicator")
+            verify(!!indicator, "Object exists")
+            tryCompare(indicator, "running", true)
+            remote.showMinimized()
+            tryCompare(indicator, "running", false)
+            remote.showNormal()
+            tryCompare(indicator, "running", true)
+        }
+        function test_recoveryWindowControls() {
+            connectAs(true)
+            tryCompare(remote, "visibility", Window.Maximized)
+            const center = findChild(remote, "controlCenterButton")
+            verify(!!center, "Object exists")
+            for (const stage of ["grace", "waiting"]) {
+                bridge.recoveryStage = stage
+                bridge.statusChanged()
+                tryCompare(center, "enabled", false)
+                tryCompare(bridge.maximizeButton, "enabled", true)
+                mouseClick(bridge.maximizeButton)
+                tryCompare(remote, "visibility", stage === "grace" ? Window.Windowed : Window.Maximized)
+            }
+        }
         function test_remoteTitleBar() {
             connectAs(true)
             const title = bridge.titleLabel

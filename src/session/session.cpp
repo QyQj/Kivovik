@@ -6,6 +6,7 @@ module;
 #include <QNetworkProxy>
 #include <QSettings>
 #include <QSslSocket>
+#include <QTimer>
 
 module kivovik.session;
 
@@ -102,6 +103,12 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
         closing->disconnect(this);
         if (graceful && closing->state() == QAbstractSocket::ConnectedState) {
             QObject::connect(closing, &QSslSocket::disconnected, closing, &QObject::deleteLater);
+            const auto abortClose = [closing] {
+                closing->abort();
+                closing->deleteLater();
+            };
+            QObject::connect(closing, &QSslSocket::errorOccurred, closing, abortClose, Qt::QueuedConnection);
+            QTimer::singleShot(std::chrono::seconds(2), closing, abortClose);
             closing->disconnectFromHost();
         } else {
             closing->abort();

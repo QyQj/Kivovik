@@ -81,7 +81,8 @@ void session_detail::Context::updateRecovery(Clock::time_point now)
     // A deliberately suspended display consumes neither the next outage's retry time nor frame time.
     if (restoring && videoPaused) reconnect->started = lastControlRead;
     view.recoverySeconds = reconnect->remaining(now);
-    if (!view.recoverySeconds && !restoring) {
+    const bool frameTimedOut = restoring && !videoPaused && now - reconnect->awaitFrameSince >= 2 * controlTimeout;
+    if (!view.recoverySeconds && (!restoring || frameTimedOut)) {
         closeConnection(L"自动重连超时。", false);
         view.peerName = reconnect->name;
         view.recovery = RecoveryStage::expired;
@@ -97,7 +98,7 @@ void session_detail::Context::updateRecovery(Clock::time_point now)
             view.recovery = RecoveryStage::waiting;
         } else if (view.recovery != RecoveryStage::restoring) {
             awaitRecoveryFrame(now);
-        } else if (!videoPaused && now - reconnect->awaitFrameSince >= 2 * controlTimeout) {
+        } else if (frameTimedOut) {
             transportLost(L"等待恢复画面超时。");
             if (!reconnect) return;
         }

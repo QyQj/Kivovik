@@ -163,7 +163,6 @@ ApplicationWindow {
             id: titleBar
             quickActions: sessionActions
             visible: !remoteWindow.fullScreen
-            enabled: !remoteWindow.recovering
             menuOpen: remoteWindow.controlCenterVisible
             statusWidth: connectionBar.x + connectionBar.width
             Layout.fillWidth: true
@@ -299,6 +298,7 @@ ApplicationWindow {
 
     Loader {
         anchors.fill: parent
+        anchors.topMargin: titleBar.visible ? titleBar.height : 0
         active: remoteWindow.recovering && remoteWindow.bridge.recoveryStage !== "grace"
         sourceComponent: RecoveryOverlay { bridge: remoteWindow.bridge }
     }

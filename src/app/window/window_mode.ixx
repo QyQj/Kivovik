@@ -1,4 +1,5 @@
 module;
+#include <QGuiApplication>
 #include <QPointer>
 #include <QScreen>
 #include <QWindow>
@@ -11,10 +12,19 @@ export class WindowMode {
     QPointer<QScreen> screen;
     bool maximized = false;
 
+    static QScreen* display(QWindow* window)
+    {
+        if (!window) return nullptr;
+        if (auto* current = window->screen()) return current;
+        return QGuiApplication::primaryScreen();
+    }
+
 public:
     static void fitToDesktop(QWindow* window, QSize sourcePixels, int titleHeight)
     {
-        const auto work = window->screen()->availableGeometry();
+        auto* current = display(window);
+        if (!current) return;
+        const auto work = current->availableGeometry();
         const auto frame = window->frameMargins();
         const QSize borders(frame.left() + frame.right(), frame.top() + frame.bottom());
         const QSize title(0, titleHeight);
@@ -35,8 +45,10 @@ public:
 
     void toggle(QWindow* window)
     {
+        if (!window) return;
         if (window->visibility() != QWindow::FullScreen) {
-            screen = window->screen();
+            screen = display(window);
+            if (!screen) return;
             maximized = window->visibility() == QWindow::Maximized;
             bounds = maximized ? QRect{} : window->geometry();
             window->showFullScreen();
@@ -44,7 +56,9 @@ public:
         }
         if (screen && screen != window->screen()) window->setScreen(screen);
         window->showNormal();
-        const auto work = window->screen()->availableGeometry();
+        auto* current = display(window);
+        if (!current) return;
+        const auto work = current->availableGeometry();
         auto rect = bounds.isValid() ? bounds : window->geometry();
         if (!screen || !rect.intersects(work)) {
             rect.setSize(rect.size().boundedTo(work.size()));

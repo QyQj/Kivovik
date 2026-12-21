@@ -14,9 +14,10 @@ Rectangle {
         spacing: 12
 
         BusyIndicator {
+            objectName: "recoveryIndicator"
             Layout.alignment: Qt.AlignHCenter
             visible: !overlay.expired
-            running: visible
+            running: visible && Window.visibility !== Window.Minimized && Window.visibility !== Window.Hidden
             Accessible.ignored: true
         }
         Label {
