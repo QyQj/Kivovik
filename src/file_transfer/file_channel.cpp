@@ -23,6 +23,7 @@ public:
     std::shared_ptr<Progress> progress;
     FileRequest request;
     QByteArray id, token;
+    std::future<std::wstring> destination;
     std::chrono::steady_clock::time_point deadline{}, nextSample{};
     bool reported = false;
     bool uploadReceipt = false;
@@ -36,12 +37,13 @@ public:
         if (progress) progress->cancel();
         workerStarted = false;
         progress.reset();
+        destination = {};
         id.clear();
         token.clear();
         request = {};
     }
 
-    bool busy() const { return progress && !progress->cancelled && progress->snapshot().busy(); }
+    bool busy() const { return progress && progress->snapshot().busy(); }
 
     void prepare(FileRequest task, const QByteArray& transferId)
     {
@@ -59,6 +61,7 @@ public:
     {
         listener.close();
         if (!progress) return;
+        destination = {};
         progress->cancel();
         if (!workerStarted) progress->finish(FileState::cancelled);
     }
@@ -70,24 +73,26 @@ public:
         if (!workerStarted) progress->finish(FileState::failed);
     }
 
-    void run(QSslSocket* control, quint16 port, qintptr descriptor = -1)
+    void run(QSslSocket* control, quint16 port, Listener::AdoptSocket adopt = {})
     {
         deadline = {};
         // Each generation owns its socket and progress until its last blocking I/O returns.
         workerStarted = true;
-        auto exchange = [job = progress, task = std::move(request), secret = token, port, descriptor,
+        auto exchange = [adopt = std::move(adopt), job = progress,
+                         task = std::move(request), secret = token, port,
                          receipt = uploadReceipt, address = control->peerAddress(),
                          config = control->sslConfiguration(), cert = control->peerCertificate()]() mutable {
+            const bool controller = !adopt;
             try {
                 FileStream stream(*job);
-                stream.connect(config, cert, address, port, descriptor, secret);
+                stream.connect(config, cert, address, port, secret, std::move(adopt));
                 job->checkpoint();
-                if (descriptor == -1) clientExchange(stream, task);
+                if (controller) clientExchange(stream, task);
                 else hostExchange(stream, task);
                 job->finish(FileState::complete);
             } catch (const std::exception& failure) {
                 auto error = QString::fromUtf8(failure.what()).toStdWString();
-                if (receipt && descriptor == -1) job->awaitReceipt(error);
+                if (receipt && controller) job->awaitReceipt(error);
                 job->finish(FileState::failed, std::move(error));
             }
         };

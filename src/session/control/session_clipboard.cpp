@@ -13,6 +13,7 @@ import std;
 namespace kivovik {
 namespace {
 // B, format, revision, total bytes, offset. Only the last block can be short.
+constexpr auto revisionLimit = 1ull << 63;
 constexpr qsizetype headerBytes = 18;
 constexpr std::size_t blockBytes = maxMessageBytes - headerBytes;
 constexpr qsizetype writeWindow = 64 * 1024;
@@ -33,6 +34,7 @@ bool Session::sendClipboard(std::uint64_t session, ClipboardContent content)
 {
     auto& s = *impl;
     if (!session || session != s.view.clipboardSession || s.view.recovery != RecoveryStage::none
+        || s.view.clipboardRevision >= revisionLimit - 2
         || (content.format == ClipboardFormat::files && !s.view.directFiles)) return false;
     if (content.format == ClipboardFormat::files) {
         // An empty array tells the host a local selection replaced its clipboard.
@@ -109,7 +111,7 @@ bool session_detail::Context::readClipboard()
     const auto total = qFromBigEndian<quint32>(header.constData() + 10);
     const auto offset = qFromBigEndian<quint32>(header.constData() + 14);
     if ((format == ClipboardFormat::files && !view.directFiles)
-        || !validClipboardSize(format, total) || offset >= total || revision < 2 || revision >= (1ull << 63)
+        || !validClipboardSize(format, total) || offset >= total || revision < 2 || revision >= revisionLimit
         || (revision & 1) != incoming
         || (offset && (!receivingClipboard || receivingClipboard->format != format
             || receivingClipboard->revision != revision || clipboardExpected != total

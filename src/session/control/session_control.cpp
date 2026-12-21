@@ -4,11 +4,11 @@ module;
 #include <QJsonObject>
 #include <QSslConfiguration>
 #include <QSslSocket>
-#include <QTcpSocket>
 
 module kivovik.session;
 
 import :state;
+import :listener;
 import :reconnect_plan;
 import :identity;
 import :stream_log;
@@ -82,15 +82,11 @@ void session_detail::Context::setup(QSslSocket* socket, bool accepting)
     });
 }
 
-void session_detail::Context::accept(qintptr descriptor)
+void session_detail::Context::accept(Listener::AdoptSocket adopt)
 {
-    if (transport || reconnect || !view.listenEnabled) {
-        QTcpSocket busy;
-        if (busy.setSocketDescriptor(descriptor)) busy.abort();
-        return;
-    }
+    if (transport || reconnect || !view.listenEnabled) return;
     auto* socket = new QSslSocket(this);
-    if (!socket->setSocketDescriptor(descriptor)) {
+    if (!adopt(*socket)) {
         socket->deleteLater();
         return;
     }

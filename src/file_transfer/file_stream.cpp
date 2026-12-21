@@ -8,6 +8,7 @@ module;
 module kivovik.session:file_stream;
 
 import :file_progress;
+import :listener;
 import :file_paths;
 import std;
 
@@ -23,7 +24,7 @@ class FileStream {
     void requireIo(bool ok, const char* error)
     {
         if (ok) return;
-        if (controller && socket.state() != QAbstractSocket::ConnectedState) progress.awaitRejection();
+        if (controller) progress.awaitRejection();
         throw std::runtime_error(error);
     }
 
@@ -46,7 +47,7 @@ public:
     explicit FileStream(Progress& value) : progress(value) {}
 
     void connect(const QSslConfiguration& config, const QSslCertificate& peer,
-                 const QHostAddress& address, quint16 port, qintptr descriptor, const QByteArray& token)
+                 const QHostAddress& address, quint16 port, const QByteArray& token, Listener::AdoptSocket adopt)
     {
         socket.setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
         socket.setReadBufferSize(chunkBytes * 4);
@@ -58,9 +59,10 @@ public:
                         || e.error() == QSslError::UnableToVerifyFirstCertificate || e.error() == QSslError::HostNameMismatch;
                 })) socket.ignoreSslErrors(errors);
         });
-        controller = descriptor == -1;
-        if (!controller) {
-            check(socket.setSocketDescriptor(descriptor) && socket.peerAddress() == address, "文件连接来源不符。");
+        controller = !adopt;
+        if (adopt) {
+            check(adopt(socket), "无法接管文件连接。");
+            check(socket.peerAddress() == address, "文件连接来源不符。");
             socket.startServerEncryption();
         } else socket.connectToHostEncrypted(address.toString(), port);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);

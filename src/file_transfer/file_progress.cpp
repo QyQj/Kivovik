@@ -12,6 +12,7 @@ class Progress {
     std::condition_variable stopped;
     FileProgress status;
     bool peerFailed = false;
+    bool ioFailed = false;
     Clock::time_point sample{};
     std::uint64_t lastBytes = 0;
     Clock::time_point next{};
@@ -41,6 +42,7 @@ public:
         if (!status.busy()) return;
         if (peerFailed) {
             status.state = FileState::failed;
+            if (status.error.empty()) status.error = std::move(error);
             return;
         }
         status.state = cancelled ? FileState::cancelled : state;
@@ -60,13 +62,16 @@ public:
         // The authenticated control connection may carry a more specific disk error
         // just after the file socket closes. Only its worker waits here.
         std::unique_lock lock(mutex);
-        stopped.wait_for(lock, 1s, [this] { return cancelled.load(); });
+        ioFailed = true;
+        stopped.wait_for(lock, 1s, [this] {
+            return peerFailed || (cancelled && (status.operation != FileOperation::upload || status.retainedKnown));
+        });
     }
 
     void awaitReceipt(const std::wstring& failure)
     {
         std::unique_lock lock(mutex);
-        if (peerFailed) return;
+        if (peerFailed || ioFailed) return;
         // When our source failed first, keep its specific error as well as the peer's retained count.
         stopped.wait_for(lock, 1s, [this] { return status.retainedKnown || peerFailed; });
         if (peerFailed) status.error = failure;

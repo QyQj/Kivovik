@@ -2,6 +2,7 @@ module;
 #include <QHostAddress>
 #include <QJsonObject>
 #include <QSslSocket>
+#include <QThreadPool>
 
 module kivovik.session;
 
@@ -69,7 +70,7 @@ bool Session::startFiles(FileRequest request)
 void Session::pauseFiles(bool paused)
 {
     auto& s = *impl;
-    if (!s.transfer.busy() || s.view.state != SessionState::controlling) return;
+    if (!s.transfer.busy() || s.transfer.progress->cancelled || s.view.state != SessionState::controlling) return;
     s.transfer.progress->paused = paused;
     s.sendControl({{"type", "filePause"}, {"id", s.hexField(s.transfer.id)}, {"paused", paused}});
 }
@@ -77,7 +78,7 @@ void Session::pauseFiles(bool paused)
 void Session::cancelFiles()
 {
     auto& s = *impl;
-    if (!s.transfer.busy()) return;
+    if (!s.transfer.busy() || s.transfer.progress->cancelled) return;
     s.transfer.cancel();
     s.sendControl({{"type", "fileCancel"}, {"id", s.hexField(s.transfer.id)}});
 }
@@ -100,6 +101,12 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
             sendControl({{"type", "fileReject"}, {"id", hexField(id)}});
             return true;
         }
+        // Publish the completed task's receipt before a new id takes its place.
+        if (transfer.progress && !transfer.reported) {
+            transfer.nextSample = {};
+            updateFiles(Clock::now());
+            if (!transport) return true;
+        }
         const bool desktop = operation == FileOperation::list && message.value("desktop").toBool();
         const bool locations = operation == FileOperation::list && message.value("locations").toBool();
         FileRequest request{.operation = operation, .limitMbps = unsigned(limit), .openDesktop = desktop,
@@ -117,10 +124,9 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
             if (view.recovery != RecoveryStage::none) return reject("正在恢复远控连接。");
             if (operation == FileOperation::upload) {
                 if (target == FileTarget::directory || revision) return false;
-                request.remoteDirectory = uploadDirectory ? uploadDirectory(x, y)
-                                                          : files::shellDirectory(files::shellView(x, y));
-                if (request.remoteDirectory.empty()) return reject("请将文件粘贴或拖到被控端桌面或资源管理器目录。");
                 request.target = target;
+                request.dropX = x;
+                request.dropY = y;
             } else {
                 if (target == FileTarget::drop || !revision) return false;
                 if (clipboardSources.empty() || std::uint64_t(revision) != view.clipboardRevision)
@@ -131,18 +137,16 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
         }
         transfer.prepare(std::move(request), id);
         transfer.uploadReceipt = operation == FileOperation::upload && message.value("receipt").toBool();
-        transfer.token = secureRandom(32);
-        transfer.listener.acceptConnection = [this](qintptr descriptor) {
-            transfer.listener.close();
-            transfer.run(transport, 0, descriptor);
-        };
-        if (transfer.token.isEmpty() || !transfer.listener.listen(transport->localAddress(), 0)) {
-            transfer.progress->finish(FileState::failed, L"无法建立文件监听。");
-            return true;
-        }
-        sendControl({{"type", "filePort"}, {"id", hexField(id)}, {"port", transfer.listener.serverPort()},
-                     {"token", hexField(transfer.token)}, {"desktop", desktop},
-                     {"locations", locations}, {"receipt", transfer.uploadReceipt}});
+        const auto& task = transfer.request;
+        if (operation == FileOperation::upload && task.target != FileTarget::directory) {
+            // Pin the visible child at fileOpen. Only the worker enters Explorer's COM apartment.
+            const auto shell = uploadDirectory ? 0 : files::shellView(task.dropX, task.dropY);
+            std::packaged_task<std::wstring()> lookup([resolve = uploadDirectory, shell, x = task.dropX, y = task.dropY] {
+                return resolve ? resolve(x, y) : files::shellDirectory(shell);
+            });
+            transfer.destination = lookup.get_future();
+            QThreadPool::globalInstance()->start(std::move(lookup));
+        } else openFilePort();
         return true;
     }
     if (transfer.id != id) return true;
@@ -152,7 +156,7 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
         transfer.reject(message.value("reason").toString("对端正在处理其他文件任务。").left(256).toStdWString(), retained);
         return true;
     }
-    if (!transfer.busy()) return true;
+    if (!transfer.busy() || transfer.progress->cancelled) return true;
     if (type == "fileCancel") transfer.cancel();
     else if (type == "filePause" && incoming) transfer.progress->paused = message.value("paused").toBool();
     else if (type == "filePort" && !incoming && transfer.token.isEmpty()) {
@@ -168,13 +172,47 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
     return true;
 }
 
+void session_detail::Context::openFilePort()
+{
+    transfer.token = secureRandom(32);
+    transfer.listener.acceptConnection = [this](Listener::AdoptSocket adopt) {
+        transfer.listener.close();
+        transfer.run(transport, 0, std::move(adopt));
+    };
+    if (transfer.token.isEmpty() || !transfer.listener.listen(transport->localAddress(), 0)) {
+        transfer.progress->finish(FileState::failed, L"无法建立文件监听。");
+        return;
+    }
+    sendControl({{"type", "filePort"}, {"id", hexField(transfer.id)}, {"port", transfer.listener.serverPort()},
+                 {"token", hexField(transfer.token)}, {"desktop", transfer.request.openDesktop},
+                 {"locations", transfer.request.includeLocations}, {"receipt", transfer.uploadReceipt}});
+}
+
 void session_detail::Context::updateFiles(Clock::time_point now)
 {
     using namespace std::chrono_literals;
-    if (!transfer.progress || transfer.reported || now < transfer.nextSample) return;
+    if (!transfer.progress || transfer.reported) return;
+    if (transfer.destination.valid() && now < transfer.deadline) {
+        if (transfer.destination.wait_for(0s) != std::future_status::ready) return;
+        try {
+            transfer.request.remoteDirectory = transfer.destination.get();
+        } catch (const std::exception& error) {
+            transfer.progress->finish(FileState::failed, QString::fromUtf8(error.what()).toStdWString());
+        }
+        if (!transport || !incoming || !view.directFiles || view.recovery != RecoveryStage::none)
+            transfer.cancel();
+        else if (transfer.request.remoteDirectory.empty())
+            transfer.progress->finish(FileState::failed, L"请将文件粘贴或拖到被控端桌面或资源管理器目录。");
+        else {
+            openFilePort();
+            return;
+        }
+    }
+    if (now < transfer.nextSample) return;
     transfer.nextSample = now + 250ms;
     if (transfer.deadline != Clock::time_point{} && now >= transfer.deadline) {
         transfer.listener.close();
+        transfer.destination = {};
         transfer.progress->finish(FileState::failed, L"文件连接超时。");
     }
     const auto status = transfer.progress->snapshot();

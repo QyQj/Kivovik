@@ -1,6 +1,7 @@
 module;
 #include <windows.h>
 #include <QObject>
+#include <QPointer>
 
 module kivovik.clipboard_sync:file_paste;
 
@@ -38,8 +39,9 @@ class FilePaste final : public QObject {
         pressed = true;
         QMetaObject::invokeMethod(this, [this, view, stamp = sequence] {
             if (!hook || stamp != sequence || view != files::shellView()) return;
+            QPointer<FilePaste> guard(this);
             auto directory = files::shellDirectory(view);
-            if (!hook || stamp != sequence || sequence != GetClipboardSequenceNumber()
+            if (!guard || !hook || stamp != sequence || sequence != GetClipboardSequenceNumber()
                 || view != files::shellView()) return;
             auto task = download;
             task.localDirectory = std::move(directory);

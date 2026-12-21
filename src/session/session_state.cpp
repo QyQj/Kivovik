@@ -176,6 +176,7 @@ struct Context : QObject {
     void restartAudio(audio::Quality quality);
     void stopAudio(bool notify, std::wstring message = {});
     bool fileControl(const QString& type, const QJsonObject& message);
+    void openFilePort();
     void updateFiles(Clock::time_point now);
     bool persist();
     void finish(std::wstring message, bool graceful = false);
@@ -187,7 +188,7 @@ struct Context : QObject {
     void updateRecovery(Clock::time_point now);
     void awaitRecoveryFrame(Clock::time_point now);
     void setup(QSslSocket* socket, bool accepting);
-    void accept(qintptr descriptor);
+    void accept(Listener::AdoptSocket adopt);
     void encrypted();
 
     void sendControl(QJsonObject message);

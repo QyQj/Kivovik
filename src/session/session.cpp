@@ -14,6 +14,7 @@ import :state;
 import :reconnect_plan;
 import :identity;
 import :file_channel;
+import :listener;
 import :stream_log;
 import std;
 
@@ -29,7 +30,7 @@ session_detail::Context::Context(std::wstring profile, Playback::Submit submit, 
     localFingerprint = sha256(identity.certificate.toDer());
     localId = localFingerprint.toHex().toStdString();
     listener.setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
-    listener.acceptConnection = [this](qintptr descriptor) { accept(descriptor); };
+    listener.acceptConnection = [this](Listener::AdoptSocket adopt) { accept(std::move(adopt)); };
 }
 
 session_detail::Context::~Context() { finish({}); }
@@ -167,6 +168,7 @@ void session_detail::Context::update()
         if (!transport) return;
     }
     updateFiles(now);
+    if (!transport) return;
     if (sendingClipboard) {
         writeClipboard();
         if (!transport) return;

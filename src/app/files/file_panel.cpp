@@ -121,6 +121,13 @@ public:
             emit taskChanged();
             return;
         }
+        if (next.operation == FileOperation::download && next.target == FileTarget::foreground
+            && next.localDirectory.empty()) {
+            directNotice = tr("请粘贴到本机桌面或资源管理器中的可写目录。");
+            noticeTimer.start(5000);
+            emit taskChanged();
+            return;
+        }
         next.limitMbps = unsigned(limitMbps);
         start(std::move(next));
     }

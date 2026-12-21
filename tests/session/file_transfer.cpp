@@ -38,8 +38,17 @@ void checkFileTransfer()
     Session controller(L"files-controller");
     std::wstring visibleFolder;
     int hitX = 0, hitY = 0;
+    const auto sessionThread = std::this_thread::get_id();
+    bool separateLookup = false;
+    auto lookupStarted = std::make_shared<std::atomic_bool>();
+    std::promise<std::wstring> releaseLookup;
     Session host(L"files-host", [](InputEvent) { return true; }, AuthorizationPolicy::explicitApproval, {},
-        [&](int x, int y) {
+        [&, lookupStarted, held = releaseLookup.get_future().share()](int x, int y) {
+            if (x == 999) {
+                *lookupStarted = true;
+                return held.wait_for(5s) == std::future_status::ready ? held.get() : std::wstring{};
+            }
+            separateLookup = std::this_thread::get_id() != sessionThread;
             hitX = x;
             hitY = y;
             return std::exchange(visibleFolder, path("other-tab"));
@@ -171,10 +180,18 @@ void checkFileTransfer()
                                .dropX = drop ? 200 : -1, .dropY = drop ? 300 : -1};
             require(controller.startFiles(direct), "Start a direct upload");
             finish();
-            require(hitX == direct.dropX && hitY == direct.dropY && visibleFolder == path("other-tab")
+            require(separateLookup && hitX == direct.dropX && hitY == direct.dropY && visibleFolder == path("other-tab")
                     && !root.exists("other-tab/内容.bin"), "Resolve once at fileOpen before switching tabs");
             same(QString(folder) + "/内容.bin", data);
         }
+        require(controller.startFiles({.operation = FileOperation::upload, .names = {path("local/empty")},
+                .target = FileTarget::drop, .dropX = 999, .dropY = 200}), "Start a slow Explorer lookup");
+        waitFor(controller, host, [&] { return lookupStarted->load(); }, "Start resolving on a worker");
+        controller.cancelFiles();
+        require(controller.startFiles({.remoteDirectory = path("host")}), "Browse while the old lookup is blocked");
+        finish();
+        releaseLookup.set_value(path("other-tab"));
+        require(controller.fileProgress().listing->path == path("host"), "Ignore an obsolete Explorer result");
         visibleFolder.clear();
         require(controller.startFiles({.operation = FileOperation::upload, .names = {path("local/empty")},
                                        .target = FileTarget::foreground}), "Request an unavailable shell target");
@@ -207,6 +224,12 @@ void checkFileTransfer()
         "Do not silently omit invalid names from recursive copies");
     finish(false);
     require(DeleteFileW(odd.c_str()) && !root.exists("download/unusual"), "Refuse the whole invalid copy");
+    require(controller.startFiles({FileOperation::upload, path("missing"), {}, {path("local/empty")}}),
+        "Upload to an unavailable target");
+    finish(false);
+    const auto rejected = controller.fileProgress();
+    require(!rejected.error.empty() && rejected.error == host.fileProgress().error && rejected.retainedKnown
+        && !rejected.retained, "Preserve the host's specific error and receipt when the file socket closes");
     require(CreateHardLinkW(path("host/linked.bin").c_str(), path("local/资料/内容.bin").c_str(), nullptr),
             "Create hard link inside isolated test directories");
     require(controller.startFiles({FileOperation::download, path("host"), path("download"), {L"linked.bin"}}), "Request hard link");
@@ -312,6 +335,7 @@ void checkFileTransfer()
     require(controller.startFiles(upload), "Cancel an upload after the first commit");
     waitFor(controller, host, [&] { return host.fileProgress().retained == 1; }, "Commit one file before cancellation");
     controller.cancelFiles();
+    require(!controller.startFiles(upload), "Cancellation keeps the channel until the upload receipt arrives");
     finish(false);
     require(controller.fileProgress().state == FileState::cancelled && controller.fileProgress().retainedKnown
             && controller.fileProgress().retained == 1 && clean("host"), "Cancellation includes a receiver receipt");
