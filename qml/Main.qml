@@ -44,11 +44,11 @@ ApplicationWindow {
             showMinimized()
     }
     Connections {
-        target: systemTray
+        target: root.systemTray
         function onRestoreRequested() { root.restoreMain() }
-        function onDisconnectRequested() { appBridge.disconnectSession() }
+        function onDisconnectRequested() { root.appBridge.disconnectSession() }
         function onAvailableChanged() {
-            if (!systemTray.available && !root.visible)
+            if (!root.systemTray.available && !root.visible)
                 root.showMinimized()
         }
     }

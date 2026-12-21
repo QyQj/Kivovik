@@ -40,6 +40,7 @@ public:
         icon.hWnd = CreateWindowExW(WS_EX_TOOLWINDOW, type.lpszClassName, L"", WS_POPUP,
                                     0, 0, 0, 0, nullptr, nullptr, type.hInstance, this);
         if (!icon.hWnd) return;
+        ChangeWindowMessageFilterEx(icon.hWnd, restoreWindowMessage, MSGFLT_ALLOW, nullptr);
         taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         if (taskbarCreated) ChangeWindowMessageFilterEx(icon.hWnd, taskbarCreated, MSGFLT_ALLOW, nullptr);
         icon.uID = 1;
