@@ -51,6 +51,8 @@ public:
 
     explicit Playback(Submit submit = {});
     ~Playback();
+    Playback(const Playback&) = delete;
+    Playback& operator=(const Playback&) = delete;
 
     bool apply(InputEvent event);
     bool releaseAll();

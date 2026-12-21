@@ -262,6 +262,22 @@ void checkNonHolRelativeMouse(const InputMasterKey& keys)
                 && deliveries[1].y == 5 && deliveries[1].modeGeneration == 3,
                 "Deliver exact final relative delta from tail repeat");
     }
+    controller.setPeerPort(to);
+    host.setPeerPort(from);
+    constexpr int limit = 8 * maxRelativeMoveCounts;
+    require(controller.send({InputKind::relativeMove, limit, -limit, 4})
+            && controller.send({InputKind::relativeMove, 0, -limit - 1, 4})
+            && controller.send({InputKind::relativeMove, -3, 6, 4}),
+            "Send a bounded jump, an excessive jump, then a normal move");
+    {
+        std::unique_lock lock(mutex);
+        require(changed.wait_for(lock, 100ms, [&] { return deliveries.size() >= 11; })
+                && deliveries.size() == 11 && deliveries.back().x == -3 && deliveries.back().y == 6,
+                "Drop excessive motion and resynchronize the next cumulative report");
+        for (std::size_t i = 2; i < 10; ++i)
+            require(deliveries[i].x == maxRelativeMoveCounts && deliveries[i].y == -maxRelativeMoveCounts,
+                    "A valid boundary delta uses at most eight input events");
+    }
     std::cout << "Non-HOL relative mouse: recovered 2 dropped packets via cumulative delta and 10 ms tail repeat.\n";
 }
 }

@@ -237,8 +237,9 @@ void session_detail::Context::samplePointer(Clock::time_point now)
 
 void session_detail::Context::sampleCursor(Clock::time_point now)
 {
+    constexpr qint64 cursorWriteWindow = 64 * 1024;
     if (!remoteCaptured || !view.videoSettings.localCursor || now - lastCursorSample < std::chrono::milliseconds(16)
-        || transport->bytesToWrite() + transport->encryptedBytesToWrite() >= static_cast<qint64>(maxDesktopFrameBytes))
+        || transport->bytesToWrite() + transport->encryptedBytesToWrite() >= cursorWriteWindow)
         return;
     lastCursorSample = now;
     const auto cursor = cursorChange(lastCursorHandle);

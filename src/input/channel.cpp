@@ -277,6 +277,9 @@ struct InputLink::Impl {
                 rxRelGen = fields.modeGeneration;
                 rxRelCumX = fields.cumX;
                 rxRelCumY = fields.cumY;
+                // Resynchronize the cumulative counters but discard implausible jumps.
+                constexpr auto maxDelta = 8 * maxRelativeMoveCounts;
+                if (dx < -maxDelta || dx > maxDelta || dy < -maxDelta || dy > maxDelta) continue;
                 flushPosition();
                 do {
                     const auto stepX = std::clamp(dx, -maxRelativeMoveCounts, maxRelativeMoveCounts);

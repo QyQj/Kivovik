@@ -174,7 +174,8 @@ void RemoteInput::Impl::button(int value, bool down)
 
 void RemoteInput::Impl::wheel(int vertical, int horizontal)
 {
-    if (capturing() && gameMouse() && (vertical || horizontal)) flushRelativeMove();
+    if (!capturing()) return;
+    if (gameMouse() && (vertical || horizontal)) flushRelativeMove();
     if (vertical) sendInput({InputKind::wheel, vertical, 0});
     if (horizontal) sendInput({InputKind::wheel, horizontal, 1});
 }

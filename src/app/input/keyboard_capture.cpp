@@ -46,7 +46,14 @@ public:
         pasting = false;
         ++generation;
         activeWindow = nullptr;
-        if (!held()) detach();
+        if (!held()) {
+            detach();
+        } else {
+            // Swallow trailing releases, but secure desktops can consume the key-up entirely.
+            QTimer::singleShot(400, this, [this, epoch = generation] {
+                if (!armed && generation == epoch) detach();
+            });
+        }
     }
 
     void activate(HWND window, bool fullScreen, QString& notice)
