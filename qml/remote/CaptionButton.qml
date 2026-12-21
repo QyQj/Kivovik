@@ -11,7 +11,7 @@ ToolButton {
     implicitWidth: 46
     implicitHeight: implicitContentHeight + topPadding + bottomPadding
     font.family: "Segoe Fluent Icons"
-    ToolTip.visible: (hovered || activeFocus) && !nativeHovered
+    ToolTip.visible: (hovered || visualFocus) && !nativeHovered
     ToolTip.text: Accessible.name
 
     contentItem: Text {

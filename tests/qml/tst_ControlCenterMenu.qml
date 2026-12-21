@@ -252,6 +252,14 @@ Item {
             compare(testBridge.requests.length, 0)
             menu.dismiss()
         }
+        function test_programmaticMenuChoice() {
+            const menu = openMenu(bitrateComponent)
+            const option = menu.itemAt(2)
+            verify(!!option, "Object exists")
+            option.click()
+            tryCompare(testBridge, "requests", [["bitrate", 14, false]])
+            compare(option.checked, false)
+        }
         function test_confirmedSelectionAndIndependentGroups() {
             const bitrate = openMenu(bitrateComponent)
             compare(bitrate.itemAt(1).text, "8M")

@@ -8,6 +8,10 @@ MenuItem {
     checkable: true
     autoExclusive: false
     checked: selected
+    onTriggered: {
+        checked = Qt.binding(() => item.selected)
+        chosen()
+    }
     down: clickArea.pressed && clickArea.containsMouse
 
     MouseArea {

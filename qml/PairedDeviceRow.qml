@@ -45,7 +45,7 @@ RowLayout {
         font.family: "Segoe Fluent Icons"
         Accessible.name: qsTr("%1 的更多操作").arg(row.deviceName)
         ToolTip.text: qsTr("更多操作")
-        ToolTip.visible: (hovered || activeFocus) && !actions.visible && !confirmation.visible
+        ToolTip.visible: (hovered || visualFocus) && !actions.visible && !confirmation.visible
         onClicked: actions.popup(moreButton, width - actions.width, height)
 
         Menu {
@@ -63,7 +63,7 @@ RowLayout {
             objectName: "unpairDialog"
             parent: Overlay.overlay
             anchors.centerIn: parent
-            width: Math.min(400, parent.width - 32)
+            width: parent ? Math.max(0, Math.min(400, parent.width - 32)) : 400
             modal: true
             focus: true
             title: qsTr("取消配对？")

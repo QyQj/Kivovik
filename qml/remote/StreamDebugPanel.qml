@@ -6,7 +6,7 @@ FloatingPanel {
     id: panel
     required property list<string> lines
     visible: panel.lines.length > 0
-    height: rows.implicitHeight + 12
+    implicitHeight: rows.implicitHeight + 12
     radius: 6
 
     Column {

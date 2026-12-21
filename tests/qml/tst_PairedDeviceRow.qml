@@ -32,6 +32,8 @@ Item {
             mouseClick(more)
             tryCompare(menu, "opened", true)
             compare(menu.count, 1)
+            const edge = menu.contentItem.mapToItem(more, menu.contentItem.width + menu.rightPadding, 0)
+            verify(Math.abs(edge.x - more.width) <= 2)
             compare(menu.itemAt(0).text, "取消配对…")
             mouseClick(menu.itemAt(0))
             tryCompare(dialog, "opened", true)
