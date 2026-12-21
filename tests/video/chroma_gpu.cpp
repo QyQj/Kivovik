@@ -350,6 +350,22 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec)
     std::array<std::uint32_t, 2 * words> maps{};
     maps[0] = 1;
     const auto update = std::as_bytes(std::span(maps));
+    for (const auto bytes : {update.size() - 1, update.size() - sizeof(std::uint32_t)}) {
+        bool rejected = false;
+        try {
+            regional.combine(*surfaces[0], 0, *surfaces[1], 0, width, height, update.first(bytes), true, false);
+        } catch (const KeyFrameRequired&) {
+            rejected = true;
+        }
+        requireGpu(rejected, "Reject truncated maps before touching the history buffer");
+    }
+    bool failedResize = false;
+    try {
+        regional.combine(*surfaces[0], 1, *surfaces[1], 0, width + 2, height);
+    } catch (const std::runtime_error&) {
+        failedResize = true;
+    }
+    requireGpu(failedResize, "An invalid decoder slice fails after allocating new history");
     const auto partial = regional.combine(*surfaces[0], 0, *surfaces[1], 0, width, height, update, true, false);
     const auto [maximumError, meanError] = compare(combined);
     compare(refresh, true);

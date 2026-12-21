@@ -192,14 +192,24 @@ struct Chroma444Compositor::Impl {
         device.GetImmediateContext(&context);
     }
 
-    void prepare(int width, int height, std::span<const std::byte> maps, bool main, bool aux)
+    void prepare(int width, int height, std::span<const std::byte> maps, bool main, bool aux,
+                 ComPtr<ID3D11UnorderedAccessView>& nextHistory, ComPtr<ID3D11ShaderResourceView>& tiles)
     {
+        if (!validVideoSize(width, height)) throw KeyFrameRequired("Invalid 4:4:4 dimensions");
         if (!regional) {
             if (!maps.empty() || !main || !aux) throw KeyFrameRequired("Expected a complete 4:4:4 pair");
             return;
         }
         if (maps.empty() && (!main || !aux)) throw KeyFrameRequired("Incomplete 4:4:4 refresh");
-        if (maps.empty() && (width != size.width || height != size.height)) {
+        if (!maps.empty()) {
+            const auto blocks = ((width + 15) / 16) * ((height + 15) / 16);
+            const auto mapBytes = 2 * sizeof(std::uint32_t) * ((blocks + 31) / 32);
+            if (maps.size() != mapBytes || (!main && !aux)) throw KeyFrameRequired("Invalid 4:4:4 tile maps");
+        }
+        if (width == size.width && height == size.height) {
+            nextHistory = history;
+        } else {
+            if (!maps.empty()) throw KeyFrameRequired("Missing complete 4:4:4 desktop");
             // One private uint4 per 2x2 cell. Never modify an RGBA texture already submitted to Qt.
             D3D11_BUFFER_DESC desc{};
             desc.ByteWidth = width * height * 4;
@@ -212,11 +222,8 @@ struct Chroma444Compositor::Impl {
             view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
             view.Buffer.NumElements = desc.ByteWidth / 4;
             view.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-            checkChroma(device->CreateUnorderedAccessView(storage.Get(), &view, &history), "Bind 4:4:4 history");
-            size = {width, height};
+            checkChroma(device->CreateUnorderedAccessView(storage.Get(), &view, &nextHistory), "Bind 4:4:4 history");
         }
-        if (width != size.width || height != size.height)
-            throw KeyFrameRequired("Missing complete 4:4:4 desktop");
         std::vector<std::uint32_t> update(1 + maps.size() / 4);
         update[0] = maps.empty() ? 0u : (main ? 1u : 0u) | (aux ? 2u : 0u);
         if (!maps.empty()) std::memcpy(update.data() + 1, maps.data(), maps.size());
@@ -237,7 +244,6 @@ struct Chroma444Compositor::Impl {
     bool regional;
     DisplayResolution size;
     ComPtr<ID3D11UnorderedAccessView> history;
-    ComPtr<ID3D11ShaderResourceView> tiles;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11ComputeShader> shader;
     ComPtr<ID3D11DeviceContext> context;
@@ -251,7 +257,9 @@ std::shared_ptr<void> Chroma444Compositor::combine(ID3D11Texture2D& main, UINT m
                                                   int width, int height, std::span<const std::byte> maps,
                                                   bool hasMain, bool hasAux)
 {
-    impl->prepare(width, height, maps, hasMain, hasAux);
+    ComPtr<ID3D11UnorderedAccessView> history;
+    ComPtr<ID3D11ShaderResourceView> tiles;
+    impl->prepare(width, height, maps, hasMain, hasAux, history, tiles);
     std::array<ComPtr<ID3D11ShaderResourceView>, 4> views;
     for (int part = 0; part < 2; ++part) {
         auto& texture = part ? aux : main;
@@ -279,9 +287,13 @@ std::shared_ptr<void> Chroma444Compositor::combine(ID3D11Texture2D& main, UINT m
     checkChroma(impl->device->CreateTexture2D(&desc, nullptr, &rgba), "Create the AVC444v2 display texture");
     ComPtr<ID3D11UnorderedAccessView> target;
     checkChroma(impl->device->CreateUnorderedAccessView(rgba.Get(), nullptr, &target), "Write the AVC444v2 display texture");
-    ID3D11ShaderResourceView* inputs[]{views[0].Get(), views[1].Get(), views[2].Get(), views[3].Get(), impl->tiles.Get()};
-    ID3D11UnorderedAccessView* outputs[]{target.Get(), impl->history.Get()};
+    ID3D11ShaderResourceView* inputs[]{views[0].Get(), views[1].Get(), views[2].Get(), views[3].Get(), tiles.Get()};
+    ID3D11UnorderedAccessView* outputs[]{target.Get(), history.Get()};
     dispatch(*impl->context.Get(), impl->shader.Get(), (desc.Width + 15) / 16, (desc.Height + 15) / 16, inputs, outputs);
+    if (impl->regional) {
+        impl->history = std::move(history);
+        impl->size = {width, height};
+    }
     return std::shared_ptr<void>(rgba.Detach(), [](ID3D11Texture2D* texture) { texture->Release(); });
 }
 }

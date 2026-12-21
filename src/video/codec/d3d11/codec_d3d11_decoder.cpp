@@ -52,21 +52,23 @@ public:
     // decoded pair until the first tile map proves this stream needs history.
     void preparePair(int width, int height, bool partial)
     {
+        // Move both references out before allocating or dispatching. Every exit releases the slots.
+        auto main = std::move(seedMain);
+        auto aux = std::move(seedAux);
         if (partial && !regional) {
-            if (!seedMain || seedSize != DisplayResolution{width, height})
+            if (!main || !aux || seedSize != DisplayResolution{width, height})
                 throw KeyFrameRequired("Missing complete 4:4:4 desktop");
-            compositor.emplace(*device.Get(), true);
-            compose(seedMain.get(), seedAux.get(), width, height, {});
+            auto candidate = std::make_unique<Chroma444Compositor>(*device.Get(), true);
+            compose(*candidate, main.get(), aux.get(), width, height, {});
+            compositor = std::move(candidate);
             regional = true;
         }
-        // Release both decoder pool slots before submitting the next picture.
-        seedMain.reset();
-        seedAux.reset();
     }
 
     std::shared_ptr<void> combine(Frame main, Frame aux, int width, int height, std::span<const std::byte> maps)
     {
-        auto image = compose(main.get(), aux.get(), width, height, maps);
+        if (!compositor) compositor = std::make_unique<Chroma444Compositor>(*device.Get(), false);
+        auto image = compose(*compositor, main.get(), aux.get(), width, height, maps);
         if (!regional) {
             seedMain = std::move(main);
             seedAux = std::move(aux);
@@ -80,20 +82,20 @@ private:
     DisplayResolution seedSize;
     bool regional = false;
 
-    std::shared_ptr<void> compose(const AVFrame* main, const AVFrame* aux, int width, int height,
-                                  std::span<const std::byte> maps)
+    static std::shared_ptr<void> compose(Chroma444Compositor& target, const AVFrame* main, const AVFrame* aux,
+                                         int width, int height,
+                                         std::span<const std::byte> maps)
     {
         const auto first = surfaceOf(main ? *main : *aux, chroma444Dimension(width), chroma444Dimension(height));
         const auto second = surfaceOf(aux ? *aux : *main, chroma444Dimension(width), chroma444Dimension(height));
         constexpr UINT required = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
         if ((first.desc.BindFlags & required) != required || (second.desc.BindFlags & required) != required)
             throw std::runtime_error("Paired 4:4:4 requires shader-readable NV12 hardware decoder surfaces");
-        if (!compositor) compositor.emplace(*device.Get(), false);
-        return compositor->combine(*first.texture.Get(), first.slice, *second.texture.Get(), second.slice, width, height,
+        return target.combine(*first.texture.Get(), first.slice, *second.texture.Get(), second.slice, width, height,
             maps, main != nullptr, aux != nullptr);
     }
 
     ComPtr<ID3D11Device> device;
-    std::optional<Chroma444Compositor> compositor;
+    std::unique_ptr<Chroma444Compositor> compositor;
 };
 }
