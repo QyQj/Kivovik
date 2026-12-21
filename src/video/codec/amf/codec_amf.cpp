@@ -5,6 +5,7 @@ module;
 #include <components/ColorSpace.h>
 #include <components/VideoEncoderVCE.h>
 #include <QLoggingCategory>
+#include <QScopeGuard>
 using amf::AMFFactory;
 using amf::AMFContext;
 using amf::AMF_MEMORY_TYPE;
@@ -45,6 +46,15 @@ void checkAmf(AMF_RESULT result, std::string_view operation)
 {
     if (result != AMF_OK) throw std::runtime_error(std::format("{} (AMF {})", operation, int(result)));
 }
+void terminateAmf(amf::AMFComponentPtr& encoder, amf::AMFContextPtr& context)
+{
+    if (encoder) {
+        encoder->Terminate();
+        encoder = nullptr;
+    }
+    if (context) context->Terminate();
+}
+
 amf::AMFSurfacePtr importanceMap(amf::AMFContext1& context, int width, int height,
                                  std::span<const VideoRectangle> changes)
 {
@@ -80,11 +90,12 @@ bool amfRoiAvailable(ID3D11Device& device)
     if (!factory) return false;
     amf::AMFContextPtr context;
     amf::AMFComponentPtr encoder;
+    const auto cleanup = qScopeGuard([&] { terminateAmf(encoder, context); });
     amf::AMFCapsPtr caps;
     amf_bool available = false;
-    return factory->CreateContext(&context) == AMF_OK && context->InitDX11(&device) == AMF_OK
+    return factory->CreateContext(&context) == AMF_OK && context && context->InitDX11(&device) == AMF_OK
         && factory->CreateComponent(context, AMFVideoEncoderVCE_AVC, &encoder) == AMF_OK
-        && encoder->GetCaps(&caps) == AMF_OK && caps->GetProperty(AMF_VIDEO_ENCODER_CAP_ROI, &available) == AMF_OK
+        && encoder && encoder->GetCaps(&caps) == AMF_OK && caps && caps->GetProperty(AMF_VIDEO_ENCODER_CAP_ROI, &available) == AMF_OK
         && available;
 }
 
@@ -97,7 +108,9 @@ void wrapAmfInput(AVFrame& frame, const EncoderSurface& texture,
     checkAmf(device->context->CreateSurfaceFromDX11Native(texture.get(), &surface, nullptr),
              "Wrap NV12 texture for FFmpeg AMF");
     if (roi) {
-        auto importance = importanceMap(*amf::AMFContext1Ptr(device->context), frame.width, frame.height, *roi);
+        const amf::AMFContext1Ptr context(device->context);
+        if (!context) throw std::runtime_error("AMF ROI requires AMFContext1");
+        auto importance = importanceMap(*context, frame.width, frame.height, *roi);
         checkAmf(surface->SetProperty(AMF_VIDEO_ENCODER_ROI_DATA, importance.GetPtr()), "Set AMF block importance");
     }
 
@@ -126,6 +139,7 @@ public:
         frameBudgetRate = requestedFrameRate * picturesPerFrame;
         auto* factory = amfFactory();
         if (!factory) throw std::runtime_error("AMD AMF runtime unavailable");
+        auto cleanup = qScopeGuard([this] { terminateAmf(encoder, context); });
         checkAmf(factory->CreateContext(&context), "Create AMF context");
         checkAmf(context->InitDX11(&device), "Share capture D3D11 device with AMF");
         checkAmf(factory->CreateComponent(context, AMFVideoEncoderVCE_AVC, &encoder), "Create AMF H.264 encoder");
@@ -152,14 +166,10 @@ public:
             && caps->GetProperty(AMF_VIDEO_ENCODER_CAP_QUERY_TIMEOUT_SUPPORT, &supportsOutputWait) == AMF_OK
             && supportsOutputWait && encoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, amf_int64(2)) == AMF_OK;
         checkAmf(encoder->Init(amf::AMF_SURFACE_NV12, textureWidth, textureHeight), "Start AMF CBR encoder");
+        cleanup.dismiss();
     }
 
-    ~AmfH264Encoder()
-    {
-        encoder->Terminate();
-        encoder = nullptr;
-        context->Terminate();
-    }
+    ~AmfH264Encoder() { terminateAmf(encoder, context); }
 
     void updateBitrate(unsigned bitrate, bool frameBudgetChanged = false)
     {
@@ -192,7 +202,9 @@ public:
         if (statisticsFeedback)
             statisticsFeedback = input->SetProperty(AMF_VIDEO_ENCODER_STATISTICS_FEEDBACK, true) == AMF_OK;
         if (roi) {
-            auto importance = importanceMap(*amf::AMFContext1Ptr(context), width, height, *roi);
+            const amf::AMFContext1Ptr extended(context);
+            if (!extended) throw std::runtime_error("AMF ROI requires AMFContext1");
+            auto importance = importanceMap(*extended, width, height, *roi);
             checkAmf(input->SetProperty(AMF_VIDEO_ENCODER_ROI_DATA, importance.GetPtr()), "Set AMF block importance");
         }
         const bool first = sequence == 0;

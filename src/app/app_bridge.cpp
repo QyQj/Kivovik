@@ -486,6 +486,7 @@ public:
     {
         if (preference < 0 || preference > std::to_underlying(EncoderPreference::software)) return;
         auto settings = view.videoSettings;
+        if (preference == int(EncoderPreference::automatic) && (settings.roiEnabled || settings.chroma444)) return;
         settings.preference = static_cast<EncoderPreference>(preference);
         if (settings.preference != EncoderPreference::hardware) settings.roiEnabled = false;
         settings = preferredEncoderSettings(settings);
