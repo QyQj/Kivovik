@@ -27,6 +27,7 @@ struct DesktopPresentation::Impl : QObject {
     ~Impl() override;
 
     void observeWindow(QQuickWindow* window);
+    void stopObservingWindow();
     bool setMinimized(bool minimized);
     bool minimized() const { return remoteMinimized; }
     bool ready() const { return displayReady; }
@@ -76,6 +77,11 @@ private:
     VideoClock::time_point lastIdrRequest{};
     std::int64_t lastReceivedNumber = 0;
     QPointer<QQuickWindow> remoteDisplay;
+    struct WindowObservation {
+        std::mutex mutex;
+        bool active = true;
+    };
+    std::shared_ptr<WindowObservation> observation;
     QString recentStall;
     QString diagnosticText;
     struct WindowSubmission {
@@ -177,20 +183,42 @@ DesktopPresentation::Impl::Impl(DesktopImages& images, SessionService& session, 
 
 DesktopPresentation::Impl::~Impl()
 {
+    stopObservingWindow();
     videoThread.quit();
     videoThread.wait();
 }
 
+void DesktopPresentation::Impl::stopObservingWindow()
+{
+    if (!observation) return;
+    if (remoteDisplay) disconnect(remoteDisplay, nullptr, this, nullptr);
+    // A direct render-thread callback may already have passed Qt's disconnect check.
+    std::lock_guard lock(observation->mutex);
+    observation->active = false;
+}
+
 void DesktopPresentation::Impl::observeWindow(QQuickWindow* window)
 {
+    if (!window || remoteDisplay == window) return;
+    stopObservingWindow();
+    if (observation) setDisplayDevice({}, false);
     remoteDisplay = window;
+    observation = std::make_shared<WindowObservation>();
+    const auto observe = [this, window](auto signal, auto callback) {
+        connect(window, signal, this, [token = observation, callback = std::move(callback)] {
+            std::lock_guard lock(token->mutex);
+            if (token->active) callback();
+        }, Qt::DirectConnection);
+    };
     session.post([](Session& current) { current.awaitDisplayDevice(); });
-    connect(window, &QQuickWindow::beforeSynchronizing, this, [this] {
+    observe(&QQuickWindow::beforeSynchronizing, [this] {
         std::lock_guard lock(swapMutex);
-        if (!syncingSwap) syncingSwap = std::move(pendingSwap);
-        pendingSwap.reset();
-    }, Qt::DirectConnection);
-    connect(window, &QQuickWindow::frameSwapped, this, [this] {
+        if (!pendingSwap) return;
+        if (syncingSwap && pendingSwap->epoch == syncingSwap->epoch && !pendingSwap->confirmChroma)
+            pendingSwap->confirmChroma = syncingSwap->confirmChroma;
+        syncingSwap = std::exchange(pendingSwap, {});
+    });
+    observe(&QQuickWindow::frameSwapped, [this] {
         std::optional<WindowSubmission> swapped;
         {
             std::lock_guard lock(swapMutex);
@@ -218,12 +246,12 @@ void DesktopPresentation::Impl::observeWindow(QQuickWindow* window)
                     reportFrame(value.timing, "stall");
             }, Qt::QueuedConnection);
         }
-    }, Qt::DirectConnection);
+    });
     if (window->rendererInterface()->graphicsApi() != QSGRendererInterface::Direct3D11) {
         setDisplayDevice({}, true);
         return;
     }
-    connect(window, &QQuickWindow::sceneGraphInitialized, this, [this, window] {
+    observe(&QQuickWindow::sceneGraphInitialized, [this, window, token = observation] {
         ComPtr<ID3D11Device> device = sceneDevice(window);
         if (device) {
             ComPtr<ID3D11Multithread> threads;
@@ -232,11 +260,15 @@ void DesktopPresentation::Impl::observeWindow(QQuickWindow* window)
             else
                 threads->SetMultithreadProtected(TRUE);
         }
-        QMetaObject::invokeMethod(this, [this, device] { setDisplayDevice(device, true); }, Qt::QueuedConnection);
-    }, Qt::DirectConnection);
-    connect(window, &QQuickWindow::sceneGraphInvalidated, this, [this] {
-        QMetaObject::invokeMethod(this, [this] { setDisplayDevice({}, false); }, Qt::QueuedConnection);
-    }, Qt::DirectConnection);
+        QMetaObject::invokeMethod(this, [this, token, device] {
+            if (token == observation) setDisplayDevice(device, true);
+        }, Qt::QueuedConnection);
+    });
+    observe(&QQuickWindow::sceneGraphInvalidated, [this, token = observation] {
+        QMetaObject::invokeMethod(this, [this, token] {
+            if (token == observation) setDisplayDevice({}, false);
+        }, Qt::QueuedConnection);
+    });
 }
 
 bool DesktopPresentation::Impl::setMinimized(bool minimized)
@@ -472,10 +504,9 @@ void DesktopPresentation::Impl::startDecode()
             result = std::unexpected(error.what());
         }
         const bool unavailable = frame.bytes.empty();
-        const auto deviceRemoved = frame.chroma444 && device
-            ? device->GetDeviceRemovedReason() : S_OK;
+        const auto deviceRemoved = device ? device->GetDeviceRemovedReason() : S_OK;
         if (FAILED(deviceRemoved))
-            qWarning("4:4:4 D3D11 device removed (0x%08X)", static_cast<unsigned>(deviceRemoved));
+            qWarning("D3D11 device removed (0x%08X)", static_cast<unsigned>(deviceRemoved));
         if (FAILED(deviceRemoved) || (!result && (!usesVideoPipeline(frame.codec) || frame.chroma444)))
             videoWorker->reset();
         session.controllerProgress().decodedFrame.store(timing.frame.number, std::memory_order_relaxed);

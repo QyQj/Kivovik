@@ -142,6 +142,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     peerNativeHevc444 = false;
     peerRegional444Codecs = 0;
     revertingChroma = false;
+    peerLocalCursor = recheckDecoder = false;
     hostUsingUnconfirmedNative = false;
     chromaConfirmationDeadline = {};
     chromaPresentation.reset();
@@ -302,5 +303,12 @@ void Session::forget(std::string_view deviceId)
 
 void Session::disconnect() { impl->endByUser(L"已断开。"); }
 
-void Session::update() { impl->update(); }
+void Session::update()
+{
+    impl->update();
+    if (impl->recheckDecoder && !impl->view.videoSettingsPending && impl->displayDecoders) {
+        impl->recheckDecoder = false;
+        setDecoderCapabilities(impl->decoderFormats, *impl->displayDecoders);
+    }
+}
 }

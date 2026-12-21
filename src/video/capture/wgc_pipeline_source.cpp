@@ -31,9 +31,14 @@ public:
         winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(), inspectable.put()));
         device_ = inspectable.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
         size_ = item.Size();
+        if (!validVideoSize(size_.Width, size_.Height))
+            throw std::runtime_error("The monitor size is outside the supported video dimensions");
         pool_ = Direct3D11CaptureFramePool::CreateFreeThreaded(device_, pixelFormat, bufferCount, size_);
         session_ = pool_.CreateCaptureSession(item);
-        session_.IsCursorCaptureEnabled(!localCursor);
+        if (auto cursor = session_.try_as<IGraphicsCaptureSession2>())
+            cursor.IsCursorCaptureEnabled(!localCursor);
+        else if (localCursor)
+            throw std::runtime_error("Windows Graphics Capture cannot exclude the cursor on this system");
         arrival_ = pool_.FrameArrived(winrt::auto_revoke, [wake = std::move(wake)](auto&&, auto&&) noexcept {
             SetEvent(wake->get());
         });

@@ -140,6 +140,8 @@ struct Context : QObject {
     Clock::time_point chromaConfirmationDeadline{};
     std::optional<std::wstring> chromaPresentation;
     bool revertingChroma = false;
+    bool peerLocalCursor = false;
+    bool recheckDecoder = false;
     bool hostUsingUnconfirmedNative = false;
     Clock::time_point videoSampleStart{};
     std::uint64_t receivedVideoBytes = 0;

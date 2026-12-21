@@ -120,7 +120,7 @@ void session_detail::Context::setHostTimerResolution(bool hosting)
 void session_detail::Context::finishVideoSettings(bool applied, std::wstring reason)
 {
     if (applied) {
-        if (view.videoSettings.localCursor != requestedVideo->localCursor) view.cursor.reset();
+        if (!requestedVideo->localCursor) view.cursor.reset();
         view.videoSettings = *requestedVideo;
     }
     requestedVideo.reset();
@@ -313,6 +313,8 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
     if (type == "videoSettingsResult" && view.state == SessionState::controlling && requestedVideo
         && message.value("applied").isBool()) {
         const bool applied = message.value("applied").toBool();
+        // Cursor packets follow the host's TLS result, not the later presentation confirmation.
+        if (applied) peerLocalCursor = requestedVideo->localCursor;
         if (!applied && retryPairedHevc()) return true;
         if (!applied && hostUsingUnconfirmedNative) {
             // The host is still sending the native stream that the controller could not display.
@@ -331,7 +333,10 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
         && message.value("applied").isBool()) {
         revertingChroma = false;
         view.videoSettingsPending = false;
-        if (!message.value("applied").toBool()) view.videoSettingsMessage += L" 被控端拒绝恢复原设置。";
+        if (message.value("applied").toBool()) {
+            peerLocalCursor = view.videoSettings.localCursor;
+            if (!peerLocalCursor) view.cursor.reset();
+        } else view.videoSettingsMessage += L" 被控端拒绝恢复原设置。";
         return true;
     }
     return false;
@@ -430,6 +435,10 @@ void Session::setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapab
     caps->nativeHevc444 &= hardware.nativeHevc444;
     caps->paired444Codecs &= hardware.paired444Codecs;
     caps->hardwareDecoders = hardware.codecs;
+    if (impl->view.videoSettingsPending) {
+        impl->recheckDecoder = true;
+        return;
+    }
     const auto current = impl->view.videoSettings;
     if (current.chroma444 && !supportedVideoSettings(*caps, current))
         requestVideoSettings(selectVideoPreferences(current, *caps));

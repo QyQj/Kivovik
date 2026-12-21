@@ -165,8 +165,18 @@ void checkChromaSession()
     waitFor(controller, host, [&] { return controller.status().videoSettings == original; }, "Switch back to WGC");
     auto settings = original;
     settings.chroma444 = true;
+    settings.localCursor = true;
+    controller.acquireInput();
+    waitFor(controller, host, [&] { return controller.status().capture == CaptureState::captured; },
+            "Capture before the host starts sending cursor shapes");
     settings.preference = EncoderPreference::hardware;
     request(settings);
+    const auto cursorWait = std::chrono::steady_clock::now() + 80ms;
+    waitFor(controller, host, [&] { return std::chrono::steady_clock::now() >= cursorWait; },
+            "Process cursor messages before confirming a new color mode");
+    require(controller.status().state == SessionState::controlling && controller.status().videoSettingsPending,
+            "Cursor changes must not end the connection while presentation is pending");
+    controller.releaseInput();
 
     EncodedVideoFrame pair{1538, 1026, {}, true, VideoEncoder::hardware, true};
     pair.chroma444 = true;
@@ -289,10 +299,11 @@ void checkChromaSession()
     for (const auto& [encode, decode] : {std::pair{true, false}, {false, true}, {true, true}}) {
         const auto expected = reconnect(encode, decode);
         host.resolveVideoSettings(true);
+        if (expected.nativeHevc444)
+            controller.setDecoderCapabilities(allVideoCodecs, {.paired444Codecs = codecBit(VideoCodec::hevc)});
         controller.confirmVideoChroma(settings.codec, true, expected.nativeHevc444);
         waitFor(controller, host, [&] { return controller.status().videoSettings == expected; }, "Confirm the startup path");
         if (expected.nativeHevc444) {
-            controller.setDecoderCapabilities(allVideoCodecs, {.paired444Codecs = codecBit(VideoCodec::hevc)});
             waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; },
                     "Switch to paired HEVC when a replacement display loses native decoding");
             host.resolveVideoSettings(true);

@@ -14,7 +14,7 @@ namespace kivovik {
 
 bool session_detail::Context::readCursor()
 {
-    if (incoming || view.state != SessionState::controlling || !desktopStarted || !view.videoSettings.localCursor) {
+    if (incoming || view.state != SessionState::controlling || !desktopStarted || !peerLocalCursor) {
         finish(L"鼠标外观到达顺序无效。");
         return false;
     }
