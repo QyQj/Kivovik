@@ -6,6 +6,7 @@
 #include <QTemporaryDir>
 
 import std;
+import kivovik.session;
 import video_lab.options;
 
 int main(int argc, char** argv)
@@ -37,6 +38,7 @@ int main(int argc, char** argv)
     });
     cli.process(app);
     try {
+        const kivovik::SessionRuntime runtime;
         QTemporaryDir profile;
         if (!profile.isValid()) throw std::runtime_error("无法创建临时配对目录");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profile.path());

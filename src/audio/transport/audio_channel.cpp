@@ -1,6 +1,3 @@
-module;
-#include <QThreadPool>
-
 module kivovik.audio_transport;
 
 import :playout;
@@ -20,16 +17,25 @@ namespace {
 constexpr std::byte hello{1}, ready{2}, confirm{3};
 constexpr auto timeout = 1500ms;
 
-// A retiring device keeps its slot until it returns. Never queue obsolete starts
-// or occupy the global pool used for file transfers.
-QThreadPool& audioWorkers()
+// Two endpoints and one replacement each. A blocked device keeps its slot
+// until its network worker has joined it, without queuing obsolete starts.
+std::mutex workerMutex;
+std::array<std::future<void>, 4> workers;
+
+void startWorker(auto run)
 {
-    static auto pool = [] {
-        auto result = std::make_unique<QThreadPool>();
-        result->setMaxThreadCount(4); // Both endpoints plus one replacement each.
-        return result;
-    }();
-    return *pool;
+    std::scoped_lock lock(workerMutex);
+    for (auto& slot : workers) {
+        if (slot.valid() && slot.wait_for(0s) != std::future_status::ready) continue;
+        std::promise<void> finished;
+        slot = finished.get_future();
+        std::thread([run = std::move(run), finished = std::move(finished)]() mutable {
+            run();
+            finished.set_value_at_thread_exit();
+        }).detach();
+        return;
+    }
+    throw std::runtime_error("Previous audio devices are still closing");
 }
 
 bool isFeedback(const PacketHeader& h)
@@ -42,6 +48,15 @@ bool isSignal(const OpenedPacket& packet, std::byte code)
 {
     return isFeedback(packet.header) && packet.payload.size() == 1 && packet.payload.front() == code;
 }
+}
+
+bool waitForAudioWorkers(std::chrono::milliseconds timeout)
+{
+    const auto deadline = TransportClock::now() + timeout;
+    std::scoped_lock lock(workerMutex);
+    for (auto& slot : workers)
+        if (slot.valid() && slot.wait_until(deadline) != std::future_status::ready) return false;
+    return true;
 }
 
 struct Channel::Impl {
@@ -282,7 +297,6 @@ void Channel::start(bool sender, const UdpPeer& peer, std::span<const std::byte>
         state->stop.request_stop();
         if (state->device.joinable()) state->device.join();
     };
-    if (!audioWorkers().tryStart(std::move(run)))
-        throw std::runtime_error("Previous audio devices are still closing");
+    startWorker(std::move(run));
 }
 }

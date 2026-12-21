@@ -6,6 +6,7 @@ export import kivovik.input;
 export import kivovik.files;
 export import kivovik.video;
 export import kivovik.audio;
+export import :runtime;
 export import :audio_sync;
 
 namespace kivovik::session_detail { struct Context; }

@@ -8,6 +8,7 @@
 #include <QFont>
 
 import std;
+import kivovik.session;
 import kivovik.app;
 import kivovik.amd_sync;
 import kivovik.video;
@@ -44,6 +45,7 @@ int main(int argc, char** argv)
     QCoreApplication::setApplicationVersion(QStringLiteral(KIVOVIK_VERSION));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Kivovik · 回映"));
     try {
+        const kivovik::SessionRuntime runtime;
         auto encoders = DesktopVideo::prepareEncoders(
             QStandardPaths::writableLocation(QStandardPaths::CacheLocation).toStdWString());
         return runInterface();

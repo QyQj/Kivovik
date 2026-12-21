@@ -346,6 +346,7 @@ int main(int argc, char** argv)
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
     QNetworkProxy::setApplicationProxy(QNetworkProxy(QNetworkProxy::HttpProxy, "127.0.0.1", 1));
     try {
+        const SessionRuntime runtime;
         require(QString::fromStdWString(streamLogDirectory()) == QCoreApplication::applicationDirPath() + "/logs",
                 "Open diagnostics in the executable's logs directory");
         if (argc == 2 && app.arguments().contains("--audio-session")) {

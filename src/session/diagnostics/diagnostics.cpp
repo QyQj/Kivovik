@@ -1,11 +1,22 @@
 module;
+#include <QLoggingCategory>
 #include <QString>
 
 module kivovik.session;
 import :stream_log;
+import kivovik.audio_transport;
 import std;
 
 namespace kivovik {
+SessionRuntime::SessionRuntime() { startStreamLogs(); }
+
+SessionRuntime::~SessionRuntime()
+{
+    if (!audio::waitForAudioWorkers(std::chrono::seconds(1)))
+        qWarning("Audio devices are still closing at shutdown");
+    stopStreamLogs();
+}
+
 std::wstring streamLogDirectory() { return streamLogFolder().toStdWString(); }
 
 int PresentationTiming::confirmedSourceGapMs() const

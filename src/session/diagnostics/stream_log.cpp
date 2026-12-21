@@ -51,7 +51,6 @@ public:
         }
         thread.start([this, host, udp, makeLine = std::move(makeLine)] {
             const auto completed = qScopeGuard([this] { --pending; });
-            const auto directory = streamLogFolder();
             if (!QDir().mkpath(directory)) {
                 qWarning() << "Cannot create stream log folder" << directory;
                 return;
@@ -80,16 +79,30 @@ public:
 private:
     std::atomic<int> pending = 0;
     std::atomic<int> dropped = 0;
+    const QString directory = streamLogFolder();
     QThreadPool thread;
 };
+
+std::unique_ptr<StreamLogWriter[]> writers;
+}
+
+export void startStreamLogs()
+{
+    writers = std::make_unique<StreamLogWriter[]>(2);
+}
+
+export void stopStreamLogs()
+{
+    // Pool destruction drains queued writes before the cached directories go away.
+    writers.reset();
 }
 
 export void recordStreamEvent(bool host, const std::string& id, QJsonObject event)
 {
-    static StreamLogWriter writer;
+    if (!writers) return;
     event.insert("time", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
     event.insert("session", QString::fromStdString(id));
-    writer.append(host, false, [event = std::move(event)] {
+    writers[0].append(host, false, [event = std::move(event)] {
         return QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n';
     });
 }
@@ -141,8 +154,8 @@ private:
     void flush()
     {
         if (rows.empty()) return;
-        static StreamLogWriter writer;
-        writer.append(host, true, [data = std::exchange(rows, {}), id = session, serial = ++batch] {
+        if (!writers) return;
+        writers[1].append(host, true, [data = std::exchange(rows, {}), id = session, serial = ++batch] {
             QJsonArray records;
             for (const auto& row : data) {
                 QJsonArray item{QString::fromLatin1(row.event)};

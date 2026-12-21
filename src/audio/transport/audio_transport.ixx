@@ -9,6 +9,8 @@ import kivovik.transport;
 export namespace kivovik::audio {
 enum class LinkState { opening, active, timeout, deviceError, deviceChanged, networkError, interrupted };
 
+bool waitForAudioWorkers(std::chrono::milliseconds timeout);
+
 // Bind before the TLS exchange. Each channel starts exactly once with fresh keys.
 class Channel {
 public:
