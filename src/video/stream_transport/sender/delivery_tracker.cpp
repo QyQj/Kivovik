@@ -121,10 +121,20 @@ private:
     TransportTime addGroups(SenderFeedback& result, TransportTime estimatedArrival)
     {
         const auto& report = result.wire;
-        auto arrival = previousGroup ? previousGroup->receivedAt : estimatedArrival -
-            std::chrono::microseconds(report.deliveredSpanUs);
+        // Keep valid receiver deltas across reports. After a saturated gap or an
+        // evicted packet, work back from the group containing the ACK anchor.
+        auto offset = 0us;
+        for (const auto& group : report.groups) {
+            offset += std::chrono::microseconds(4 * group.recvGap4Us);
+            if (!group.lastSeqDelta) break;
+        }
+        auto arrival = previousGroup ? previousGroup->receivedAt : estimatedArrival;
         std::uint32_t previousSeq = lastGroupSeq;
         for (const auto& group : report.groups) {
+            const auto gap = std::chrono::microseconds(4 * group.recvGap4Us);
+            offset -= gap;
+            if (group.recvGap4Us == std::numeric_limits<std::uint16_t>::max()) previousGroup.reset();
+            arrival = previousGroup ? arrival + gap : estimatedArrival - offset;
             const auto seq = report.ackSeq - group.lastSeqDelta;
             if (previousGroup && wrappedDifference(seq, previousSeq) <= 0) continue;
             const auto it = bySeq.find(seq);
@@ -134,8 +144,6 @@ private:
             }
             const auto& packet = it->second->packet;
             const auto sentAt = timestampUs(it->second->sentAt);
-            const auto gap = std::chrono::microseconds(4 * group.recvGap4Us);
-            if (previousGroup) arrival += gap;
             bool burst = packet.isBurst;
             const auto span = previousGroup ? std::clamp(wrappedDifference(seq, previousSeq), 1, 64) : 1;
             for (int delta = 1; delta < span && !burst; ++delta) {
@@ -152,7 +160,7 @@ private:
             previousSeq = seq;
         }
         lastGroupSeq = previousSeq;
-        return report.groups.empty() ? estimatedArrival : arrival;
+        return report.groups.empty() || !previousGroup ? estimatedArrival : previousGroup->receivedAt;
     }
 
     void trim(TransportTime now)

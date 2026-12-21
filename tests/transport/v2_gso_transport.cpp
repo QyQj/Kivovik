@@ -185,6 +185,49 @@ void expectFrame(LoopbackRelay& relay, UdpReceiver& receiver, std::uint32_t id, 
         && std::ranges::equal(frame->bytes, bytes), "Preserve the exact frame and trim the padded tail");
 }
 
+void checkReadEventAfterBurst()
+{
+    UdpEndpoint receiver({"127.0.0.1", UdpReceiveMode::EventDriven});
+    UdpEndpoint sender({"127.0.0.1"});
+    require(receiver.setPeer({"127.0.0.1", sender.localPort()})
+        && sender.setPeer({"127.0.0.1", receiver.localPort()}), "Connect event-driven UDP on loopback");
+    std::array<std::byte, 16> packet{};
+    for (int i = 0; i < 40; ++i) require(!sender.send(packet), "Queue a burst larger than one read batch");
+    TransportTime at{};
+    for (const auto count : {32, 8}) {
+        require(receiver.waitUntil(TransportClock::now() + 250ms), "Unread UDP packets signal FD_READ again");
+        for (int i = 0; i < count; ++i)
+            require(receiver.read(packet, at) == int(packet.size()), "Drain the next UDP batch");
+    }
+}
+
+void checkFeedbackClock()
+{
+    DeliveryTracker tracker;
+    const auto start = TransportClock::now();
+    const auto sent = [&](std::uint32_t seq, TransportTime at) {
+        const DeliveryTracker::Packet packet{seq, seq, timestampUs(at), 1000, false};
+        tracker.sent(at, std::span(&packet, 1), 1000);
+    };
+    const auto report = [&](std::uint32_t seq, TransportTime at, std::vector<FeedbackGroup> groups) {
+        return tracker.acknowledge({.ackSeq = seq, .recvBitmap = 1, .echoSendTsUs = timestampUs(at),
+            .groups = std::move(groups)}, at + 10ms);
+    };
+    sent(1, start);
+    require(report(1, start, {{0, 0}}).has_value(), "Establish a feedback clock");
+    sent(2, start + 500ms);
+    sent(3, start + 505ms);
+    const auto resumed = report(3, start + 505ms, {{1, 65535}, {0, 1250}});
+    const auto origin = std::chrono::duration_cast<std::chrono::microseconds>(start.time_since_epoch());
+    require(resumed && resumed->groups.size() == 1 && resumed->groups.front().recvDelta == 5ms
+        && resumed->groups.front().arrivalTime == origin + 505ms, "Re-anchor after a saturated receive gap");
+    sent(5, start + 545ms);
+    sent(6, start + 551ms);
+    const auto missing = report(6, start + 551ms, {{2, 500}, {1, 500}, {0, 1500}});
+    require(missing && missing->groups.size() == 1 && missing->groups.front().recvDelta == 6ms
+        && missing->groups.front().arrivalTime == origin + 551ms, "Re-anchor after a missing group");
+}
+
 void checkLowRateSendWindows()
 {
     DeliveryTracker tracker;
@@ -701,6 +744,8 @@ extern "C" void checkV2GsoTransport()
     ++id;
     expectFrame(relay, receiver, id, enqueue(sender, id, 302));
 
+    checkReadEventAfterBurst();
+    checkFeedbackClock();
     checkLowRateSendWindows();
     checkFeedbackBurst(config);
     checkSlowIdr(config);
