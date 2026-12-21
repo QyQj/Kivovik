@@ -145,6 +145,7 @@ struct SessionStatus {
     std::chrono::steady_clock::time_point hostSampleReceived{};
     std::uint32_t hostTargetBps = 0;
     std::uint32_t hostLimitBps = 0;
+    std::uint32_t hostAudioReservedBps = 0;
     bool hostActive = false;
     int partialFrameBytes = 0;
     int expectedFrameBytes = 0;

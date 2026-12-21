@@ -56,6 +56,13 @@ void checkRateGuidance()
     sample.videoSettingsPending = true;
     for (int i = 26; i <= 36; ++i) require(!observe(i), "Do not warn while applying settings");
     sample.videoSettingsPending = false;
+    for (int i = 37; i < 45; ++i) {
+        sample.hostAudioReservedBps = i % 2 ? 200'000 : 240'000;
+        sample.hostLimitBps = sample.videoSettings.bitrate - sample.hostAudioReservedBps;
+        require(!observe(i), "Changing audio parity keeps the same user cap");
+    }
+    require(observe(45), "Warn when the effective video budget stays low with audio");
+    advice.start(now, false);
     sample.hostLimitBps /= 2;
     sample.hostTargetBps = 1'000'000;
     for (int i = 37; i <= 47; ++i) require(!observe(i), "Ignore samples for an old cap");

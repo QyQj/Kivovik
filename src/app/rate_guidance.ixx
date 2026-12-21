@@ -8,7 +8,7 @@ namespace kivovik {
 export class RateGuidance {
     using Clock = std::chrono::steady_clock;
     Clock::time_point started{}, lastSample{}, lowSince{}, recoveredSince{};
-    unsigned limit = 0;
+    unsigned configuredLimit = 0;
     bool reminded = false;
     bool choosing = false;
     unsigned samples = 0;
@@ -47,15 +47,16 @@ public:
             worstLoss = std::max(worstLoss, *sample.videoPacketLossPercent);
         }
         const auto target = sample.hostTargetBps;
-        if (limit != sample.hostLimitBps) {
-            limit = sample.hostLimitBps;
+        const auto limit = sample.hostLimitBps;
+        if (configuredLimit != sample.videoSettings.bitrate) {
+            configuredLimit = sample.videoSettings.bitrate;
             reminded = false;
             lowSince = recoveredSince = {};
         }
         if (now - lastSample > 2500ms) lowSince = recoveredSince = {};
         lastSample = now;
         if (now - started < 12s || !sample.hostActive || !target || !limit
-            || limit != sample.videoSettings.bitrate || sample.videoSettingsPending) {
+            || limit + sample.hostAudioReservedBps != configuredLimit || sample.videoSettingsPending) {
             lowSince = recoveredSince = {};
             return false;
         }

@@ -739,7 +739,7 @@ private:
                     }
                 }
                 if (rateGuidance.observe(view))
-                    emit rateWarning(view.hostTargetBps / 1e6, int(view.hostLimitBps / 1'000'000));
+                    emit rateWarning(view.hostTargetBps / 1e6, qRound(view.videoSettings.bitrate / 1e6));
                 if (!view.videoSettingsPending) {
                     if (const auto mbps = rateGuidance.choose(now)) {
                         auto selected = view.videoSettings;

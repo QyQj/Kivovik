@@ -199,6 +199,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
                 const int limit = sample.value("bitrateLimit").toInt();
                 view.hostTargetBps = std::clamp(target, 0, int(maxVideoBitrate));
                 view.hostLimitBps = std::clamp(limit, 0, int(maxVideoBitrate));
+                view.hostAudioReservedBps = std::clamp(sample.value("audioReservedBps").toInt(), 0, int(maxVideoBitrate));
                 const auto age = sample.value("frameAgeMs").toInt(-1);
                 view.hostActive = !sample.value("appLimited").toBool(true) && age >= 0 && age < 300
                     && sample.value("frame").toInteger() > 0;
