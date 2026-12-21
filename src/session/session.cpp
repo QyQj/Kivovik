@@ -189,10 +189,11 @@ void session_detail::Context::update()
 }
 
 Session::Session(std::wstring profile, Playback::Submit submit, AuthorizationPolicy policy,
-                 std::optional<audio::Devices> devices)
+                 std::optional<audio::Devices> devices, std::function<std::wstring(int, int)> uploadDirectory)
     : impl(std::make_unique<session_detail::Context>(std::move(profile), std::move(submit), policy))
 {
     impl->soundDevices = std::move(devices);
+    impl->uploadDirectory = std::move(uploadDirectory);
 }
 Session::~Session() = default;
 

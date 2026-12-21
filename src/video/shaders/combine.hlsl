@@ -13,8 +13,10 @@ float2 otherChroma(uint2 p, uint w)
     return (p.x & 2) ? float2(u.y, v.y) : float2(u.x, v.x);
 }
 
+#ifndef FULL_FRAME_ONLY
 Buffer<uint> tiles : register(t4);
 RWByteAddressBuffer history : register(u1);
+#endif
 
 uint packUV(float2 uv)
 {
@@ -44,6 +46,11 @@ void combine(uint3 id : SV_DispatchThreadID)
     uint2 p = id.xy * 2;
     if (p.x >= w || p.y >= h) return;
     uint codedWidth = (w + 15) & ~15;
+    uint4 cell = 0;
+#ifdef FULL_FRAME_ONLY
+    const uint mode = 0;
+    const bool updateMain = true, updateAux = true;
+#else
     uint block = (p.y / 16) * (codedWidth / 16) + p.x / 16;
     uint words = ((codedWidth / 16) * ((h + 15) / 16) + 31) / 32;
     uint mask = 1u << (block % 32);
@@ -51,8 +58,8 @@ void combine(uint3 id : SV_DispatchThreadID)
     bool updateMain = !mode || (tiles[1 + block / 32] & mask);
     bool updateAux = !mode || (tiles[1 + words + block / 32] & mask);
     uint offset = (id.y * (w / 2) + id.x) * 16;
-    uint4 cell = 0;
     if (mode) cell = history.Load4(offset);
+#endif
     if (updateMain) {
         uint4 y = uint4(round(255 * float4(mainY.Load(int4(p, 0, 0)), mainY.Load(int4(p + uint2(1,0), 0, 0)),
             mainY.Load(int4(p + uint2(0,1), 0, 0)), mainY.Load(int4(p + uint2(1,1), 0, 0)))));
@@ -66,7 +73,9 @@ void combine(uint3 id : SV_DispatchThreadID)
             cell.w = packUV(otherChroma(p + uint2(1,1), codedWidth));
         } else cell.w = 0x10000;
     }
+#ifndef FULL_FRAME_ONLY
     if (updateMain || updateAux) history.Store4(offset, cell);
+#endif
     float2 avg = unpackUV(cell.y);
     bool pending = cell.w == 0x10000;
     float2 a = pending ? avg : unpackUV(cell.z);

@@ -21,7 +21,7 @@ void checkAudioNetwork()
     require(relay.bind(address, 0), "Bind loopback audio relay");
     const UdpPeer peer{"127.0.0.1", relay.localPort()};
     const std::array<std::byte, 64> secret{std::byte{9}};
-    std::atomic<bool> prefilled{};
+    auto prefilled = std::make_shared<std::atomic<bool>>();
     audio::Devices devices;
     devices.capture = [](std::stop_token stop, const auto& consume) {
         for (unsigned i = 0; !stop.stop_requested(); ++i) {
@@ -30,10 +30,10 @@ void checkAudioNetwork()
         }
         return audio::DeviceStats{};
     };
-    devices.render = [&](std::stop_token stop, const auto& supply) {
+    devices.render = [prefilled](std::stop_token stop, const auto& supply) {
         audio::Frame frame;
         while (!stop.stop_requested()) {
-            if (prefilled && !supply(frame)) break;
+            if (*prefilled && !supply(frame)) break;
             std::this_thread::sleep_for(5ms);
         }
         return audio::DeviceStats{};
@@ -60,7 +60,7 @@ void checkAudioNetwork()
                     ++dropped;
                     continue;
                 }
-                if (header->frameId >= 3 * 960) prefilled = true;
+                if (header->frameId >= 3 * 960) *prefilled = true;
             }
             if (reported && !forward) continue; // Drop only the return path.
             require(relay.writeDatagram(data, address, forward ? controller.port() : host.port()) == data.size(),

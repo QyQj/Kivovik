@@ -36,6 +36,7 @@ void checkRegionalChroma(ID3D11Device& device, VideoCodec codec)
     unsigned references = 0;
     int number = 0;
     std::size_t motionBytes = 0;
+    unsigned motionFrames = 0;
     const auto next = [&](bool main, bool aux, bool key = false) {
         pipeline.requestFrame({.bitrate = rate});
         auto frame = pipeline.waitFrame(4s);
@@ -49,7 +50,10 @@ void checkRegionalChroma(ID3D11Device& device, VideoCodec codec)
         const auto views = packet.chromaSubframes();
         require(views && !(*views)[0].empty() == main && !(*views)[1].empty() == aux
             && packet.chromaTileMaps().empty() == key, "Send exactly the scheduled views and tile maps");
-        if (!key && main && !aux) motionBytes += payload.size();
+        if (!key && main && !aux) {
+            motionBytes += payload.size();
+            ++motionFrames;
+        }
         auto image = [&] {
             try {
                 return decoder.decode(packet);
@@ -106,7 +110,9 @@ void checkRegionalChroma(ID3D11Device& device, VideoCodec codec)
     next(true, true, true);
     pipeline.requestFrame({.bitrate = rate});
     require(!pipeline.waitFrame(160ms), "Recovery cancels delayed updates from the old picture");
+    paint([](int) { return 0xff303030u; });
+    next(true, false);
     std::cout << "Regional 1440p90: " << number << " frames, " << references
-              << " confirmed main references, " << motionBytes / 20 << " B/main, static text unchanged.\n";
+              << " confirmed main references, " << motionBytes / motionFrames << " B/main, static text unchanged.\n";
 }
 }

@@ -75,19 +75,20 @@ void checkBlockedAudio()
 {
     stream::UdpEndpoint silent({"127.0.0.1", stream::UdpReceiveMode::Nonblocking});
     const std::array<std::byte, 64> secret{std::byte{1}};
-    std::atomic<bool> played{};
+    auto played = std::make_shared<std::atomic<bool>>();
     Devices devices;
-    devices.render = [&](auto, const auto&) { played = true; return DeviceStats{}; };
+    devices.render = [played](auto, const auto&) { *played = true; return DeviceStats{}; };
     audio::Channel receiver("127.0.0.1");
     receiver.start(false, {"127.0.0.1", silent.localPort()}, secret, devices);
     const auto deadline = std::chrono::steady_clock::now() + 3s;
     while (receiver.state() == audio::LinkState::opening && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(10ms);
-    require(receiver.state() == audio::LinkState::timeout && !played, "No playback without authenticated UDP readiness");
+    require(receiver.state() == audio::LinkState::timeout && !*played, "No playback without authenticated UDP readiness");
 }
 }
 
 void checkAudioNetwork();
+void checkDelayedAudioStop();
 
 void checkAudioSessions()
 {
@@ -108,6 +109,7 @@ void checkAudioSessions()
     sync.swapped(13, now + 4s + 20ms);
     require(sync.measure(now + 4s + 20ms, 196800, now + 4s + 10ms) == -20,
             "Negative skew means earlier audio");
+    checkDelayedAudioStop();
     checkAudioNetwork();
     checkAudioPackets();
     checkAudioBudget();
@@ -115,24 +117,27 @@ void checkAudioSessions()
     checkNoCapability(true);
     checkNoCapability(false);
 
-    std::atomic<unsigned> opened{}, rendered{}, stopped{};
-    std::atomic<bool> changeInput{}, changeOutput{};
-    std::atomic<bool> stall{}, unavailable{}, skipCapture{}, silent{};
+    struct DeviceState {
+        std::atomic<unsigned> opened{}, rendered{}, stopped{};
+        std::atomic<bool> changeInput{}, changeOutput{}, stall{}, unavailable{}, skipCapture{}, silent{};
+    };
+    auto state = std::make_shared<DeviceState>();
+    auto& [opened, rendered, stopped, changeInput, changeOutput, stall, unavailable, skipCapture, silent] = *state;
     Devices devices;
-    devices.capture = [&](std::stop_token stop, const auto& consume) {
-        if (unavailable) throw std::runtime_error("No output device");
-        ++opened;
+    devices.capture = [state](std::stop_token stop, const auto& consume) {
+        if (state->unavailable) throw std::runtime_error("No output device");
+        ++state->opened;
         Frame frame;
         for (unsigned i = 0; i < 240; ++i)
             frame.samples[2 * i] = float(.1 * std::sin(i * std::numbers::pi / 40));
         while (!stop.stop_requested()) {
-            if (changeInput.exchange(false)) throw audio::DeviceChanged("capture");
+            if (state->changeInput.exchange(false)) throw audio::DeviceChanged("capture");
             frame.deviceTime = std::chrono::steady_clock::now() - 5ms;
             frame.rawDeviceTime = frame.deviceTime + 275ms;
-            if (skipCapture.exchange(false)) frame.firstSample += 12 * audio::samplesPerChannel;
-            if (!stall) {
+            if (state->skipCapture.exchange(false)) frame.firstSample += 12 * audio::samplesPerChannel;
+            if (!state->stall) {
                 auto captured = frame;
-                if (silent) captured.samples.fill(0);
+                if (state->silent) captured.samples.fill(0);
                 consume(captured);
             }
             frame.firstSample += 240;
@@ -140,16 +145,16 @@ void checkAudioSessions()
         }
         return DeviceStats{};
     };
-    devices.render = [&](std::stop_token stop, const auto& supply) {
+    devices.render = [state](std::stop_token stop, const auto& supply) {
         Frame frame;
         while (!stop.stop_requested()) {
-            if (changeOutput.exchange(false)) throw audio::DeviceChanged("render");
+            if (state->changeOutput.exchange(false)) throw audio::DeviceChanged("render");
             frame.deviceTime = std::chrono::steady_clock::now() + 10ms;
             if (!supply(frame)) break;
-            if (std::ranges::max(frame.samples) > .05f) ++rendered;
+            if (std::ranges::max(frame.samples) > .05f) ++state->rendered;
             std::this_thread::sleep_for(5ms);
         }
-        ++stopped;
+        ++state->stopped;
         return DeviceStats{};
     };
     Session controller(L"audio-controller", {}, AuthorizationPolicy::explicitApproval, devices);
@@ -231,7 +236,8 @@ void checkAudioSessions()
     waitAudio();
     host.setAudioSharing(false);
     waitStopped();
-    require(!controller.status().audioRequested && !controller.status().audioAllowed && stopped == 2,
+    waitFor(controller, host, [&] { return stopped == 2; }, "Retire both playback generations");
+    require(!controller.status().audioRequested && !controller.status().audioAllowed,
             "Revoke live capture without retaining playback");
     controller.requestAudio(true);
     require(!controller.status().audioRequested, "Do not play while the host denies sharing");
@@ -321,29 +327,33 @@ void checkAudioSessions()
 DeviceStats playThroughSession(std::span<const Frame> frames, const std::function<void()>& monitor)
 {
     Devices devices;
-    std::atomic<bool> complete{};
-    DeviceStats result{};
-    devices.capture = [&](std::stop_token stop, const auto& consume) {
+    auto complete = std::make_shared<std::atomic<bool>>();
+    auto playback = std::make_shared<std::promise<DeviceStats>>();
+    auto result = playback->get_future();
+    devices.capture = [complete, frames = std::vector<Frame>(frames.begin(), frames.end())]
+                      (std::stop_token stop, const auto& consume) {
         const auto start = std::chrono::steady_clock::now();
         for (unsigned n = 0; !stop.stop_requested(); ++n) {
             std::this_thread::sleep_until(start + n * 5ms);
             if (stop.stop_requested()) break;
             consume(n < frames.size() ? frames[n] : Frame{n * 240});
-            if (n == frames.size() + 30) complete = true;
+            if (n == frames.size() + 30) *complete = true;
         }
         return DeviceStats{};
     };
-    devices.render = [&](std::stop_token stop, const auto& supply) {
-        result = audio::play(stop, supply);
-        return result;
+    devices.render = [playback](std::stop_token stop, const auto& supply) {
+        auto stats = audio::play(stop, supply);
+        playback->set_value(stats);
+        return stats;
     };
     Session controller(L"audio-device-c", {}, AuthorizationPolicy::explicitApproval, devices);
     Session host(L"audio-device-h", {}, AuthorizationPolicy::explicitApproval, devices);
     monitor();
     openDesktop(controller, host);
-    waitFor(controller, host, [&] { return complete && controller.status().audioActive; }, "Render received audio on WASAPI");
+    waitFor(controller, host, [&] { return *complete && controller.status().audioActive; }, "Render received audio on WASAPI");
     controller.requestAudio(false);
     waitFor(controller, host, [&] { return !host.status().audioReservedBps; }, "Stop the test tone stream");
-    return result;
+    require(result.wait_for(5s) == std::future_status::ready, "Finish the WASAPI measurement");
+    return result.get();
 }
 }

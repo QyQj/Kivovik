@@ -24,7 +24,8 @@ struct DeviceStats {
 DeviceStats captureLoopback(std::stop_token stop, const std::function<void(const Frame&)>& consume);
 DeviceStats play(std::stop_token stop, const std::function<bool(Frame&)>& supply);
 
-// Each callback owns its device until cancellation on its dedicated worker.
+// Device callbacks can outlive the session during asynchronous shutdown.
+// Own any captured state and stop using the frame callback before returning.
 struct Devices {
     std::function<decltype(captureLoopback)> capture = captureLoopback;
     std::function<decltype(play)> render = play;

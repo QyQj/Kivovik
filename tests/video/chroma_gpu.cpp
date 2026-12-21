@@ -244,10 +244,11 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec)
     }
 
     Chroma444Packer packer(*device.Get());
-    Chroma444Compositor compositor(*device.Get());
+    Chroma444Compositor compositor(*device.Get(), false);
     packer.pack(*desktop.Get(), surfaces);
     const auto combined = compositor.combine(*surfaces[0], 0, *surfaces[1], 0, width, height);
-    const auto compare = [&](const std::shared_ptr<void>& image) {
+    std::vector<std::uint32_t> reference;
+    const auto compare = [&](const std::shared_ptr<void>& image, bool exact = false) {
         auto* rgba = static_cast<ID3D11Texture2D*>(image.get());
         rgba->GetDesc(&desc);
         requireGpu(desc.Width == width && desc.Height == height, "Crop the combined texture to the visible test dimensions");
@@ -261,8 +262,15 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec)
         requireGpu(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "Read the combined test image");
         int maximumError = 0;
         std::uint64_t totalError = 0;
+        bool identical = true;
         for (int y = 0; y < height; ++y) {
             const auto* row = static_cast<const unsigned char*>(mapped.pData) + y * mapped.RowPitch;
+            if (image == combined) {
+                const auto* start = reinterpret_cast<const std::uint32_t*>(row);
+                reference.insert(reference.end(), start, start + width);
+            } else if (exact && std::memcmp(reference.data() + y * width, row, width * 4)) {
+                identical = false;
+            }
             for (int x = 0; x < width; ++x) {
                 const auto color = pixels[y * width + x];
                 for (int channel = 0; channel < 3; ++channel) {
@@ -274,6 +282,7 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec)
             }
         }
         context->Unmap(staging.Get(), 0);
+        requireGpu(identical, "Match every RGBA pixel from the legacy and regional shaders");
         return std::pair{maximumError, double(totalError) / (width * height * 3)};
     };
     if (codec == VideoCodec::hevc) {
@@ -334,7 +343,33 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec)
         std::cout << "Native 4:4:4 GPU " << (hasAyuv ? "AYUV" : "V/U/Y/A shader layout (AYUV unavailable)")
                   << ", pitched YUV444P and HEVC format checks passed.\n";
     }
+    // A map-free refresh still has to seed history on the regional path.
+    Chroma444Compositor regional(*device.Get(), true);
+    const auto refresh = regional.combine(*surfaces[0], 0, *surfaces[1], 0, width, height);
+    constexpr auto words = ((width + 15) / 16 * ((height + 15) / 16) + 31) / 32;
+    std::array<std::uint32_t, 2 * words> maps{};
+    maps[0] = 1;
+    const auto update = std::as_bytes(std::span(maps));
+    const auto partial = regional.combine(*surfaces[0], 0, *surfaces[1], 0, width, height, update, true, false);
     const auto [maximumError, meanError] = compare(combined);
+    compare(refresh, true);
+    compare(partial, true);
+    const auto rejectsPartial = [&](Chroma444Compositor& target, int visibleWidth) {
+        try {
+            target.combine(*surfaces[0], 0, *surfaces[1], 0, visibleWidth, height, update, true, false);
+        } catch (const KeyFrameRequired&) {
+            return true;
+        }
+        return false;
+    };
+    requireGpu(rejectsPartial(compositor, width) && rejectsPartial(regional, width + 2),
+        "Never reuse history from a legacy pair or a different visible size");
+    const auto resized = regional.combine(*surfaces[0], 0, *surfaces[1], 0, width + 2, height);
+    requireGpu(resized && rejectsPartial(regional, width), "A resized full pair replaces the previous history");
+    regional.combine(*surfaces[0], 0, *surfaces[1], 0, width, height);
+    const auto resumed = regional.combine(*surfaces[0], 0, *surfaces[1], 0, width, height, update, true, false);
+    compare(resumed, true);
+    std::cout << "Legacy and regional 4:4:4 composition, resize and resync passed.\n";
     requireGpu(maximumError <= 6, std::format("Compare all paired 4:4:4 test pixels with the RGB source (maximum error {})", maximumError));
 
     VideoSettings settings;

@@ -41,6 +41,7 @@ struct Context : QObject {
     std::string localId;
     Listener listener;
     files::Channel transfer;
+    std::function<std::wstring(int, int)> uploadDirectory;
     std::optional<audio::Devices> soundDevices;
     std::optional<audio::Channel> sound;
     unsigned audioSequence{};

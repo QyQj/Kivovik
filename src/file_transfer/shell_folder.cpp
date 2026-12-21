@@ -25,7 +25,7 @@ bool desktop(HWND window)
         && FindWindowExW(window, nullptr, L"SHELLDLL_DefView", nullptr);
 }
 
-std::wstring explorerDirectory(HWND target)
+std::wstring explorerDirectory(HWND target, HWND expected)
 {
     ComPtr<IShellWindows> windows;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&windows)))) return {};
@@ -49,7 +49,7 @@ std::wstring explorerDirectory(HWND target)
         if (FAILED(browser.As(&services))
             || FAILED(services->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&shell)))
             || FAILED(shell->QueryActiveShellView(&view)) || !view
-            || FAILED(view->GetWindow(&child)) || !IsWindowVisible(child) || !IsChild(target, child)) continue;
+            || FAILED(view->GetWindow(&child)) || child != expected || !IsWindowVisible(child) || !IsChild(target, child)) continue;
         ComPtr<IFolderView> folder;
         ComPtr<IPersistFolder2> current;
         PIDLIST_ABSOLUTE id = nullptr;
@@ -59,13 +59,14 @@ std::wstring explorerDirectory(HWND target)
         PWSTR path = nullptr;
         if (FAILED(SHGetNameFromIDList(id, SIGDN_FILESYSPATH, &path))) continue;
         std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> freePath(path, CoTaskMemFree);
+        if (!IsWindowVisible(child) || !IsChild(target, child)) return {};
         return path;
     }
     return {};
 }
 }
 
-std::uintptr_t shellWindow(int x, int y)
+std::uintptr_t shellView(int x, int y)
 {
     HWND window = GetForegroundWindow();
     if (x >= 0 && y >= 0) {
@@ -75,19 +76,32 @@ std::uintptr_t shellWindow(int x, int y)
     }
     if (!window || IsIconic(window)) return 0;
     if (!desktop(window) && !isClass(window, L"CabinetWClass") && !isClass(window, L"ExploreWClass")) return 0;
-    return reinterpret_cast<std::uintptr_t>(window);
+    HWND visible = nullptr;
+    EnumChildWindows(window, [](HWND child, LPARAM data) -> BOOL {
+        if (!IsWindowVisible(child) || !isClass(child, L"SHELLDLL_DefView")) return TRUE;
+        auto& view = *reinterpret_cast<HWND*>(data);
+        if (view) {
+            view = nullptr; // Ambiguous during a tab or folder transition.
+            return FALSE;
+        }
+        view = child;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&visible));
+    return reinterpret_cast<std::uintptr_t>(visible);
 }
 
-std::wstring shellDirectory(std::uintptr_t window)
+std::wstring shellDirectory(std::uintptr_t view)
 {
-    if (!window) return {};
-    const auto target = reinterpret_cast<HWND>(window);
+    const auto child = reinterpret_cast<HWND>(view);
+    if (!child || !IsWindowVisible(child) || !isClass(child, L"SHELLDLL_DefView")) return {};
+    const auto target = GetAncestor(child, GA_ROOT);
+    if (!target) return {};
     const auto result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(result) && result != RPC_E_CHANGED_MODE) return {};
     const auto uninitialize = [result](void*) { if (SUCCEEDED(result)) CoUninitialize(); };
     std::unique_ptr<void, decltype(uninitialize)> scope(target, uninitialize);
     if (!IsWindowVisible(target) || IsIconic(target)) return {};
-    if (!desktop(target)) return explorerDirectory(target);
+    if (!desktop(target)) return explorerDirectory(target, child);
     PWSTR path = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_DEFAULT, nullptr, &path))) return {};
     std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> freePath(path, CoTaskMemFree);

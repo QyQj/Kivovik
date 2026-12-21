@@ -217,13 +217,14 @@ struct VideoDecoder::Impl {
                 throw KeyFrameRequired("Incomplete GPU decoded view");
             return view;
         };
+        const auto maps = frame.chromaTileMaps();
+        hardwareOutput->preparePair(frame.width, frame.height, !maps.empty());
         auto main = decodeView((*pair)[0]);
         auto aux = decodeView((*pair)[1]);
         DecodedVideoFrame image{frame.width, frame.height};
         image.sourceWidth = frame.sourceWidth ? frame.sourceWidth : frame.width;
         image.sourceHeight = frame.sourceHeight ? frame.sourceHeight : frame.height;
-        image.d3d11RgbaTexture = hardwareOutput->combine(main.get(), aux.get(), image.width, image.height,
-            frame.chromaTileMaps());
+        image.d3d11RgbaTexture = hardwareOutput->combine(std::move(main), std::move(aux), image.width, image.height, maps);
         image.hardwareDecoded = true;
         image.decodeTimeUs = elapsedUs(start);
         return image;

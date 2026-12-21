@@ -36,7 +36,14 @@ void checkFileTransfer()
     create("local/empty", {});
     create("host/empty", "old");
     Session controller(L"files-controller");
-    Session host(L"files-host", [](InputEvent) { return true; }, AuthorizationPolicy::explicitApproval);
+    std::wstring visibleFolder;
+    int hitX = 0, hitY = 0;
+    Session host(L"files-host", [](InputEvent) { return true; }, AuthorizationPolicy::explicitApproval, {},
+        [&](int x, int y) {
+            hitX = x;
+            hitY = y;
+            return std::exchange(visibleFolder, path("other-tab"));
+        });
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Listen only on loopback");
     host.setAudioSharing(false);
@@ -144,6 +151,35 @@ void checkFileTransfer()
         same("paste/empty (2)", {});
         same("paste/资料 (2)/内容.bin", data);
         require(root.exists("paste/资料/空目录"), "Preserve empty subdirectories on paste");
+        require(root.mkpath("other-tab") && root.mkpath("desktop") && root.mkpath("explorer"),
+                "Create synthetic shell targets");
+        auto foreground = paste;
+        foreground.target = FileTarget::foreground;
+        foreground.localDirectory.clear();
+        require(!controller.startFiles(foreground), "Never fall back to a later foreground view");
+        foreground.localDirectory = path("explorer");
+        require(controller.startFiles(foreground), "Paste into the selected Explorer tab");
+        foreground.localDirectory = path("other-tab");
+        finish();
+        same("explorer/资料/内容.bin", data);
+        require(!root.exists("other-tab/资料"), "Queued download keeps its original directory");
+        for (bool drop : {false, true}) {
+            const auto folder = drop ? "desktop" : "explorer";
+            visibleFolder = path(folder);
+            FileRequest direct{.operation = FileOperation::upload, .names = {path("local/资料/内容.bin")},
+                               .target = drop ? FileTarget::drop : FileTarget::foreground,
+                               .dropX = drop ? 200 : -1, .dropY = drop ? 300 : -1};
+            require(controller.startFiles(direct), "Start a direct upload");
+            finish();
+            require(hitX == direct.dropX && hitY == direct.dropY && visibleFolder == path("other-tab")
+                    && !root.exists("other-tab/内容.bin"), "Resolve once at fileOpen before switching tabs");
+            same(QString(folder) + "/内容.bin", data);
+        }
+        visibleFolder.clear();
+        require(controller.startFiles({.operation = FileOperation::upload, .names = {path("local/empty")},
+                                       .target = FileTarget::foreground}), "Request an unavailable shell target");
+        finish(false);
+        require(!root.exists("other-tab/empty"), "Reject an unavailable view without a second lookup");
         require(controller.startFiles(paste), "Allow a second paste of the same selection");
         finish();
         same("paste/资料 (3)/内容.bin", data);

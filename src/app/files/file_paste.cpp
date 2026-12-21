@@ -33,12 +33,17 @@ class FilePaste final : public QObject {
         const auto held = [](int key) { return GetAsyncKeyState(key) < 0; };
         if (!down || !held(VK_CONTROL) || held(VK_SHIFT) || held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN)
             || sequence != GetClipboardSequenceNumber()) return false;
-        const auto window = files::shellWindow();
-        if (!window) return false;
+        const auto view = files::shellView();
+        if (!view) return false;
         pressed = true;
-        QMetaObject::invokeMethod(this, [this, window, stamp = sequence] {
-            if (hook && stamp == sequence && sequence == GetClipboardSequenceNumber()
-                && window == files::shellWindow()) start(download);
+        QMetaObject::invokeMethod(this, [this, view, stamp = sequence] {
+            if (!hook || stamp != sequence || view != files::shellView()) return;
+            auto directory = files::shellDirectory(view);
+            if (!hook || stamp != sequence || sequence != GetClipboardSequenceNumber()
+                || view != files::shellView()) return;
+            auto task = download;
+            task.localDirectory = std::move(directory);
+            start(std::move(task));
         }, Qt::QueuedConnection);
         return true;
     }

@@ -14,6 +14,8 @@ class Channel {
 public:
     explicit Channel(std::string localAddress);
     ~Channel();
+    Channel(const Channel&) = delete;
+    Channel& operator=(const Channel&) = delete;
     std::uint16_t port() const;
     bool ipv6() const;
     void start(bool sender, const stream::UdpPeer& peer, std::span<const std::byte> secret, Devices devices,
@@ -25,6 +27,6 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 }

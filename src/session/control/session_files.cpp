@@ -39,22 +39,18 @@ bool Session::startFiles(FileRequest request)
         || request.names.size() > 50000 || !validDrop(request.target, request.dropX, request.dropY)
         || (request.operation != FileOperation::list && request.names.empty())) return false;
     const bool direct = request.target != FileTarget::directory || request.clipboardRevision;
-    std::uintptr_t destination = 0;
     if (direct) {
         if (!s.view.directFiles || !s.view.clipboardSession || s.view.recovery != RecoveryStage::none
             || !request.remoteDirectory.empty() || request.operation == FileOperation::list) return false;
         if (request.operation == FileOperation::download) {
             if (!request.clipboardRevision || request.clipboardRevision != s.view.clipboardRevision
                 || request.target == FileTarget::drop) return false;
-            if (request.target == FileTarget::foreground) {
-                destination = files::shellWindow();
-                if (!destination) return false;
-            }
+            if (request.target == FileTarget::foreground && request.localDirectory.empty()) return false;
         } else if (request.clipboardRevision) return false;
     } else if (request.operation != FileOperation::list && request.remoteDirectory.empty()) return false;
     const auto id = secureRandom(16);
     if (id.isEmpty()) return false;
-    s.transfer.prepare(std::move(request), id, destination);
+    s.transfer.prepare(std::move(request), id);
     const auto& task = s.transfer.request;
     QJsonObject message{{"type", "fileOpen"}, {"id", s.hexField(id)}, {"op", int(task.operation)},
                         {"limit", int(task.limitMbps)}, {"desktop", task.openDesktop},
@@ -108,7 +104,6 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
         const bool locations = operation == FileOperation::list && message.value("locations").toBool();
         FileRequest request{.operation = operation, .limitMbps = unsigned(limit), .openDesktop = desktop,
                             .includeLocations = locations};
-        std::uintptr_t destination = 0;
         if (message.contains("target")) {
             const auto target = FileTarget(message.value("target").toInt(-1));
             const auto x = message.value("x").toInt(-2), y = message.value("y").toInt(-2);
@@ -122,8 +117,9 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
             if (view.recovery != RecoveryStage::none) return reject("正在恢复远控连接。");
             if (operation == FileOperation::upload) {
                 if (target == FileTarget::directory || revision) return false;
-                destination = files::shellWindow(x, y);
-                if (!destination) return reject("请将文件粘贴或拖到被控端桌面或资源管理器目录。");
+                request.remoteDirectory = uploadDirectory ? uploadDirectory(x, y)
+                                                          : files::shellDirectory(files::shellView(x, y));
+                if (request.remoteDirectory.empty()) return reject("请将文件粘贴或拖到被控端桌面或资源管理器目录。");
                 request.target = target;
             } else {
                 if (target == FileTarget::drop || !revision) return false;
@@ -133,7 +129,7 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
                 request.clipboardRevision = revision;
             }
         }
-        transfer.prepare(std::move(request), id, destination);
+        transfer.prepare(std::move(request), id);
         transfer.uploadReceipt = operation == FileOperation::upload && message.value("receipt").toBool();
         transfer.token = secureRandom(32);
         transfer.listener.acceptConnection = [this](qintptr descriptor) {

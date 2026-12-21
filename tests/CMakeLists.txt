@@ -21,6 +21,7 @@ target_sources(kivovik_phase_one_tests
         phase_one.cpp
         audio/local_audio.cpp
         audio/audio_network.cpp
+        audio/delayed_shutdown.cpp
         audio/session_audio.cpp
         settings.cpp
         test_support.cpp

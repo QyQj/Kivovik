@@ -139,7 +139,8 @@ class Session {
 public:
     explicit Session(std::wstring profile = L"default", Playback::Submit submit = {},
                      AuthorizationPolicy policy = AuthorizationPolicy::automatic,
-                     std::optional<audio::Devices> devices = audio::Devices{});
+                     std::optional<audio::Devices> devices = audio::Devices{},
+                     std::function<std::wstring(int, int)> uploadDirectory = {});
     ~Session();
 
     const SessionStatus& status() const;

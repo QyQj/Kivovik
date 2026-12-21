@@ -1,3 +1,6 @@
+module;
+#include <QThreadPool>
+
 module kivovik.audio_transport;
 
 import :playout;
@@ -16,6 +19,18 @@ using namespace kivovik::stream;
 namespace {
 constexpr std::byte hello{1}, ready{2}, confirm{3};
 constexpr auto timeout = 1500ms;
+
+// A retiring device keeps its slot until it returns. Never queue obsolete starts
+// or occupy the global pool used for file transfers.
+QThreadPool& audioWorkers()
+{
+    static auto pool = [] {
+        auto result = std::make_unique<QThreadPool>();
+        result->setMaxThreadCount(4); // Both endpoints plus one replacement each.
+        return result;
+    }();
+    return *pool;
+}
 
 bool isFeedback(const PacketHeader& h)
 {
@@ -43,19 +58,10 @@ struct Channel::Impl {
     std::size_t head{}, queued{};
     std::optional<Playout> playout;
     std::stop_source stop;
-    std::jthread network;
     std::jthread device;
 
     explicit Impl(std::string address)
         : endpoint({std::move(address), UdpReceiveMode::EventDriven, 64 * 1024}) {}
-
-    ~Impl()
-    {
-        stop.request_stop();
-        endpoint.wake();
-        if (network.joinable()) network.join(); // Only the network thread creates the device worker.
-        if (device.joinable()) device.join();
-    }
 
     void fail(LinkState reason)
     {
@@ -230,8 +236,12 @@ struct Channel::Impl {
     }
 };
 
-Channel::Channel(std::string address) : impl_(std::make_unique<Impl>(std::move(address))) {}
-Channel::~Channel() = default;
+Channel::Channel(std::string address) : impl_(std::make_shared<Impl>(std::move(address))) {}
+Channel::~Channel()
+{
+    impl_->stop.request_stop();
+    impl_->endpoint.wake();
+}
 std::uint16_t Channel::port() const { return impl_->endpoint.localPort(); }
 bool Channel::ipv6() const { return impl_->endpoint.ipv6(); }
 LinkState Channel::state() const { return impl_->state.load(); }
@@ -260,12 +270,18 @@ void Channel::start(bool sender, const UdpPeer& peer, std::span<const std::byte>
     s.protection.emplace(sender ? keys.audioH2C : keys.audioC2H, sender ? keys.audioC2H : keys.audioH2C);
     s.quality = quality;
     s.adaptive = adaptive;
-    s.network = std::jthread([&s, sender, devices = std::move(devices)]() mutable {
+    auto run = [state = impl_, sender, devices = std::move(devices)]() mutable {
         try {
-            s.run(sender, std::move(devices));
+            state->run(sender, std::move(devices));
         } catch (const std::exception&) {
-            s.fail(LinkState::networkError);
+            state->fail(LinkState::networkError);
         }
-    });
+        // Only this worker creates the device thread. Keep every callback target
+        // alive until it exits, even after the session drops the channel.
+        state->stop.request_stop();
+        if (state->device.joinable()) state->device.join();
+    };
+    if (!audioWorkers().tryStart(std::move(run)))
+        throw std::runtime_error("Previous audio devices are still closing");
 }
 }

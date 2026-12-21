@@ -4,6 +4,7 @@ module;
 #include "shaders/packLuma.inc"
 #include "shaders/packChroma.inc"
 #include "shaders/combineChroma.inc"
+#include "shaders/combineFull.inc"
 #include <wrl/client.h>
 
 module kivovik.video;
@@ -184,13 +185,20 @@ void Chroma444Packer::Impl::pack(ID3D11Texture2D& source, const EncoderSurfaces&
 }
 
 struct Chroma444Compositor::Impl {
-    explicit Impl(ID3D11Device& device) : device(&device), shader(makeShader(device, combineChroma))
+    Impl(ID3D11Device& device, bool regional)
+        : regional(regional), device(&device),
+          shader(regional ? makeShader(device, combineChroma) : makeShader(device, combineFull))
     {
         device.GetImmediateContext(&context);
     }
 
     void prepare(int width, int height, std::span<const std::byte> maps, bool main, bool aux)
     {
+        if (!regional) {
+            if (!maps.empty() || !main || !aux) throw KeyFrameRequired("Expected a complete 4:4:4 pair");
+            return;
+        }
+        if (maps.empty() && (!main || !aux)) throw KeyFrameRequired("Incomplete 4:4:4 refresh");
         if (maps.empty() && (width != size.width || height != size.height)) {
             // One private uint4 per 2x2 cell. Never modify an RGBA texture already submitted to Qt.
             D3D11_BUFFER_DESC desc{};
@@ -226,6 +234,7 @@ struct Chroma444Compositor::Impl {
         checkChroma(device->CreateShaderResourceView(buffer.Get(), &srv, &tiles), "Read 4:4:4 tile maps");
     }
 
+    bool regional;
     DisplayResolution size;
     ComPtr<ID3D11UnorderedAccessView> history;
     ComPtr<ID3D11ShaderResourceView> tiles;
@@ -234,7 +243,8 @@ struct Chroma444Compositor::Impl {
     ComPtr<ID3D11DeviceContext> context;
 };
 
-Chroma444Compositor::Chroma444Compositor(ID3D11Device& device) : impl(std::make_unique<Impl>(device)) {}
+Chroma444Compositor::Chroma444Compositor(ID3D11Device& device, bool regional)
+    : impl(std::make_unique<Impl>(device, regional)) {}
 Chroma444Compositor::~Chroma444Compositor() = default;
 
 std::shared_ptr<void> Chroma444Compositor::combine(ID3D11Texture2D& main, UINT mainSlice, ID3D11Texture2D& aux, UINT auxSlice,

@@ -48,7 +48,39 @@ public:
         return result;
     }
 
-    std::shared_ptr<void> combine(const AVFrame* main, const AVFrame* aux, int width, int height,
+    // A legacy pair and a regional refresh have the same header. Keep the last
+    // decoded pair until the first tile map proves this stream needs history.
+    void preparePair(int width, int height, bool partial)
+    {
+        if (partial && !regional) {
+            if (!seedMain || seedSize != DisplayResolution{width, height})
+                throw KeyFrameRequired("Missing complete 4:4:4 desktop");
+            compositor.emplace(*device.Get(), true);
+            compose(seedMain.get(), seedAux.get(), width, height, {});
+            regional = true;
+        }
+        // Release both decoder pool slots before submitting the next picture.
+        seedMain.reset();
+        seedAux.reset();
+    }
+
+    std::shared_ptr<void> combine(Frame main, Frame aux, int width, int height, std::span<const std::byte> maps)
+    {
+        auto image = compose(main.get(), aux.get(), width, height, maps);
+        if (!regional) {
+            seedMain = std::move(main);
+            seedAux = std::move(aux);
+            seedSize = {width, height};
+        }
+        return image;
+    }
+
+private:
+    Frame seedMain, seedAux;
+    DisplayResolution seedSize;
+    bool regional = false;
+
+    std::shared_ptr<void> compose(const AVFrame* main, const AVFrame* aux, int width, int height,
                                   std::span<const std::byte> maps)
     {
         const auto first = surfaceOf(main ? *main : *aux, chroma444Dimension(width), chroma444Dimension(height));
@@ -56,12 +88,11 @@ public:
         constexpr UINT required = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
         if ((first.desc.BindFlags & required) != required || (second.desc.BindFlags & required) != required)
             throw std::runtime_error("Paired 4:4:4 requires shader-readable NV12 hardware decoder surfaces");
-        if (!compositor) compositor.emplace(*device.Get());
+        if (!compositor) compositor.emplace(*device.Get(), false);
         return compositor->combine(*first.texture.Get(), first.slice, *second.texture.Get(), second.slice, width, height,
             maps, main != nullptr, aux != nullptr);
     }
 
-private:
     ComPtr<ID3D11Device> device;
     std::optional<Chroma444Compositor> compositor;
 };
