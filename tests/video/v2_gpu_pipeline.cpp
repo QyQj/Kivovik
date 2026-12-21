@@ -19,6 +19,18 @@ void requireGpu(bool success, std::string_view message)
     if (!success) throw std::runtime_error(std::string(message));
 }
 
+void checkBusyReadback()
+{
+    unsigned busy = 0;
+    const auto recovered = mapReadback([&] { return busy ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING; }, busy);
+    requireGpu(recovered == S_OK && busy == 1, "Retry a transiently busy staging resource");
+    busy = 0;
+    const auto failure = mapReadback([] { return DXGI_ERROR_DEVICE_REMOVED; }, busy);
+    requireGpu(failure == DXGI_ERROR_DEVICE_REMOVED && !busy, "Never retry or hide device removal");
+    const auto pending = mapReadback([] { return DXGI_ERROR_WAS_STILL_DRAWING; }, busy);
+    requireGpu(pending == DXGI_ERROR_WAS_STILL_DRAWING && busy, "Stop waiting for a persistently busy mask");
+}
+
 class OffscreenPreprocess {
 public:
     OffscreenPreprocess(CaptureGpu& gpu, GpuNv12Fused& shader, DisplayResolution size)
@@ -54,7 +66,8 @@ public:
         gpu_.wait(fence);
         readback_.readNv12(gpu_, static_cast<unsigned>(epoch & 1), nv12);
         std::chrono::steady_clock::duration lockWait{};
-        dirtyCount = readback_.readDirty(gpu_, static_cast<unsigned>(epoch & 1), dirty, lockWait);
+        unsigned busy = 0;
+        dirtyCount = readback_.readDirty(gpu_, static_cast<unsigned>(epoch & 1), dirty, lockWait, busy).value();
     }
 
     unsigned y(int x, int y) const { return std::to_integer<unsigned>(nv12[y * size_.width + x]); }
@@ -215,6 +228,7 @@ void time1440p(CaptureGpu& gpu, GpuNv12Fused& shader)
 extern "C" void checkV2GpuPreprocess()
 {
     try {
+        checkBusyReadback();
         CaptureGpu gpu;
         GpuNv12Fused shader(gpu);
         checkColorAndCursor(gpu, shader);

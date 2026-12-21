@@ -56,6 +56,11 @@ struct PresentationTiming {
     int pacingSkipped = 0;
     int pacingBacklogMs = 0;
     int presentationWaitMs = 0;
+    int compressedWaitMs = 0;
+    int readyWaitMs = 0;
+    int queuedFrames = 0;
+    std::uint32_t encodeUs = 0;
+    std::uint32_t decodeUs = 0;
     std::string error;
 
     int confirmedSourceGapMs() const;
@@ -64,6 +69,17 @@ struct PresentationTiming {
 };
 
 std::wstring streamLogDirectory();
+
+struct VideoDeviceInfo {
+    int index;
+    std::uint64_t luid;
+    std::string vendor;
+    std::wstring name;
+    std::wstring backend;
+    VideoSettings settings;
+
+    void record(const std::string& traceId, bool encoder, std::string_view stage, std::string_view error = {}) const;
+};
 
 enum class ClipboardFormat : std::uint8_t { text = 1, png = 2, files = 3 };
 
@@ -223,7 +239,7 @@ struct ControllerProgress {
 class SessionService {
 public:
     using Command = std::function<void(Session&)>;
-    using FrameSource = std::function<std::optional<EncodedVideoFrame>(VideoSettings)>;
+    using FrameSource = std::function<std::optional<EncodedVideoFrame>(VideoSettings, bool forceKeyFrame)>;
 
     explicit SessionService(std::wstring profile = L"default", Playback::Submit submit = {}, FrameSource source = {},
                             VideoCapabilities sourceCapabilities = {});

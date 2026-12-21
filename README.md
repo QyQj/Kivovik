@@ -169,6 +169,22 @@ Get-Content .\build\qml-tests.txt -Tail 2
 
 可在支持硬件编解码的 Windows 桌面运行 `.\build\kivovik_phase_one_tests.exe --hardware-desktop --444 --dxgi`，检查 H.264 的 4:4:4 色彩重建、双子帧回环传输、关键帧恢复和 WGC/DXGI 切换。追加 `--hevc` 或 `--av1` 可测对应格式。HEVC 还检查 GPU 上的全色度转换和码流格式。只有两端均通过能力检测才会实测原生硬件路径。测试还检查原生硬编在运行中从 6 Mbps 切换到 4 Mbps、静屏刷新，以及从 640×360 降到 480×270 再恢复时的解码结果。双子帧测试通过持续运动和静屏触发自动缩放。三种编码还会在 2560×1440、90 FPS 设置下检查静止文字旁的彩条变化、延迟补色、纯色度更新和刷新。
 
+### 单机双显卡视频测试
+
+开启 `BUILD_TESTING` 后构建 `kivovik_video_test`。在有 Qt 和 FFmpeg 运行库的目录双击 `Kivovik.VideoTest.exe`，分别选择编码显卡、解码显卡、格式、分辨率、帧率和码率，点击「开始回环测试」。发送端生成离屏画面，接收端在独立进程显示实际解码纹理。控制和视频连接仅限 `127.0.0.1`，默认控制端口为 49761，可用 `--port` 更改。
+
+```powershell
+cmake --build build --target kivovik_video_test
+.\build\Kivovik.VideoTest.exe --loopback --encoder intel --decoder nvidia --codec h264
+.\build\Kivovik.VideoTest.exe --loopback --encoder nvidia --decoder intel --codec hevc --444 --size 1920x1080 --fps 60 --mbps 16
+```
+
+- 显卡参数接受 `intel`、`nvidia`、`amd` 或界面中的编号。显卡列表只保留支持渲染的硬件适配器，排除间接显示设备，不要求显卡连接显示器。同品牌有多张卡时，厂商名选第一张。格式支持 `h264`、`hevc`、`av1`，默认 4:2:0。`--444` 测试双子帧 4:4:4。只有实收硬编帧、指定显卡产出硬解纹理且窗口换帧后，才会显示「硬编与硬解已确认」。
+- 画面循环展示移动图形、色条、细线、文字和场景切换。每 12 秒按目标帧率模拟约 2 秒静屏，此时帧率和码率下降属预期。测试不采集桌面，也不验证物理网络延迟。诊断日志在程序目录 `logs/video-test/`。
+- 通过相同的 `session` 对照 `host.jsonl` 和 `controller.jsonl` 中的 `video_device`。`selected` 记录所选显卡和参数，`active` 表示发送端已产出硬编帧或接收端已核对硬解纹理。两端分别记录显卡名、LUID、后端、格式和错误。若回读变化位图时 GPU 忙，`host-udp.jsonl` 中的 `dirty_map_busy` 会记录帧号、忙碌次数、是否按整帧变化处理及回读耗时（微秒）。
+- 需要限时测试时加 `--seconds 30`，从首次换帧开始计时。用 PowerShell 的 `Start-Process -Wait -PassThru` 获取退出码，正常完成为 0，设备不存在、软件回退或超时为非零。使用 `-RedirectStandardOutput` 和 `-RedirectStandardError` 可分别保存结果和错误。
+- 分开启动时，先运行 `Kivovik.VideoTest.exe --host --gpu intel`，再运行 `Kivovik.VideoTest.exe --client --gpu nvidia`，核对两个窗口显示的配对码并分别确认。两端使用相同的视频参数。关闭接收端即可结束测试。
+
 [提交问题](https://github.com/QyQj/Kivovik/issues)时，请附上复现步骤、两端 Windows 版本、显卡型号以及实际编解码方式。可从「控制中心 → 工具 → 打开诊断日志」提取相关时段。请先移除设备名、地址和个人路径，不要上传配对码或身份配置文件。
 
 ## 许可证

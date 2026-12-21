@@ -16,7 +16,9 @@ import std;
 namespace kivovik {
 export QString streamLogFolder()
 {
-    return QCoreApplication::applicationDirPath() + QStringLiteral("/logs");
+    const auto root = QCoreApplication::applicationDirPath() + QStringLiteral("/logs");
+    return QCoreApplication::applicationName() == QStringLiteral("Kivovik.VideoTest")
+        ? root + QStringLiteral("/video-test") : root;
 }
 
 namespace {

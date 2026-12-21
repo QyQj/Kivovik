@@ -68,7 +68,7 @@ public:
             startingStream |= encoderParametersChanged(sourceSettings, settings);
             sourceSettings = settings;
             settings.bitrate = rate.bitrate;
-            frame = source(settings);
+            frame = source(settings, recovery.has_value());
             if (frame && !frame->bytes.empty()) {
                 const auto format = std::tuple{frame->width, frame->height, frame->encoder};
                 startingStream |= sourceFormat != format;

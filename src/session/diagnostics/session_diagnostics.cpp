@@ -14,6 +14,21 @@ import std;
 
 namespace kivovik {
 
+void VideoDeviceInfo::record(const std::string& traceId, bool encoder, std::string_view stage, std::string_view error) const
+{
+    if (traceId.empty()) return;
+    const auto format = settings.codec == VideoCodec::h264 ? "H.264" : settings.codec == VideoCodec::hevc ? "HEVC" : "AV1";
+    QJsonObject event{{"event", "video_device"}, {"role", encoder ? "encoder" : "decoder"},
+        {"stage", QString::fromLatin1(stage)}, {"adapterIndex", index}, {"adapterLuid", QString::number(luid)},
+        {"vendor", QString::fromStdString(vendor)}, {"adapterName", QString::fromStdWString(name)},
+        {"backend", QString::fromStdWString(backend)}, {"codecName", format},
+        {"width", settings.display.width}, {"height", settings.display.height},
+        {"chroma444", settings.chroma444}, {"nativeHevc444", settings.nativeHevc444},
+        {"fpsLimit", settings.frameRate}, {"bitrateLimit", qint64(settings.bitrate)}};
+    if (!error.empty()) event.insert("error", QString::fromUtf8(error));
+    recordStreamEvent(encoder, traceId, std::move(event));
+}
+
 void session_detail::Context::startTrace(const QUuid& id)
 {
     view.traceId = id.toString(QUuid::WithoutBraces).toStdString();
@@ -172,6 +187,11 @@ void Session::reportPresentation(const PresentationTiming& timing, std::string_v
     if (!timing.error.empty()) event.insert("error", QString::fromStdString(timing.error));
     event.insert("pacingBacklogMs", timing.pacingBacklogMs);
     event.insert("presentationWaitMs", timing.presentationWaitMs);
+    event.insert("compressedWaitMs", timing.compressedWaitMs);
+    event.insert("readyWaitMs", timing.readyWaitMs);
+    event.insert("queuedFrames", timing.queuedFrames);
+    event.insert("encodeUs", qint64(timing.encodeUs));
+    event.insert("decodeUs", qint64(timing.decodeUs));
     if (timing.pacingSkipped) event.insert("pacingSkipped", timing.pacingSkipped);
     if (timing.skippedOutputFrames) event.insert("skippedOutputFrames", timing.skippedOutputFrames);
     if (frame.host) {

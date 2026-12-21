@@ -49,6 +49,7 @@ export class PresentationQueue {
     }
 
 public:
+    int size() const { return static_cast<int>(frames.size()); }
     bool empty() const { return frames.empty(); }
     // Even at 144 fps this covers a 120 ms burst. Keep GPU surfaces out of the queue.
     bool full() const { return frames.size() >= 20; }
@@ -113,12 +114,14 @@ public:
     {
         if (submitted == Time{}) return now;
         const auto period = interval(fps, sourceGapMs);
-        const bool behind = (received != Time{} && now - received > catchUp)
-            || (!frames.empty() && backlog(now) + spacing(front()) > catchUp);
+        const auto age = received == Time{} ? Duration{} : now - received;
+        const auto delay = frames.empty() ? age : std::max(age, backlog(now) + spacing(front()));
         // Keep a small lead for the scene graph. When behind, use spare display refreshes.
         const auto lead = std::min<Duration>(period / 5, std::chrono::milliseconds(2));
         auto due = std::min(target + period - lead, submitted + period);
-        if (behind) due = submitted + period / 2;
+        // A long GUI pause can leave several complete frames waiting behind this one.
+        if (frames.size() >= 2 && delay > thin) due = submitted + period / 4;
+        else if (delay > catchUp) due = submitted + period / 2;
         else if (!frames.empty()) due = std::min(due, submitted + period * 3 / 4);
         return due;
     }

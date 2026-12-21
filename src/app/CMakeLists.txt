@@ -13,15 +13,28 @@ target_sources(kivovik_core
         input/keyboard_route.cpp
 )
 
+qt_add_library(kivovik_display STATIC)
+target_sources(kivovik_display
+    PUBLIC FILE_SET CXX_MODULES FILES
+        display/desktop_images.ixx
+        display/desktop_presentation.ixx
+    PRIVATE FILE_SET display_partitions TYPE CXX_MODULES FILES
+        display/video_worker.cpp
+    PRIVATE
+        display/desktop_image_provider.cpp
+        display/desktop_images.cpp
+        display/desktop_presentation.cpp
+)
+set_property(TARGET kivovik_display PROPERTY CXX_SCAN_FOR_MODULES ON)
+target_link_libraries(kivovik_display PUBLIC kivovik_core Qt6::Quick PRIVATE d3d11)
+target_link_libraries(Kivovik PRIVATE kivovik_display)
+
 target_sources(Kivovik
     PRIVATE FILE_SET CXX_MODULES FILES
         app.ixx
         clipboard_sync.ixx
         files/file_paste.cpp
         files/file_pane_data.ixx
-        display/desktop_images.ixx
-        display/desktop_presentation.ixx
-        display/video_worker.cpp
         files/file_window_device.ixx
         files/shell_drop.ixx
         input/remote_input.ixx
@@ -33,9 +46,6 @@ target_sources(Kivovik
         app_bridge.cpp
         clipboard_sync.cpp
         system_tray.cpp
-        display/desktop_image_provider.cpp
-        display/desktop_images.cpp
-        display/desktop_presentation.cpp
         files/file_panel.cpp
         files/file_window_device.cpp
         files/shell_drop.cpp

@@ -54,6 +54,8 @@ public:
         winrt::check_hresult(dxgi->GetAdapter(adapter.put()));
         DXGI_ADAPTER_DESC description{};
         winrt::check_hresult(adapter->GetDesc(&description));
+        if (options.offscreenAdapterLuid && *options.offscreenAdapterLuid != std::bit_cast<std::uint64_t>(description.AdapterLuid))
+            throw std::runtime_error("D3D11 encoder device does not match the selected adapter");
         config_.adapterVendorId = description.VendorId;
         config_.nativeD3d11Device = &gpu.device();
     }
@@ -308,12 +310,18 @@ private:
             const auto fenceStart = Clock::now();
             gpu_.wait(frame.fence);
             timing.fenceWait = Clock::now() - fenceStart;
-            const bool allDirty = frame.fullFrameDirty || (!frame.dirtyMeasured && !frame.roiBypassed);
+            bool allDirty = frame.fullFrameDirty || (!frame.dirtyMeasured && !frame.roiBypassed);
             dirtyWords_.clear();
             if (allDirty) dirtyCount = blockCount;
             else if (frame.dirtyMeasured) {
                 const auto readStart = Clock::now();
-                dirtyCount = frame.readback->readDirty(gpu_, frame.dirtyIndex, dirtyWords_, timing.readLock, config_.regionalChroma);
+                const auto measured = frame.readback->readDirty(gpu_, frame.dirtyIndex, dirtyWords_, timing.readLock,
+                    timing.dirtyMapBusy, config_.regionalChroma);
+                // The texture is valid even if the optional change mask is still busy.
+                // Never interpret a missing mask as a static screen or reuse stale ROI.
+                timing.dirtyMapSkipped = !measured;
+                allDirty = timing.dirtyMapSkipped;
+                dirtyCount = measured.value_or(blockCount);
                 timing.dirtyRead = Clock::now() - readStart - timing.readLock;
             }
             if (enableRoi_) {
@@ -467,13 +475,13 @@ private:
         } else if (!newEncoder) ++stillFrames_;
         if (!guardApplied && result.qpReported && result.avgQp <= 28) ++lowQpFrames_;
         else if (guardApplied || (result.qpReported && result.avgQp > 28)) lowQpFrames_ = 0;
-        if (!reuseSurface) observeDrsFrame(frame, dirtyCount, blockCount,
+        if (!reuseSurface && !timing.dirtyMapSkipped) observeDrsFrame(frame, dirtyCount, blockCount,
             result.appliedBitrateBps ? result.appliedBitrateBps
                 : (params.targetBitrateBps ? params.targetBitrateBps : config_.bitrateBps), result);
         lastEncoded_ = frame;
         const bool recovered = !result.isKeyFrame && params.refMode == ReferenceMode::RecoverFromLtr;
         const auto token = encoder_.caps().maxLtrFrames >= 2 ? ltr_.record(result, recovered, params.ltrSlot) : 0;
-        frames_.push({std::move(slab), frame.sourceSize, frame.size, result, frame.fullFrameDirty && !reuseSurface,
+        frames_.push({std::move(slab), frame.sourceSize, frame.size, result, (frame.fullFrameDirty || timing.dirtyMapSkipped) && !reuseSurface,
             dirtyCount, newEncoder, recovered, token, ticket ? std::optional(ticket->budget) : std::nullopt,
             frame.drsAtLowestTier, sourceGapMs, encoderFrameRate_, blockCount, timing});
         if (outputReady_) outputReady_();

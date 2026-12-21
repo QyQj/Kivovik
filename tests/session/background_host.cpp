@@ -32,7 +32,7 @@ void checkBackgroundHost()
     SessionService host(L"background-host", [&](InputEvent event) {
         if (event.kind == InputKind::absoluteMove) ++moves;
         return true;
-    }, [&](VideoSettings settings) {
+    }, [&](VideoSettings settings, bool) {
         int unseen = -1;
         firstLocalCursor.compare_exchange_strong(unseen, int(settings.localCursor));
         if (delayCapture.exchange(false)) std::this_thread::sleep_for(1050ms);

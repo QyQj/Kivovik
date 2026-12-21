@@ -48,3 +48,5 @@ target_sources(kivovik_phase_one_tests
         video/regional_chroma.cpp
         video/video_codecs.cpp
 )
+
+add_subdirectory(video_lab)

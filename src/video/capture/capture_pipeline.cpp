@@ -2,6 +2,7 @@ module;
 #include <windows.h>
 #include <avrt.h>
 #include <d3d11_4.h>
+#include <dxgi1_4.h>
 #include <winrt/base.h>
 
 module kivovik.video;
@@ -20,11 +21,25 @@ import :preprocess_readback;
 namespace kivovik {
 using namespace std::chrono_literals;
 
+static DuplicationTarget captureTargetFor(const CapturePipelineOptions& options, HMONITOR monitor)
+{
+    if (!options.offscreenAdapterLuid)
+        return options.desktopSource == CaptureBackend::dxgi ? duplicationTarget(monitor) : DuplicationTarget{};
+    if (options.desktopSource)
+        throw std::invalid_argument("Cannot override the adapter for a desktop source");
+    winrt::com_ptr<IDXGIFactory4> factory;
+    winrt::check_hresult(CreateDXGIFactory1(__uuidof(IDXGIFactory4), factory.put_void()));
+    DuplicationTarget target;
+    winrt::check_hresult(factory->EnumAdapterByLuid(std::bit_cast<LUID>(*options.offscreenAdapterLuid),
+        __uuidof(IDXGIAdapter1), target.adapter.put_void()));
+    return target;
+}
+
 struct CapturePipeline::Impl {
     explicit Impl(CapturePipelineOptions options)
         : options_(std::move(options)),
           monitor_(options_.desktopSource ? MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) : nullptr),
-          target_(options_.desktopSource == CaptureBackend::dxgi ? duplicationTarget(monitor_) : DuplicationTarget{}),
+          target_(captureTargetFor(options_, monitor_)),
           gpu_(target_.adapter.get()), shader_(gpu_, fullChroma(), options_.encoder.regionalChroma),
           wake_(std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr))),
           encode_(gpu_, options_, wake_->get())
@@ -39,11 +54,11 @@ struct CapturePipeline::Impl {
             throw std::runtime_error("DXGI duplication is unavailable for the primary display");
         encodeThread_ = std::jthread([this](std::stop_token stop) {
             const std::stop_callback notify(stop, [this] { encode_.stop(); });
-            runStage([&] { encode_.run(); });
+            runStage("encode", [&] { encode_.run(); });
         });
         captureThread_ = std::jthread([this](std::stop_token stop) {
             const std::stop_callback notify(stop, [this] { SetEvent(wake_->get()); });
-            runStage([&] { capture(stop); });
+            runStage("capture/preprocess", [&] { capture(stop); });
         });
     }
 
@@ -98,13 +113,13 @@ private:
     };
 
     template<class Run>
-    void runStage(Run run)
+    void runStage(std::string_view stage, Run run)
     {
         try {
             run();
         } catch (const winrt::hresult_error& error) {
             encode_.fail(std::make_exception_ptr(std::runtime_error(
-                std::format("D3D11 capture pipeline HRESULT 0x{:08x}", static_cast<std::uint32_t>(error.code().value)))));
+                std::format("D3D11 {} HRESULT 0x{:08x}", stage, static_cast<std::uint32_t>(error.code().value)))));
             requestCaptureStop();
         } catch (...) {
             encode_.fail(std::current_exception());

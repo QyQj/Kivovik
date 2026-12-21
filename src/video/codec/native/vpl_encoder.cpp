@@ -1,6 +1,7 @@
 module;
 #include <windows.h>
 #include <d3d11.h>
+#include <malloc.h>
 #include <wrl/client.h>
 #include <vpl/mfxvideo.h>
 #include <vpl/mfxmemory.h>
@@ -16,6 +17,16 @@ import std;
 namespace kivovik {
 namespace {
 using Microsoft::WRL::ComPtr;
+
+constexpr std::size_t bitstreamCapacity(mfxU16 bufferKB, mfxU16 multiplier)
+{
+    const auto bytes = std::size_t{bufferKB} * std::max<mfxU16>(multiplier, 1) * 1024;
+    return std::max(maxDesktopFrameBytes, bytes);
+}
+
+static_assert(bitstreamCapacity(0, 0) == maxDesktopFrameBytes);
+static_assert(bitstreamCapacity(2504, 2) == 5'128'192);
+static_assert(bitstreamCapacity(8192, 0) == 8 * 1024 * 1024);
 
 class VplEncoder final : public VideoEncoderBackend {
 public:
@@ -55,8 +66,8 @@ public:
         if (force) ctrl.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
         auto& stream = bitstream_;
         stream = {};
-        stream.Data = output_.data();
-        stream.MaxLength = static_cast<mfxU32>(output_.size());
+        stream.Data = output_.get();
+        stream.MaxLength = outputCapacity_;
         mfxSyncPoint done = nullptr;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         for (;;) {
@@ -65,14 +76,20 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
+            if (status == MFX_ERR_NOT_ENOUGH_BUFFER)
+                throw std::runtime_error(std::format("oneVPL bitstream buffer too small (-5): {} bytes at {} bps",
+                    outputCapacity_, actualBps_));
             if (!done || status < 0) checkVpl(status, "submit low-delay picture");
             if (!done) throw std::runtime_error("oneVPL did not return a sync point");
             break;
         }
         checkVpl(MFXVideoCORE_SyncOperation(session_.get(), done, 1000), "complete picture");
-        if (!stream.DataLength || stream.DataLength > destination.size() || stream.DataOffset > output_.size()
-            || stream.DataLength > output_.size() - stream.DataOffset)
+        if (!stream.DataLength || stream.DataOffset > outputCapacity_
+            || stream.DataLength > outputCapacity_ - stream.DataOffset)
             throw std::runtime_error("Invalid oneVPL access unit");
+        if (stream.DataLength > destination.size())
+            throw std::runtime_error(std::format("oneVPL picture exceeds transport capacity: {} > {} bytes",
+                stream.DataLength, destination.size()));
         ++sequence_;
         std::memcpy(destination.data(), stream.Data + stream.DataOffset, stream.DataLength);
         const bool key = independentPicture(config_.codec, destination.first(stream.DataLength));
@@ -152,6 +169,17 @@ private:
             throw std::runtime_error("Incompatible Intel low-delay configuration");
         actualBps_ = actual.mfx.TargetKbps * 1000u * std::max<mfxU16>(actual.mfx.BRCParamMultiplier, 1);
         if (!actualBps_) throw std::runtime_error("Intel did not report a target bitrate");
+
+        // Reset can raise the required bitstream capacity even for small P pictures.
+        const auto bytes = bitstreamCapacity(actual.mfx.BufferSizeInKB, actual.mfx.BRCParamMultiplier);
+        if (bytes > std::numeric_limits<mfxU32>::max())
+            throw std::runtime_error("Intel bitstream capacity exceeds mfxBitstream::MaxLength");
+        if (bytes > outputCapacity_) {
+            auto* data = static_cast<mfxU8*>(_aligned_malloc(bytes, 32));
+            if (!data) throw std::bad_alloc();
+            output_.reset(data);
+            outputCapacity_ = static_cast<mfxU32>(bytes);
+        }
     }
 
     static mfxU16 rateUnits(unsigned bps)
@@ -238,7 +266,8 @@ private:
     unsigned actualBps_ = 0;
     // The session slab and the second subframe have arbitrary offsets. oneVPL
     // requires 32-byte alignment and owns this output until synchronization.
-    alignas(32) std::array<mfxU8, maxDesktopFrameBytes> output_;
+    std::unique_ptr<mfxU8, decltype(&_aligned_free)> output_{nullptr, &_aligned_free};
+    mfxU32 outputCapacity_ = 0;
     mfxBitstream bitstream_{};
 };
 }

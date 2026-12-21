@@ -231,6 +231,8 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
             log->add("preprocess", number, us(t->submitLock), us(t->submit), us(t->fenceWait),
                 us(t->readLock), us(t->dirtyRead), us(t->roiBuild),
                 t->compared, t->bypassed, t->probe, t->roiBuilt);
+            if (t->dirtyMapBusy)
+                log->add("dirty_map_busy", number, t->dirtyMapBusy, t->dirtyMapSkipped, us(t->dirtyRead));
             const auto& g = t->gpu;
             if (!t->reused)
                 log->add("gpu", number, g.input, g.splitFence, us(g.acquire), g.timeouts,

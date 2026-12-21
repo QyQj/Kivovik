@@ -219,6 +219,8 @@ struct PipelineFrameTiming {
     bool reused = false;
     Time::duration submitLock{}, submit{}, fenceWait{}, readLock{}, dirtyRead{}, roiBuild{};
     bool compared = false, bypassed = false, probe = false, roiBuilt = false;
+    unsigned dirtyMapBusy = 0;
+    bool dirtyMapSkipped = false;
     GpuFrameTiming gpu;
 };
 
@@ -434,6 +436,8 @@ struct CapturePipelineOptions {
     EncoderConfig encoder;
     // Empty selects the injectable offscreen source.
     std::optional<CaptureBackend> desktopSource;
+    // Only offscreen sources may override the default DXGI adapter.
+    std::optional<std::uint64_t> offscreenAdapterLuid;
     bool localCursor = true;
     bool allowDynamicResolution = false;
     bool enableDirtyTracking = true;

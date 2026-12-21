@@ -104,7 +104,12 @@ void checkPresentationQueue()
     queue.committed(start, 60, 0);
     require(queue.deadline(start + 1ms, 60, 0, start) < start + 12ms,
         "Use spare refreshes while two more pictures are queued");
+    const auto delayed = queue.deadline(start + 1ms, 60, 0, start - 114ms);
+    require(queue.size() == 2 && delayed > start + 1ms && delayed <= start + 5ms,
+        "After a 114 ms GUI pause, catch up within a quarter period while preserving reference order");
     take(start + 16ms, 0, 2);
+    require(queue.deadline(start + 1ms, 60, 0, start - 114ms) > start + 8ms,
+        "Leave the last pair at the normal catch-up pace");
     take(start + 32ms, 0, 3);
     require(queue.empty(), "A three-frame arrival burst loses no pictures");
     for (int id = 4; id <= 9; ++id) append(id);

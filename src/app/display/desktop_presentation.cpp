@@ -410,7 +410,9 @@ void DesktopPresentation::Impl::pumpPresentation()
         const auto due = presentationQueue.deadline(now, queuedPresent->fps,
             timing.host ? timing.host->sourceGapMs : 0, timing.receivedAt);
         if (remoteDisplay && remoteDisplay->isExposed() && due > now) {
-            presentationTimer.start(std::chrono::ceil<std::chrono::milliseconds>(due - now));
+            const auto wait = std::chrono::ceil<std::chrono::milliseconds>(due - now);
+            if (!presentationTimer.isActive() || presentationTimer.remainingTime() > wait.count())
+                presentationTimer.start(wait);
         } else {
             presentationTimer.stop();
             auto next = std::move(*queuedPresent);
@@ -438,12 +440,15 @@ void DesktopPresentation::Impl::startDecode()
     }
     if (presentationQueue.empty()) return;
     const auto backlog = presentationQueue.backlog(VideoClock::now());
+    const int queued = presentationQueue.size();
     auto reference = presentationQueue.takeReference(backlog);
     auto frame = presentationQueue.pop();
     const bool unavailable = frame.bytes.empty();
     PresentationTiming timing{.frame = frame.timing, .bytes = static_cast<int>(frame.bytes.size()),
         .width = frame.width, .height = frame.height, .keyFrame = frame.keyFrame,
         .hardwareEncode = frame.encoder == VideoEncoder::hardware, .encodeMs = static_cast<int>(frame.encodeTimeUs / 1000)};
+    timing.queuedFrames = queued;
+    timing.encodeUs = frame.encodeTimeUs;
     timing.pacingSkipped = reference ? 1 : 0;
     timing.pacingBacklogMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(backlog).count());
     waitingForKeyFrame = unavailable;
@@ -452,7 +457,8 @@ void DesktopPresentation::Impl::startDecode()
     const auto dispatched = VideoClock::now();
     timing.receiverQueueMs = streamElapsedMs(frame.timing.receivedAt, frame.timing.dequeuedAt);
     timing.guiPickupMs = streamElapsedMs(frame.timing.dequeuedAt, frame.timing.queuedForPresentationAt);
-    timing.presentationWaitMs = streamElapsedMs(frame.timing.queuedForPresentationAt, dispatched);
+    timing.compressedWaitMs = streamElapsedMs(frame.timing.queuedForPresentationAt, dispatched);
+    timing.presentationWaitMs = timing.compressedWaitMs;
     QMetaObject::invokeMethod(videoWorker, [this, epoch = videoEpoch, frame = std::move(frame), timing, dispatched,
                                             device = displayDevice, reference = std::move(reference)]() mutable {
         session.controllerProgress().decodingFrame.store(timing.frame.number, std::memory_order_relaxed);
@@ -524,7 +530,9 @@ void DesktopPresentation::Impl::startDecode()
 void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoClock::time_point now)
 {
     auto& timing = next.timing;
-    timing.presentationWaitMs += streamElapsedMs(next.readyAt, now);
+    timing.readyWaitMs = streamElapsedMs(next.readyAt, now);
+    timing.presentationWaitMs += timing.readyWaitMs;
+    timing.decodeUs = next.image.decodeTimeUs;
     presentationQueue.committed(now, next.fps, timing.frame.host ? timing.frame.host->sourceGapMs : 0);
     timing.hardwareDecode = next.image.hardwareDecoded;
     timing.outputGapMs = streamElapsedMs(lastDesktopFrame, now);

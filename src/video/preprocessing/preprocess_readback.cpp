@@ -8,6 +8,21 @@ import :capture_gpu;
 import :surface_pool;
 
 namespace kivovik {
+// Each attempt owns the immediate context only for Map, never across a retry.
+template<class TryMap>
+HRESULT mapReadback(TryMap tryMap, unsigned& busy)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+    for (;;) {
+        const auto status = tryMap();
+        if (status != DXGI_ERROR_WAS_STILL_DRAWING) return status;
+        ++busy;
+        if (busy > 1 && std::chrono::steady_clock::now() >= deadline) return status;
+        if (busy <= 8) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 class PreprocessReadback {
     using Clock = std::chrono::steady_clock;
 public:
@@ -42,12 +57,15 @@ public:
         gpu.context().CopyResource(slot.dirtyStaging.get(), slot.accum.get());
     }
 
-    std::size_t readDirty(CaptureGpu& gpu, unsigned idx, std::vector<std::uint32_t>& words,
-        Clock::duration& lockWait, bool regional = false)
+    std::optional<std::size_t> readDirty(CaptureGpu& gpu, unsigned idx, std::vector<std::uint32_t>& words,
+        Clock::duration& lockWait, unsigned& busy, bool regional = false)
     {
         words.resize(regional ? 2 * words_ : words_);
-        copyRows(gpu, *slots_[idx].dirtyStaging.get(), std::as_writable_bytes(std::span(words)),
-            words.size() * sizeof(std::uint32_t), 1, &lockWait);
+        if (!copyRows(gpu, *slots_[idx].dirtyStaging.get(), std::as_writable_bytes(std::span(words)),
+                words.size() * sizeof(std::uint32_t), 1, busy, &lockWait)) {
+            words.clear();
+            return std::nullopt;
+        }
         if (regional) {
             std::size_t count = 0;
             for (unsigned i = 0; i < words_; ++i) count += std::popcount(words[i] | words[words_ + i]);
@@ -80,7 +98,9 @@ public:
     {
         const auto rows = size_.height * 3 / 2;
         pixels.resize(static_cast<std::size_t>(size_.width) * rows);
-        copyRows(gpu, *slots_[idx].nv12Staging.get(), pixels, size_.width, rows);
+        unsigned busy = 0;
+        if (!copyRows(gpu, *slots_[idx].nv12Staging.get(), pixels, size_.width, rows, busy))
+            throw std::runtime_error("D3D11 Map NV12 readback timed out (0x887a000a)");
     }
 
 private:
@@ -91,26 +111,30 @@ private:
         winrt::com_ptr<ID3D11Texture2D> nv12Staging;
     };
 
-    static void copyRows(CaptureGpu& gpu, ID3D11Resource& staging, std::span<std::byte> dst,
-        std::size_t rowBytes, int rows, Clock::duration* lockWait = nullptr)
+    static bool copyRows(CaptureGpu& gpu, ID3D11Resource& staging, std::span<std::byte> dst,
+        std::size_t rowBytes, int rows, unsigned& busy, Clock::duration* lockWait = nullptr)
     {
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        auto lockStart = Clock::now();
-        {
+        const auto status = mapReadback([&] {
+            const auto lockStart = Clock::now();
             std::scoped_lock lock(gpu);
-            if (lockWait) *lockWait = Clock::now() - lockStart;
-            // The owner has waited for the fence. A driver anomaly must never block this lock.
-            winrt::check_hresult(gpu.context().Map(&staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped));
-        }
+            if (lockWait) *lockWait += Clock::now() - lockStart;
+            return gpu.context().Map(&staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        }, busy);
+        if (status == DXGI_ERROR_WAS_STILL_DRAWING) return false;
+        if (FAILED(status))
+            throw std::runtime_error(std::format("D3D11 Map {} readback HRESULT 0x{:08x}",
+                rows == 1 ? "dirty bitmap" : "NV12", static_cast<unsigned>(status)));
         // This staging slot stays private to the reader until Unmap. The large CPU copy
         // can run while the capture thread submits commands to other resources.
         const auto* from = static_cast<const std::byte*>(mapped.pData);
         for (int row = 0; row < rows; ++row)
             std::memcpy(dst.data() + row * rowBytes, from + row * mapped.RowPitch, rowBytes);
-        lockStart = Clock::now();
+        const auto lockStart = Clock::now();
         std::scoped_lock lock(gpu);
         if (lockWait) *lockWait += Clock::now() - lockStart;
         gpu.context().Unmap(&staging, 0);
+        return true;
     }
 
     DisplayResolution size_;
