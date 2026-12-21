@@ -177,7 +177,7 @@ public:
         const auto qp = qpTracker_.quantizers(bytes);
         return EncodeFrameResult{.payloadBytes = bytes.size(), .isKeyFrame = isIdr,
             .avgQp = qp ? qp->average : std::uint8_t{}, .maxQp = qp ? qp->maximum : std::uint8_t{},
-            .encodeTimeUs = elapsedUs(start),
+            .encodeTimeUs = elapsedUs(start), .appliedBitrateBps = static_cast<std::uint32_t>(context_->bit_rate),
             .roiAttached = av_frame_get_side_data(frame_.get(), AV_FRAME_DATA_REGIONS_OF_INTEREST) != nullptr,
             .qpReported = qp.has_value()};
     }

@@ -112,6 +112,8 @@ void checkRoundTrip()
         const auto encoded = encoder->encode(input, params, buffer);
         require(encoded && encoded->isKeyFrame == idr && !encoded->isHardware && encoded->markedLtrSlot == -1
             && encoded->referencedLtrMask == 0 && encoded->encodeTimeUs > 0, "v2 unexpected H.264 frame type");
+        if (params.targetBitrateBps)
+            require(encoded->appliedBitrateBps == params.targetBitrateBps, "Report live x264 bitrate changes");
         const auto payload = buffer.first(encoded->payloadBytes);
         require(!hasNal(payload, 12), "v2 leaked Annex-B filler");
         require(idr ? (hasNal(payload, 7) && hasNal(payload, 8) && hasNal(payload, 5))
