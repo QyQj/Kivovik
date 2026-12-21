@@ -267,8 +267,14 @@ void session_detail::Context::dial()
 void Session::confirmPairing(bool matches) { impl->confirmPairing(matches); }
 void Session::authorize(bool allow) { impl->authorize(allow); }
 
+static bool validPeerId(std::string_view id)
+{
+    return id.size() == 64 && id.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
 void Session::revoke(std::string_view deviceId)
 {
+    if (!validPeerId(deviceId)) return;
     const QByteArray id(deviceId.data(), static_cast<qsizetype>(deviceId.size()));
     impl->store.setValue(impl->peerGroup(id) + desktopPermission, false);
     if (impl->incoming && !impl->remoteId.isEmpty() && impl->remoteId == id)
@@ -281,9 +287,10 @@ void Session::revoke(std::string_view deviceId)
 
 void Session::forget(std::string_view deviceId)
 {
+    if (!validPeerId(deviceId)) return;
     const QByteArray id(deviceId.data(), static_cast<qsizetype>(deviceId.size()));
     impl->store.remove(impl->peerGroup(id).chopped(1));
-    if ((!id.isEmpty() && impl->remoteId == id) || (impl->reconnect && impl->reconnect->device == deviceId))
+    if (impl->remoteId == id || (impl->reconnect && impl->reconnect->device == deviceId))
         impl->endByUser(L"已取消配对。");
     if (!impl->persist()) {
         setListening(false);

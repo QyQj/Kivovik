@@ -325,10 +325,18 @@ void session_detail::Context::confirmPairing(bool matches)
 void session_detail::Context::checkApprovals()
 {
     if (!localApproval || !remoteApproval) return;
-    store.setValue(peerGroup() + "name", QString::fromStdWString(view.peerName));
-    if (!persist()) {
-        deny(L"无法保存配对设备。");
+    const auto grant = store.value(peerGroup() + desktopPermission);
+    const bool revoked = incoming && grant.isValid() && !grant.toBool();
+    if (revoked && authorizationPolicy == AuthorizationPolicy::automatic) {
+        deny(L"本机已撤销该设备的控制权。");
         return;
+    }
+    if (!revoked) {
+        store.setValue(peerGroup() + "name", QString::fromStdWString(view.peerName));
+        if (!persist()) {
+            deny(L"无法保存配对设备。");
+            return;
+        }
     }
     deadline = Clock::now() + approvalTimeout;
     if (!incoming) {
@@ -341,11 +349,7 @@ void session_detail::Context::checkApprovals()
     view.message = L"对端请求查看主显示器、控制键鼠并传输文件。";
     if (peerClipboard) view.message += L" 双方新复制的文字和图片会自动同步。";
     if (peerDirectFiles) view.message += L" 复制文件会共享选择信息，粘贴时传输。";
-    const auto grant = store.value(peerGroup() + desktopPermission);
-    if (grant.toBool() || (authorizationPolicy == AuthorizationPolicy::automatic && !grant.isValid()))
-        authorize(true);
-    else if (authorizationPolicy == AuthorizationPolicy::automatic)
-        deny(L"本机已撤销该设备的控制权。");
+    if (grant.toBool() || authorizationPolicy == AuthorizationPolicy::automatic) authorize(true);
 }
 
 void session_detail::Context::authorize(bool allow)
@@ -355,6 +359,7 @@ void session_detail::Context::authorize(bool allow)
         deny(L"已拒绝控制请求。");
         return;
     }
+    store.setValue(peerGroup() + "name", QString::fromStdWString(view.peerName));
     store.setValue(peerGroup() + desktopPermission, true);
     if (!persist()) {
         store.remove(peerGroup() + desktopPermission);

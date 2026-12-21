@@ -1,11 +1,13 @@
 module;
 #include <windows.h>
 #include <QCoreApplication>
+#include <QSettings>
 
 module kivovik.tests;
 
 import std;
 import kivovik.session;
+import kivovik.settings;
 
 extern "C" void checkLegacyVideoProtocol(kivovik::Session& host, std::uint16_t port);
 
@@ -45,6 +47,13 @@ void checkDefaultAuthorization()
     waitFor(controller, host, [&] {
         return controller.status().state == SessionState::controlling && host.status().state == SessionState::hosting;
     }, "Pairing grants remote control without a separate approval");
+    for (const auto invalid : {"", "/", "wrong", "peers/other"}) {
+        host.forget(invalid);
+        host.revoke(invalid);
+    }
+    const auto paired = host.trustedDevices();
+    require(paired.size() == 1 && paired.front().id == controller.deviceId() && paired.front().allowsControl,
+            "Invalid peer keys cannot alter existing pairings or permissions");
     require(controller.status().audioSupported && !controller.status().audioAllowed
             && !controller.status().audioRequested, "Automatic approval respects disabled host sharing");
     require(controller.startFiles({}), "Automatic control approval also enables file browsing");
@@ -80,9 +89,18 @@ void checkDefaultAuthorization()
         require((idle.ControlMask & timer) && (idle.StateMask & timer), "Restore the previous timer policy after revocation");
         SetProcessInformation(process, ProcessPowerThrottling, &original, sizeof(original));
     }
+    auto profile = openDeviceProfile("auto-host");
+    const auto name = "peers/" + QString::fromStdString(controller.deviceId()) + "/name";
+    profile.setValue(name, "previous name");
+    profile.sync();
+    const auto saved = host.trustedDevices();
+    require(saved.size() == 1 && saved.front().name == L"previous name", "Set an identifiable name in the test profile");
     controller.connect({"127.0.0.1", port}, host.deviceId());
     waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; },
             "An explicit revocation takes precedence over automatic authorization");
+    const auto revoked = host.trustedDevices();
+    require(revoked.size() == 1 && !revoked.front().allowsControl && revoked.front().name == L"previous name",
+            "A denied peer cannot overwrite the saved name or permission");
 }
 
 void checkChromaSession()
