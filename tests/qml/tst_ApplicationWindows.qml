@@ -314,6 +314,33 @@ Item {
             tryCompare(remote, "visible", false)
             compare(spinner.running, false)
         }
+        function test_modalDesktopDrop() {
+            connectAs(true)
+            remote.showNormal()
+            remote.width = remote.minimumWidth
+            remote.height = remote.minimumHeight
+            remote.requestActivate()
+            tryCompare(remote, "active", true)
+            tryCompare(remote, "height", remote.minimumHeight)
+            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
+            bridge.desktopChanged()
+            const area = findChild(remote, "remoteFileDrop")
+            verify(!!area, "Object exists")
+            tryVerify(() => area.enabled && area.width > 50)
+            remote.detailsOpen = true
+            const paths = Array.from({length: 18}, (_, i) => "C:/example/" + i + ".bin")
+            bridge.files.desktopFiles(paths, 5, 5)
+            const dialog = findChild(area, "confirmUpload")
+            verify(!!dialog, "Object exists")
+            tryCompare(dialog, "opened", true)
+            verify(dialog.y >= 0 && dialog.y + dialog.height <= remote.height)
+            keyClick(Qt.Key_X, Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)
+            tryCompare(remote, "fullScreen", false)
+            tryCompare(dialog, "opened", true)
+            keyClick(Qt.Key_Escape)
+            tryCompare(area, "confirming", false)
+            compare(remote.detailsOpen, true)
+        }
         function test_desktopDrop() {
             connectAs(true)
             const area = findChild(remote, "remoteFileDrop")

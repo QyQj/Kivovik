@@ -10,7 +10,9 @@ Dialog {
     objectName: "confirmUpload"
     parent: Overlay.overlay
     anchors.centerIn: parent
-    width: Math.min(parent.width - 64, 540)
+    width: parent ? Math.max(0, Math.min(parent.width - 64, 540)) : 540
+    height: parent ? Math.max(0, Math.min(implicitHeight, parent.height - 32)) : implicitHeight
+    focus: true
     modal: true
     title: qsTr("确认上传 %1 项").arg(confirm.paths.length)
     contentItem: ColumnLayout {
@@ -23,14 +25,14 @@ Dialog {
         ListView {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.minimumHeight: 48
+            Layout.minimumHeight: 0
             Layout.preferredHeight: Math.min(220, Math.max(48, count * 32))
             clip: true
             model: confirm.paths
             ScrollBar.vertical: ScrollBar {}
             delegate: Label {
                 required property string modelData
-                width: ListView.view.width - 14
+                width: Math.max(0, ListView.view.width - 14)
                 text: modelData
                 wrapMode: Text.WrapAnywhere
                 textFormat: Text.PlainText

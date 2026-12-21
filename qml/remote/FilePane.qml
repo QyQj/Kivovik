@@ -17,7 +17,7 @@ Frame {
     signal navigate(string nextPath)
     signal chooseDirectory()
     signal receive()
-    signal urlsDropped(var urls)
+    property var acceptUrls: urls => false
     onEntriesChanged: selection = []
     onPathChanged: selection = []
 
@@ -86,14 +86,6 @@ Frame {
             model: pane.entries
             ScrollBar.vertical: ScrollBar {}
             boundsBehavior: Flickable.StopAtBounds
-            Keys.onSpacePressed: event => {
-                if (!pane.busy && currentItem)
-                    pane.select(currentItem.modelData.name, true)
-            }
-            Keys.onReturnPressed: {
-                if (!pane.busy && currentItem && currentItem.modelData.folder)
-                    pane.openDirectory(currentItem.modelData.name)
-            }
             delegate: ItemDelegate {
                 id: row
                 objectName: (pane.remote ? "remoteRow" : "localRow") + index
@@ -104,6 +96,9 @@ Frame {
                 highlighted: enabled && marked
                 Accessible.name: modelData.name
                 enabled: !pane.busy
+                Keys.onSpacePressed: pane.select(modelData.name, true)
+                Keys.onReturnPressed: if (modelData.folder) pane.openDirectory(modelData.name)
+                Keys.onEnterPressed: if (modelData.folder) pane.openDirectory(modelData.name)
                 onClicked: {
                     items.currentIndex = index
                     pane.select(modelData.name, false)
@@ -129,7 +124,12 @@ Frame {
                         visible: !pane.showingDrives
                         checked: row.marked
                         Accessible.name: qsTr("选择 %1").arg(row.modelData.name)
-                        onClicked: pane.select(row.modelData.name, true)
+                        onActiveFocusChanged: if (activeFocus) items.currentIndex = row.index
+                        onClicked: {
+                            items.currentIndex = row.index
+                            items.forceActiveFocus(Qt.MouseFocusReason)
+                            pane.select(row.modelData.name, true)
+                        }
                     }
                     Label {
                         text: pane.showingDrives ? "\ueda2" : row.modelData.folder ? "\ue8b7" : "\ue8a5"
@@ -154,14 +154,25 @@ Frame {
                                 pane.select(row.modelData.name, false)
                             ghost.Drag.start(Qt.CopyAction)
                         } else {
-                            ghost.Drag.drop()
+                            ghost.releasedAt = centroid.position
+                        }
+                    }
+                    onGrabChanged: (transition, point) => {
+                        if (transition === PointerDevice.CancelGrabExclusive)
+                            ghost.Drag.cancel()
+                        else if (transition === PointerDevice.UngrabExclusive && ghost.Drag.active) {
+                            if (row.enabled && row.visible && pane.Window.active)
+                                ghost.Drag.drop()
+                            else
+                                ghost.Drag.cancel()
                         }
                     }
                 }
                 Item {
                     id: ghost
-                    x: drag.centroid.position.x
-                    y: drag.centroid.position.y
+                    property point releasedAt
+                    x: drag.active ? drag.centroid.position.x : releasedAt.x
+                    y: drag.active ? drag.centroid.position.y : releasedAt.y
                     Drag.source: pane
                     Drag.keys: [pane.remote ? "remote" : "local"]
                     Drag.supportedActions: Qt.CopyAction
@@ -183,13 +194,16 @@ Frame {
         enabled: pane.canReceive && !pane.busy
         keys: pane.remote ? ["local", "text/uri-list"] : ["remote"]
         onDropped: drop => {
-            if (drop.hasUrls && pane.remote)
-                pane.urlsDropped(drop.urls)
-            else if (drop.source && drop.source !== pane)
-                pane.receive()
-            else
+            drop.accepted = false
+            if (!(drop.supportedActions & Qt.CopyAction))
                 return
-            drop.accept(Qt.CopyAction)
+            if (drop.hasUrls && pane.remote) {
+                if (pane.acceptUrls(drop.urls))
+                    drop.accept(Qt.CopyAction)
+            } else if (drop.source && drop.source !== pane && drop.source.selection?.length) {
+                pane.receive()
+                drop.accept(Qt.CopyAction)
+            }
         }
         Rectangle {
             anchors.fill: parent

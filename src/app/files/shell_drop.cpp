@@ -110,6 +110,6 @@ public:
 
 void enableShellDrop(QQuickWindow* window, QQuickItem* pane, std::function<void(QStringList, double, double)> action)
 {
-    new ShellDrop(window, pane, std::move(action));
+    if (window && pane) new ShellDrop(window, pane, std::move(action));
 }
 }

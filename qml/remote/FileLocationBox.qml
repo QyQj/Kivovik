@@ -36,10 +36,12 @@ ComboBox {
                            glyph: "\ueda2", target: drive, drive: true })
         return options
     }
-    currentIndex: enabled ? model.findIndex(item => item.target === path) : -1
+    readonly property int pathIndex: enabled ? model.findIndex(item => item.target === path) : -1
+    currentIndex: pathIndex
     onActivated: index => {
         if (enabled && index >= 0)
             navigate(valueAt(index))
+        currentIndex = Qt.binding(() => box.pathIndex)
     }
     onEnabledChanged: if (!enabled) popup.close()
 

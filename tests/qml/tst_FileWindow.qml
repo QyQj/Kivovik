@@ -25,6 +25,8 @@ Item {
         readonly property var remote: !remotePath ? [{name: "D:/", folder: true, size: ""}]
             : [{name: "远端.txt", folder: false, size: "4 B"}, {name: "资料", folder: true, size: ""}]
         property string requestedPath: ""
+        property bool refuseNavigation: false
+        function localName(url) { return url.toString().startsWith("file:///") ? url.toString().slice(8) : "" }
         property bool busy: false
         property int limitMbps: 8
         property var task: ({})
@@ -35,7 +37,7 @@ Item {
         function listLocal(path) { localPath = path }
         function listRemote(path) {
             requestedPath = path
-            busy = path !== remotePath
+            busy = !refuseNavigation && path !== remotePath
         }
         function reset() { task = ({}); remotePath = ""; requestedPath = ""; sent = [] }
         function observeDrop(window, item) {}
@@ -53,6 +55,7 @@ Item {
         property var panel
         function init() {
             model.reset()
+            model.refuseNavigation = false
             model.remoteLocations = model.hostFolders
             model.localPath = "C:/example"
             model.busy = false
@@ -78,6 +81,17 @@ Item {
             verify(notice.text.includes("可能已保留"))
             model.task = { name: "文件", running: true }
             tryCompare(notice, "visible", false)
+        }
+        function test_dropUrlFiltering() {
+            const pane = findChild(panel.contentItem, "remotePane")
+            verify(!!pane, "Object exists")
+            const web = "https://example.invalid/document"
+            verify(!pane.acceptUrls([web]))
+            compare(panel.incoming, [])
+            verify(pane.acceptUrls([web, "file:///C:/docs/file.txt"]))
+            compare(panel.incoming, ["C:/docs/file.txt"])
+            verify(!pane.acceptUrls(["file:///C:/docs/other.txt"]))
+            compare(model.sent.length, 0)
         }
         function test_externalDropRequiresApproval() {
             const dialog = findChild(panel, "confirmUpload")
@@ -150,6 +164,16 @@ Item {
             verify(!!item, "Location " + key)
             mouseClick(item)
             tryCompare(box.popup, "visible", false)
+        }
+        function test_rejectedNavigation() {
+            const remote = findChild(panel.contentItem, "remotePane")
+            verify(!!remote, "Object exists")
+            model.refuseNavigation = true
+            selectLocation(remote, "downloads")
+            tryCompare(model, "requestedPath", model.hostFolders.downloads)
+            const box = findChild(remote, "pathSelector")
+            verify(!!box, "Object exists")
+            tryCompare(box, "currentValue", model.remotePath)
         }
         function test_shortcutsUseTheirOwnPane() {
             const local = findChild(panel.contentItem, "localPane")
@@ -297,6 +321,22 @@ Item {
             const pos = pane.mapToItem(item, pane.width / 2, pane.height / 2)
             mouseDrag(item, 90, 20, pos.x - 90, pos.y - 20)
         }
+        function test_folderEnter_data() {
+            return [{tag: "return", key: Qt.Key_Return}, {tag: "keypad", key: Qt.Key_Enter}]
+        }
+        function test_folderEnter(data) {
+            panel.requestActivate()
+            tryCompare(panel, "active", true)
+            tryVerify(() => !!findChild(panel.contentItem, "remoteRow1"))
+            const row = findChild(panel.contentItem, "remoteRow1")
+            verify(!!row, "Object exists")
+            mouseClick(row, 20, 20)
+            tryCompare(row, "marked", true)
+            keyClick(Qt.Key_Space)
+            tryCompare(row, "marked", false)
+            keyClick(data.key)
+            tryCompare(model, "requestedPath", "D:/已重定向/桌面/资料")
+        }
         function test_doubleClickFolder() {
             failOnWarning(/verticalOffset|StyleImage/)
             tryVerify(() => !!findChild(panel.contentItem, "remoteRow1"))
@@ -306,6 +346,19 @@ Item {
             compare(panel.canUpload, false)
             compare(panel.canDownload, false)
             model.busy = false
+        }
+        function test_cancelDrag() {
+            const item = findChild(panel.contentItem, "localRow0")
+            const pane = findChild(panel.contentItem, "remotePane")
+            verify(!!item && !!pane, "Object exists")
+            const pos = pane.mapToItem(item, pane.width / 2, pane.height / 2)
+            mousePress(item, 90, 20)
+            mouseMove(item, 120, 20)
+            mouseMove(item, pos.x, pos.y)
+            tryCompare(findChild(panel.contentItem, "localPane"), "selection", ["本地.txt"])
+            item.enabled = false
+            mouseRelease(item, pos.x, pos.y)
+            tryCompare(model, "sent", [])
         }
         function test_upload() {
             dragBetween("localRow0", "remotePane")

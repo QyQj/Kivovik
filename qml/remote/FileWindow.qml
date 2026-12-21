@@ -38,12 +38,14 @@ ApplicationWindow {
         files.listRemote(files.remotePath)
     }
 
-    function confirmUpload(paths) {
-        if (!canUpload || !visible || incoming.length || !paths.length)
-            return
-        incoming = paths
+    function confirmUpload(paths): bool {
+        const valid = Array.from(paths).filter(path => path.length > 0)
+        if (!canUpload || !visible || incoming.length || !valid.length)
+            return false
+        incoming = valid
         requestActivate()
         confirm.open()
+        return true
     }
 
     Connections {
@@ -142,7 +144,7 @@ ApplicationWindow {
                 busy: window.busy
                 onNavigate: next => window.files.listRemote(next)
                 onReceive: window.files.transfer(true, local.selection, limit.value, false)
-                onUrlsDropped: urls => window.confirmUpload(Array.from(urls, url => window.files.localName(url)))
+                acceptUrls: urls => window.confirmUpload(Array.from(urls, url => window.files.localName(url)))
             }
         }
         TransferRow { Layout.fillWidth: true; files: window.files; limitMbps: limit.value }

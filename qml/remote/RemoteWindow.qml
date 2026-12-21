@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -60,7 +61,8 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Ctrl+Alt+Shift+X"
-        enabled: remoteWindow.active && !remoteWindow.recovering && !remoteWindow.controlCenterVisible && !remoteWindow.bridge.capturing
+        enabled: remoteWindow.active && !remoteWindow.recovering && !remoteWindow.controlCenterVisible
+                 && !surface.dropTarget.confirming && !remoteWindow.bridge.capturing
         onActivated: remoteWindow.toggleFullScreen()
     }
 
@@ -230,7 +232,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Esc"
         enabled: remoteWindow.active && remoteWindow.detailsOpen && !remoteWindow.controlCenterVisible
-                 && !remoteWindow.bridge.inputEngaged
+                 && !surface.dropTarget.confirming && !remoteWindow.bridge.inputEngaged
         onActivated: remoteWindow.detailsOpen = false
     }
 

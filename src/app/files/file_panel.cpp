@@ -69,7 +69,7 @@ public:
 
     Q_INVOKABLE void openWindow(QQuickWindow* window)
     {
-        if (opening || view.state != SessionState::controlling) return;
+        if (!window || opening || view.state != SessionState::controlling) return;
         if (graphics || !FileWindowDevice::canPrepare()) {
             present(window);
             return;
