@@ -31,6 +31,7 @@ public:
     void unpublish();
     std::vector<NearbyDevice> nearby() const;
     bool resolve(std::wstring serviceName);
+    void cancelResolve();
     std::optional<std::expected<ResolvedDevice, std::string>> takeResolved();
     std::string takeError();
 

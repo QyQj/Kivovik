@@ -7,6 +7,7 @@ module;
 module kivovik.discovery;
 
 import :browse_records;
+import :publication;
 import std;
 
 namespace kivovik {
@@ -18,7 +19,6 @@ struct Announcements {
     std::mutex mutex;
     BrowseRecords records;
     std::optional<std::expected<ResolvedDevice, std::string>> resolved;
-    std::string error;
 };
 
 struct CallbackTokens {
@@ -90,14 +90,6 @@ void WINAPI onResolve(DWORD status, void* token, PDNS_SERVICE_INSTANCE data)
     }
 }
 
-void WINAPI onPublish(DWORD status, void* token, PDNS_SERVICE_INSTANCE data)
-{
-    Instance instance(data, DnsServiceFreeInstance);
-    if (auto state = callbackFor(token); state && status != ERROR_SUCCESS) {
-        std::scoped_lock lock(state->mutex);
-        state->error = "无法发布 DNS-SD 公告。Windows 错误 " + std::to_string(status);
-    }
-}
 }
 
 struct Discovery::Impl {
@@ -109,11 +101,9 @@ struct Discovery::Impl {
     std::shared_ptr<Announcements> resolution = std::make_shared<Announcements>();
     DNS_SERVICE_CANCEL browseHandle{};
     DNS_SERVICE_CANCEL resolveHandle{};
-    DNS_SERVICE_REGISTER_REQUEST registration{};
-    Instance published{nullptr, DnsServiceFreeInstance};
+    std::shared_ptr<Publication> published;
     void* browseToken = nullptr;
     void* resolveToken = nullptr;
-    void* publishToken = nullptr;
     Clock::time_point resolveDeadline{};
 
     Impl(std::wstring computerName, std::string_view deviceId)
@@ -172,32 +162,18 @@ bool Discovery::browse()
 
 bool Discovery::publish(std::uint16_t port)
 {
-    if (impl->published) return true;
+    if (impl->published && impl->published->error() == ERROR_SUCCESS) return true;
     const wchar_t* keys[] = {L"v", L"id"};
     const auto version = std::to_wstring(protocolVersion);
     const wchar_t* values[] = {version.c_str(), impl->id.c_str()};
-    impl->published.reset(DnsServiceConstructInstance(impl->name.c_str(), impl->hostname.c_str(),
-                                                       nullptr, nullptr, port, 0, 0, 2, keys, values));
-    if (!impl->published) return false;
-    impl->publishToken = addCallback(impl->announcements);
-    auto& request = impl->registration;
-    request.Version = DNS_QUERY_REQUEST_VERSION1;
-    request.pServiceInstance = impl->published.get();
-    request.pRegisterCompletionCallback = onPublish;
-    request.pQueryContext = impl->publishToken;
-    if (DnsServiceRegister(&request, nullptr) == DNS_REQUEST_PENDING) return true;
-    removeCallback(impl->publishToken);
-    impl->published.reset();
-    return false;
+    impl->published = Publication::start(DnsServiceConstructInstance(impl->name.c_str(), impl->hostname.c_str(),
+        nullptr, nullptr, port, 0, 0, 2, keys, values));
+    return bool(impl->published);
 }
 
 void Discovery::unpublish()
 {
-    if (!impl->published) return;
-    removeCallback(impl->publishToken);
-    impl->registration.pQueryContext = nullptr;
-    DnsServiceDeRegister(&impl->registration, nullptr);
-    impl->published.reset();
+    Publication::stop(std::move(impl->published));
 }
 
 std::vector<NearbyDevice> Discovery::nearby() const
@@ -230,6 +206,11 @@ bool Discovery::resolve(std::wstring serviceName)
     return false;
 }
 
+void Discovery::cancelResolve()
+{
+    impl->stopResolve();
+}
+
 std::optional<std::expected<ResolvedDevice, std::string>> Discovery::takeResolved()
 {
     if (impl->resolveName.empty()) return {};
@@ -249,8 +230,10 @@ std::optional<std::expected<ResolvedDevice, std::string>> Discovery::takeResolve
 
 std::string Discovery::takeError()
 {
-    auto& state = *impl->announcements;
-    std::scoped_lock lock(state.mutex);
-    return std::exchange(state.error, {});
+    if (!impl->published) return {};
+    const auto status = impl->published->error();
+    if (status == ERROR_SUCCESS) return {};
+    impl->published.reset();
+    return "无法发布 DNS-SD 公告。Windows 错误 " + std::to_string(status);
 }
 }

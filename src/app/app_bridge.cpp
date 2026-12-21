@@ -354,8 +354,7 @@ public:
 
     Q_INVOKABLE void disconnectSession()
     {
-        resolving = false;
-        tick.setInterval(300);
+        cancelResolve();
         localMessage.clear();
         input.reset();
         session.post([](Session& current) { current.disconnect(); });
@@ -591,8 +590,18 @@ private:
         if (metrics.update(view, std::chrono::steady_clock::now(), presentation.minimized())) emit connectionMetricsChanged();
     }
 
+    void cancelResolve()
+    {
+        if (!resolving) return;
+        discovery.cancelResolve();
+        resolving = false;
+        tick.setInterval(300);
+        localMessage.clear();
+    }
+
     void refreshStatus()
     {
+        if (view.state != SessionState::idle || recovering()) cancelResolve();
         clipboard.setSession(view);
         const auto state = view.state;
         const auto role = view.recovery == RecoveryStage::grace ? videoState
@@ -703,9 +712,7 @@ private:
     void updateDevicesAndStats()
     {
         if (auto resolved = discovery.takeResolved(); resolved && resolving) {
-            resolving = false;
-            tick.setInterval(300);
-            localMessage.clear();
+            cancelResolve();
             if (*resolved && view.state == SessionState::idle) {
                 auto& device = resolved->value();
                 view = session.call([&device, initial = readVideoPreferences(preferences)](Session& current) {

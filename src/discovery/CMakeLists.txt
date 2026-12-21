@@ -3,6 +3,7 @@ target_sources(kivovik_core
         discovery.ixx
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES FILES
         browse_records.cpp
+        publication.cpp
     PRIVATE
         discovery.cpp
 )

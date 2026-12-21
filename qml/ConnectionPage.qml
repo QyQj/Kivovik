@@ -49,12 +49,12 @@ ScrollView {
             }
             Switch {
                 id: listenSwitch
+                objectName: "listenSwitch"
                 text: qsTr("允许本机被控制")
                 checked: page.bridge.listening
-                onToggled: page.bridge.setListening(checked)
-                Connections {
-                    target: page.bridge
-                    function onStatusChanged() { listenSwitch.checked = page.bridge.listening }
+                onToggled: {
+                    page.bridge.setListening(checked)
+                    checked = Qt.binding(() => page.bridge.listening)
                 }
             }
         }

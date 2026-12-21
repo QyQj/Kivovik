@@ -35,6 +35,8 @@ Item {
         property bool pairing: false
         property bool authorizing: false
         property bool listening: false
+        property bool refuseListening: false
+        function setListening(value) { if (!refuseListening) listening = value }
         property bool audioPlaying: false
         property bool mouseActive: false
         property bool keyboardActive: false
@@ -173,7 +175,7 @@ Item {
             bridge.connected = false
             bridge.controlling = false
             bridge.capturing = bridge.inputEngaged = false
-            bridge.listening = false
+            bridge.listening = bridge.refuseListening = false
             bridge.statusText = ""
             bridge.desktopSource = ""
             bridge.desktopMessage = ""
@@ -223,6 +225,20 @@ Item {
             } finally {
                 Qt.application.version = original
             }
+        }
+        function test_rejectedListening() {
+            const control = findChild(main, "listenSwitch")
+            verify(!!control, "Object exists")
+            bridge.refuseListening = true
+            mouseClick(control)
+            tryCompare(control, "checked", false)
+            bridge.listening = true
+            tryCompare(control, "checked", true)
+            mouseClick(control)
+            tryCompare(control, "checked", true)
+            bridge.refuseListening = false
+            mouseClick(control)
+            tryCompare(bridge, "listening", false)
         }
         function test_hostConnectionPage() {
             bridge.listening = true
