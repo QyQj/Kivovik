@@ -59,7 +59,8 @@ public:
         auto cleanup = qScopeGuard([&] { close(); });
         init_.encodeGUID = config.codec == VideoCodec::h264 ? NV_ENC_CODEC_H264_GUID
             : config.codec == VideoCodec::hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_AV1_GUID;
-        init_.presetGUID = NV_ENC_PRESET_P3_GUID;
+        init_.presetGUID = config.codec == VideoCodec::h264 && config.pairedChroma
+            ? NV_ENC_PRESET_P1_GUID : NV_ENC_PRESET_P3_GUID;
         init_.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         init_.encodeWidth = init_.darWidth = init_.maxEncodeWidth = config.width;
         init_.encodeHeight = init_.darHeight = init_.maxEncodeHeight = config.height;
