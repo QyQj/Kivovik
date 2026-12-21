@@ -45,8 +45,12 @@ public:
             next_ = position + count;
             return {};
         }
-        if (position > expected && position - expected > rate_ / 4)
-            throw std::runtime_error("Loopback device clock jumped");
+        if (position > expected && position - expected > rate_ / 4) {
+            if (!idle) throw std::runtime_error("Loopback device clock jumped");
+            // Wall-clock idle padding and device samples drift independently.
+            next_ = position + count;
+            return {};
+        }
         next_ = std::max(expected, position + count);
         if (position > expected) return {position - expected, 0};
         return {0, std::min<std::uint64_t>(count, expected - position)};

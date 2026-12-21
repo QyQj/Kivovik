@@ -37,6 +37,7 @@ WAVEFORMATEXTENSIBLE floatMixFormat(IAudioClient& client)
         format.dwChannelMask = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mix)->dwChannelMask;
     if (!mix->nChannels || mix->nChannels > 32 || mix->nSamplesPerSec < 8000 || mix->nSamplesPerSec > 384000)
         throw std::runtime_error("Unsupported device mix format");
+    if (std::popcount(format.dwChannelMask) != mix->nChannels) format.dwChannelMask = 0;
     // Keep the endpoint clock and speaker layout. Shared mode converts PCM depth.
     auto& f = format.Format;
     f.wFormatTag = WAVE_FORMAT_EXTENSIBLE;

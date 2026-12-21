@@ -48,8 +48,10 @@ public:
             return false;
         }
         if (buffering_ && end_ <= next_ && base > next_
-            && (started_ || base - next_ >= groupSamples * groups_.size()))
+            && (started_ || base - next_ >= groupSamples * groups_.size())) {
             next_ = end_ = base;
+            missingInGroup_ = 0;
+        }
         if (base >= (next_ / groupSamples + groups_.size()) * groupSamples) return false;
         auto& group = groupAt(base);
         if (!group.add(base, packet)) return false;
@@ -121,6 +123,7 @@ public:
         if (consecutiveLosses_ >= 60 * 48) {
             consecutiveLosses_ = 0;
             buffering_ = true;
+            missingInGroup_ = 0;
             lastLateEdge_.reset();
             while (next_ < end_) {
                 const auto& group = groupAt(next_);

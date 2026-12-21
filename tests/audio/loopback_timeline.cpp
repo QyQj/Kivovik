@@ -70,6 +70,12 @@ extern "C" void checkLoopbackTimeline() noexcept(false)
         throw std::runtime_error("Fill only missing device samples");
     if (clock.idleSilence(120ms) != 4'410 || clock.packet(3'644, 441, true).skip)
         throw std::runtime_error("Resume a paused device clock without dropping new audio");
+    LoopbackTimeline drifting(48'000, 960);
+    drifting.packet(0, 480, true);
+    for (int i = 1; i <= 3000; ++i) drifting.idleSilence(i * 100ms);
+    const auto resumed = drifting.packet(480 + 300 * 48'048, 480, true);
+    if (resumed.skip || resumed.silence || drifting.packet(960 + 300 * 48'048, 480, true).silence)
+        throw std::runtime_error("Re-anchor a drifting device after five minutes of silence");
     clock.packet(0, 441, false);
     if (clock.packet(90'000, 441, true).silence)
         throw std::runtime_error("Discard unreliable device positions");

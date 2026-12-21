@@ -54,7 +54,8 @@ struct Channel::Impl {
     WireStats stats;
     std::atomic<unsigned> requestedParity{};
     std::atomic<int> bufferTargetMs{30};
-    std::array<Frame, 4> captureQueue;
+    // One 250 ms loopback correction plus the current device period may arrive together.
+    std::array<Frame, 64> captureQueue;
     std::size_t head{}, queued{};
     std::optional<Playout> playout;
     std::stop_source stop;
@@ -145,7 +146,7 @@ struct Channel::Impl {
 
     void sendCaptured(Packetizer& encoder)
     {
-        for (unsigned n = 0; n < captureQueue.size() && !stop.stop_requested(); ++n) {
+        for (unsigned n = 0; n < 8 && !stop.stop_requested(); ++n) {
             Frame frame;
             {
                 std::lock_guard lock(captureMutex);

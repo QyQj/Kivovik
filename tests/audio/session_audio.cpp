@@ -126,8 +126,14 @@ void checkAudioSessions()
     Devices devices;
     devices.capture = [state](std::stop_token stop, const auto& consume) {
         if (state->unavailable) throw std::runtime_error("No output device");
-        ++state->opened;
+        const auto generation = ++state->opened;
         Frame frame;
+        if (generation == 1) {
+            for (unsigned i = 0; i < 50; ++i) {
+                consume(frame);
+                frame.firstSample += audio::samplesPerChannel;
+            }
+        }
         for (unsigned i = 0; i < 240; ++i)
             frame.samples[2 * i] = float(.1 * std::sin(i * std::numbers::pi / 40));
         while (!stop.stop_requested()) {
@@ -178,6 +184,7 @@ void checkAudioSessions()
         }, "Stop both workers and release audio bandwidth");
     };
     waitAudio();
+    require(opened == 1, "A 250 ms loopback silence correction must not restart the audio device");
     host.publishVideoCapabilities({.display = {1280, 720}});
     waitFor(controller, host, [&] { return controller.status().videoCapabilities.has_value(); }, "Video capabilities");
     controller.requestVideoEncryption(false);

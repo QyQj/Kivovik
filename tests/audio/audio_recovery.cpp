@@ -134,6 +134,27 @@ void checkStartupOutage()
         && !receiver.report().plcMs, "Skip expired groups beyond the initial jitter buffer");
 }
 
+void checkLossAfterRebuffer()
+{
+    Playout receiver(Quality::standard, true);
+    Packetizer sender(Quality::standard);
+    Frame f;
+    for (unsigned i = 0; i < 31; ++i) {
+        if (i == 9) {
+            for (unsigned n = 0; n < 9; ++n)
+                expect(receiver.take(f) == Playout::Result::decoded, "Drain the initial audio");
+            for (unsigned n = 0; n < 12; ++n)
+                expect(receiver.take(f) == Playout::Result::concealed, "Reach rebuffering mid-group");
+        }
+        expect(sender.push(Frame{i * 240}, 0, [&](auto h, auto payload) {
+            if (i < 9 || i > 24) expect(receiver.insert({h, 0, payload}), "Supply audio across a gap");
+        }), "Encode rebuffering groups");
+    }
+    const auto before = receiver.report().doubleLoss;
+    expect(receiver.take(f) == Playout::Result::concealed && f.firstSample == 24 * 240
+        && receiver.report().doubleLoss == before, "A fresh group starts with a single loss");
+}
+
 void checkCaptureGap(Quality quality)
 {
     Packetizer sender(quality);
@@ -191,6 +212,7 @@ extern "C" void checkAudioRecovery() noexcept(false)
     checkGroup(Quality::smooth, 1, 1, true);
     for (auto q : {Quality::smooth, Quality::standard, Quality::high}) checkCaptureGap(q);
     checkLiveEdge();
+    checkLossAfterRebuffer();
     checkStartupOutage();
     checkGroupChangeAndWrap();
     std::cout << "Audio RS: 2+1, 4+1 and 4+2, late parity, multiple loss, group switch and wrap passed.\n";
