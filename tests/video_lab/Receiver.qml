@@ -5,6 +5,7 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: root
     required property var lab
+    onClosing: root.lab.closing()
     title: qsTr("Kivovik · 接收端")
     width: 1160
     height: 650
@@ -31,20 +32,16 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 color: "#0c111c"
                 radius: 6
-                Image {
-                    anchors.fill: parent
-                    source: root.lab.source
-                    cache: false
-                    fillMode: Image.PreserveAspectFit
-                    asynchronous: false
-                    onStatusChanged: {
-                        if (status === Image.Error)
-                            root.lab.displayError()
-                    }
+                Item {
+                    anchors.centerIn: parent
+                    width: root.lab.desktopItem.implicitWidth
+                    height: root.lab.desktopItem.implicitHeight
+                    scale: width > 0 && height > 0 ? Math.min(parent.width / width, parent.height / height) : 1
+                    children: [root.lab.desktopItem]
                 }
                 BusyIndicator {
                     anchors.centerIn: parent
-                    running: !root.lab.source && !root.lab.pairing
+                    running: !root.lab.desktopItem.implicitWidth && !root.lab.pairing
                     visible: running
                 }
             }

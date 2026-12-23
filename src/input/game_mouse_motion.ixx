@@ -45,7 +45,7 @@ public:
     }
 
     std::optional<std::pair<std::int32_t, std::int32_t>> push(
-        std::int32_t deltaXCounts, std::int32_t deltaYCounts, Clock::time_point now)
+        std::int32_t deltaXCounts, std::int32_t deltaYCounts, Clock::time_point now, bool rightDown = false)
     {
         const auto [scaledX, scaledY] = scale(deltaXCounts, deltaYCounts);
         pendingX += scaledX;
@@ -53,7 +53,8 @@ public:
         if (!hasPending()) return std::nullopt;
         const bool overflowsSingleReport = std::abs(pendingX) >= maxRelativeMoveCounts
             || std::abs(pendingY) >= maxRelativeMoveCounts;
-        if (!lastEmitted || now - *lastEmitted >= relativeMoveCoalesceInterval || overflowsSingleReport)
+        // Backlogged raw reports can arrive in one GUI turn. Preserve each step of a right drag.
+        if (rightDown || !lastEmitted || now - *lastEmitted >= relativeMoveCoalesceInterval || overflowsSingleReport)
             return flush(now);
         return std::nullopt;
     }

@@ -10,7 +10,7 @@
 import std;
 import kivovik.session;
 import kivovik.app;
-import kivovik.amd_sync;
+import kivovik.display_refresh;
 import kivovik.video;
 
 using kivovik::DesktopVideo;
@@ -33,7 +33,7 @@ int main(int argc, char** argv)
         return 0;
     }
 
-    kivovik::amd_sync::configure();
+    const auto refresh = kivovik::configureDisplayRefresh();
     QGuiApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     QGuiApplication::setWindowIcon(QIcon(QStringLiteral(":/assets/Kivovik.svg")));
@@ -45,7 +45,7 @@ int main(int argc, char** argv)
     QCoreApplication::setApplicationVersion(QStringLiteral(KIVOVIK_VERSION));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Kivovik · 回映"));
     try {
-        const kivovik::SessionRuntime runtime;
+        const kivovik::SessionRuntime runtime(refresh);
         auto encoders = DesktopVideo::prepareEncoders(
             QStandardPaths::writableLocation(QStandardPaths::CacheLocation).toStdWString());
         return runInterface();

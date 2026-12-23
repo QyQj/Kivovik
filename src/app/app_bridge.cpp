@@ -13,7 +13,7 @@ import kivovik.app;
 import kivovik.clipboard_sync;
 import kivovik.settings;
 import kivovik.session;
-import kivovik.desktop_images;
+import kivovik.desktop_item;
 import kivovik.desktop_presentation;
 import kivovik.video_preferences;
 import kivovik.connection_metrics;
@@ -55,12 +55,15 @@ class AppBridge : public QObject {
     Q_PROPERTY(bool inputEngaged READ inputEngaged NOTIFY statusChanged)
     Q_PROPERTY(QString inputNotice READ inputNotice NOTIFY statusChanged)
     Q_PROPERTY(bool gameMouse READ gameMouse NOTIFY statusChanged)
+    Q_PROPERTY(bool cursorTurn READ cursorTurn WRITE setCursorTurn NOTIFY cursorTurnChanged)
+    Q_PROPERTY(bool cursorTurnAvailable READ cursorTurnAvailable NOTIFY statusChanged)
+    Q_PROPERTY(int preferredMouseMode READ preferredMouseMode WRITE setPreferredMouseMode NOTIFY preferredMouseModeChanged)
     Q_PROPERTY(int gameMouseSpeedPercent READ gameMouseSpeedPercent WRITE setGameMouseSpeedPercent NOTIFY gameMouseSpeedChanged)
     Q_PROPERTY(int shortcutMode READ shortcutMode WRITE setShortcutMode NOTIFY shortcutModeChanged)
     Q_PROPERTY(int cursorRendering READ cursorRendering NOTIFY statusChanged)
     Q_PROPERTY(QString initialAddress READ initialAddress CONSTANT)
-    Q_PROPERTY(QString desktopSource READ desktopSource NOTIFY desktopChanged)
-    Q_PROPERTY(QString desktopMessage READ desktopMessage NOTIFY desktopChanged)
+    Q_PROPERTY(QQuickItem* desktopItem READ desktopItem CONSTANT)
+    Q_PROPERTY(QString desktopMessage READ desktopMessage NOTIFY desktopMessageChanged)
     Q_PROPERTY(QString desktopLoadingStage READ desktopLoadingStage NOTIFY statusChanged)
     Q_PROPERTY(QString streamDiagnostic READ streamDiagnostic NOTIFY streamDiagnosticChanged)
     Q_PROPERTY(QString desktopStats READ desktopStats NOTIFY desktopStatsChanged)
@@ -77,14 +80,16 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString videoSettingsNotice READ videoSettingsNotice NOTIFY statusChanged)
 
 public:
-    explicit AppBridge(DesktopImages& images)
-        : presentation(images, session, view, [this](DesktopEvent event) {
+    AppBridge()
+        : presentation(desktop, session, view, [this](DesktopEvent event) {
             switch (event) {
-            case DesktopEvent::frame: emit desktopChanged(); break;
+            case DesktopEvent::frame: break;
+            case DesktopEvent::message: emit desktopMessageChanged(); break;
             case DesktopEvent::stats: emit desktopStatsChanged(); break;
             case DesktopEvent::codecLoad: emit codecLoadChanged(); break;
             case DesktopEvent::diagnostics: emit streamDiagnosticChanged(); break;
             case DesktopEvent::status: refreshStatus(); break;
+            case DesktopEvent::textureError:
             case DesktopEvent::releaseInput: release(); break;
             }
         }),
@@ -115,6 +120,10 @@ public:
         input.setShortcutMode(shortcutSetting);
         input.setLocalActions([this] { emit inputReleased(); }, [this] { emit toggleFullScreenRequested(); },
                               [this] { return clipboard.pasteFiles(); });
+        input.setCursorTurn(preferences.value("input/cursorTurn", true).toBool());
+        const int mode = preferences.value("input/mouseMode", 0).toInt();
+        if (mode >= std::to_underlying(MouseMode::automatic) && mode <= std::to_underlying(MouseMode::game))
+            mouseModePreference = static_cast<MouseMode>(mode);
         bool validSpeed = false;
         const int speedPercent = preferences.value("input/gameMouseSpeedPercent", 100).toInt(&validSpeed);
         if (validSpeed) input.setGameMouseSpeedPercent(speedPercent);
@@ -202,6 +211,27 @@ public:
         return QString::fromStdWString(view.inputMessage);
     }
     bool gameMouse() const { return input.gameMouse(); }
+    bool cursorTurnAvailable() const { return view.cursorTurnAvailable; }
+    bool cursorTurn() const { return input.cursorTurn(); }
+    void setCursorTurn(bool enabled)
+    {
+        if (!controlAvailable() || !cursorTurnAvailable() || enabled == cursorTurn()) return;
+        input.setCursorTurn(enabled);
+        preferences.setValue("input/cursorTurn", enabled);
+        syncPreferences();
+        emit cursorTurnChanged();
+    }
+    int preferredMouseMode() const { return std::to_underlying(mouseModePreference); }
+    void setPreferredMouseMode(int mode)
+    {
+        if (!controlAvailable() || mode == preferredMouseMode()
+            || mode < std::to_underlying(MouseMode::automatic) || mode > std::to_underlying(MouseMode::game)) return;
+        mouseModePreference = static_cast<MouseMode>(mode);
+        applyMouseMode();
+        preferences.setValue("input/mouseMode", mode);
+        syncPreferences();
+        emit preferredMouseModeChanged();
+    }
     int gameMouseSpeedPercent() const { return input.gameMouseSpeedPercent(); }
     void setGameMouseSpeedPercent(int percent)
     {
@@ -266,7 +296,7 @@ public:
     }
     bool videoSettingsPending() const { return view.videoSettingsPending; }
     QString videoSettingsNotice() const { return QString::fromStdWString(view.videoSettingsMessage); }
-    QString desktopSource() const { return presentation.source(); }
+    QQuickItem* desktopItem() const { return desktop.item(); }
 
     Q_INVOKABLE void selectAudioQuality(int quality)
     {
@@ -507,17 +537,20 @@ signals:
     void inputReleased();
     void toggleFullScreenRequested();
     void devicesChanged();
-    void desktopChanged();
+    void desktopMessageChanged();
     void desktopStatsChanged();
     void activityChanged();
     void connectionMetricsChanged();
     void codecLoadChanged();
     void streamDiagnosticChanged();
     void videoOptionsChanged();
+    void cursorTurnChanged();
+    void preferredMouseModeChanged();
     void gameMouseSpeedChanged();
     void rateWarning(double targetMbps, int limitMbps);
 
 private:
+    MouseMode mouseModePreference = MouseMode::automatic;
     int shortcutSetting = 0;
     WindowMode windowMode;
     ConnectionMetrics metrics;
@@ -547,8 +580,14 @@ private:
     QString discoveryMessage;
     QVariantList previousStatus;
     std::array<bool, 3> previousActivity{};
+    DesktopItem desktop;
     DesktopPresentation presentation;
     RemoteInput input;
+
+    void applyMouseMode()
+    {
+        session.post([mode = mouseModePreference](Session& current) { current.chooseMode(mode); });
+    }
 
     void runSession(SessionService::Command command)
     {
@@ -612,16 +651,18 @@ private:
         lastRecovery = view.recovery;
         if (role != videoState || restoring) {
             videoState = role;
+            // Queue the preference before the first capture. Reconnect restores it in Session.
+            if (controlAvailable() && mouseModePreference != MouseMode::automatic) applyMouseMode();
             rateGuidance = {};
             presentation.resetVideo();
             if (restoring && presentation.minimized())
                 session.post([](Session& current) { current.setVideoPaused(true); });
         }
+        input.updateState();
         if (capturing() && gameMouse() && !input.canReadRawInput()) {
             localMessage = QStringLiteral("Windows 未能读取鼠标的原始移动量。");
             release();
         }
-        input.updateState();
 
         if (!view.videoSettingsPending && pendingPreferences) {
             const auto [before, change] = *std::exchange(pendingPreferences, {});
@@ -645,7 +686,8 @@ private:
                              audioAllowed(), audioRequested(), audioStatus(),
                              adaptiveAudio(), audioPreference(),
                              recoveryStage(), reconnectAttempts(), recoverySeconds(), desktopLoadingStage(),
-                             gameMouse(), cursorRendering(), inputNotice(), videoSettingsPending(), videoSettingsNotice()};
+                             gameMouse(), cursorTurnAvailable(), cursorRendering(), inputNotice(),
+                             videoSettingsPending(), videoSettingsNotice()};
         if (previousVideoCapabilities != view.videoCapabilities || previousVideoSettings != view.videoSettings
             || previousVideoEncrypted != view.videoEncrypted) {
             previousVideoEncrypted = view.videoEncrypted;
@@ -728,7 +770,7 @@ private:
         if (!resolving) {
             input.takeInputWhenReady();
             refreshConnectionMetrics();
-            presentation.sampleDesktopStats();
+            presentation.sampleDesktopStats(input.surfaceCursorStyle());
             if (controlAvailable() && presentation.hasFrame() && view.videoCapabilities) {
                 const auto now = std::chrono::steady_clock::now();
                 if (!rateGuidance.running()) {
@@ -756,10 +798,8 @@ private:
 
 int runInterface()
 {
-    DesktopImages images;
-    AppBridge bridge(images);
+    AppBridge bridge;
     QQmlApplicationEngine engine;
-    engine.addImageProvider(QStringLiteral("desktop"), createDesktopImageProvider(images));
     engine.setInitialProperties({
         {"appBridge", QVariant::fromValue(static_cast<QObject*>(&bridge))},
         {"systemTray", QVariant::fromValue(createSystemTray(&bridge))}

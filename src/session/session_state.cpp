@@ -95,6 +95,7 @@ struct Context : QObject {
     InputLink input;
     Playback playback;
     std::mutex playbackMutex;
+    std::atomic<int> maxInputPlaybackUs{-1};
     std::atomic<bool> hostInputCaptured{};
     std::atomic<MouseMode> hostInputMode{MouseMode::desktop};
     std::atomic<std::uint32_t> hostInputGeneration{};
@@ -127,6 +128,8 @@ struct Context : QObject {
     Clock::time_point lastPointerSample{};
     Clock::time_point lastCursorSample{};
     std::uintptr_t lastCursorHandle = 0;
+    bool peerSystemArrow = false;
+    bool cursorTurn = false; // Fixed for the lifetime of the current input worker.
     bool desktopStarted = false;
     bool timerPeriodActive = false;
     std::optional<VideoSettings> initialVideo;

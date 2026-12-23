@@ -1,4 +1,5 @@
 module;
+#include <QJsonObject>
 #include <QLoggingCategory>
 #include <QString>
 
@@ -8,7 +9,24 @@ import kivovik.audio_transport;
 import std;
 
 namespace kivovik {
-SessionRuntime::SessionRuntime() { startStreamLogs(); }
+void recordCompositorBoost(const std::string& traceId, bool enable, std::int32_t result)
+{
+    recordStreamEvent(false, traceId, {{"event", "compositor_boost"}, {"enable", enable},
+        {"hresult", QStringLiteral("0x%1").arg(quint32(result), 8, 16, QLatin1Char('0'))}});
+}
+
+SessionRuntime::SessionRuntime(std::optional<DisplayRefresh> refresh)
+{
+    QJsonObject display;
+    if (refresh) {
+        const auto hr = refresh->disableVirtualizationResult;
+        display = {{"vblankVirtualizationDisabled", hr == 0},
+                   {"vblankHresult", QStringLiteral("0x%1").arg(quint32(hr), 8, 16, QLatin1Char('0'))},
+                   {"requestedSwapInterval", refresh->swapInterval},
+                   {"amdFreeSync", QString::fromStdString(refresh->amdFreeSync)}};
+    }
+    startStreamLogs(std::move(display));
+}
 
 SessionRuntime::~SessionRuntime()
 {

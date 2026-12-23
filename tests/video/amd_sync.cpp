@@ -15,17 +15,28 @@ void checkAmdSync()
         Lookup bindResult = Lookup::present;
         bool canCreate = true;
         int writes = 0;
+        Lookup dal = Lookup::absent;
+        Lookup freeSyncProfile = Lookup::present;
+        bool freeSyncOff = true;
 
         Lookup exists(std::wstring_view area, std::wstring_view profile) const
         {
             if (area == L"TURBOSYNC" && profile == L"TSBlacklistProfile") return blacklist;
+            if (area == L"DAL" && profile == L"FreeSyncForceDisableGaming") return freeSyncProfile;
             require(area == L"3D_User" && profile == L"Kivovik_EnhancedSyncOff", "Unexpected AMD profile");
             return dedicated;
         }
 
         Lookup lookup(std::wstring_view area) const
         {
+            if (area == L"DAL") return dal;
             return area == L"TURBOSYNC" ? sync : graphics;
+        }
+
+        bool freeSyncDisabled() const
+        {
+            require(dal == Lookup::present, "Verify the AMD DAL property only after finding a mapping");
+            return freeSyncOff;
         }
 
         Lookup assign(std::wstring_view area, std::wstring_view profile)
@@ -33,6 +44,7 @@ void checkAmdSync()
             require(exists(area, profile) == Lookup::present && lookup(area) == Lookup::absent,
                     "Only bind an available AMD profile to an unconfigured application");
             ++writes;
+            if (area == L"DAL") return dal = bindResult;
             if (area == L"TURBOSYNC" && bindResult != Lookup::present) return bindResult;
             (area == L"TURBOSYNC" ? sync : graphics) = Lookup::present;
             return Lookup::present;
@@ -47,6 +59,27 @@ void checkAmdSync()
             return true;
         }
     };
+
+    Profiles configured{.sync = Lookup::present, .graphics = Lookup::present};
+    require(apply(configured) == Result::unchanged && applyFreeSync(configured) == Result::disabled
+            && configured.writes == 1 && configured.dal == Lookup::present,
+            "The Enhanced Sync exclusion and a 3D profile do not prevent the independent DAL binding");
+    require(applyFreeSync(configured) == Result::disabled && configured.writes == 1,
+            "Recheck the existing FreeSync property without assigning it again");
+    Profiles manual{.dal = Lookup::present, .freeSyncOff = false};
+    require(applyFreeSync(manual) == Result::unchanged && !manual.writes, "Preserve other DAL settings");
+    Profiles noDal{.freeSyncProfile = Lookup::absent};
+    require(applyFreeSync(noDal) == Result::unavailable && !noDal.writes,
+            "Do not create a 3D profile when the FreeSync exclusion is missing");
+    Profiles unreadableDal{.dal = Lookup::failed};
+    require(applyFreeSync(unreadableDal) == Result::unavailable && !unreadableDal.writes,
+            "Do not replace an unreadable DAL mapping");
+    Profiles failedDal{.bindResult = Lookup::failed};
+    require(applyFreeSync(failedDal) == Result::unavailable && failedDal.writes == 1,
+            "A failed binding cannot be reported as disabled");
+    Profiles notDisabled{.freeSyncOff = false};
+    require(applyFreeSync(notDisabled) == Result::unavailable && notDisabled.writes == 1,
+            "Verify FreeSyncForce before reporting success");
 
     Profiles normal;
     require(apply(normal) == Result::excluded && normal.writes == 1, "Prefer the built-in AMD exclusion");

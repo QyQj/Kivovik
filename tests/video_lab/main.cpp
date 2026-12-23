@@ -7,10 +7,13 @@
 
 import std;
 import kivovik.session;
+import kivovik.display_refresh;
 import video_lab.options;
 
 int main(int argc, char** argv)
 {
+    std::optional<kivovik::DisplayRefresh> refresh;
+    if (qEnvironmentVariableIsSet("KIVOVIK_CURSOR_DXGI")) refresh = kivovik::configureDisplayRefresh();
     QGuiApplication app(argc, argv);
     app.setApplicationName("Kivovik.VideoTest");
     QQuickStyle::setStyle("FluentWinUI3");
@@ -38,7 +41,7 @@ int main(int argc, char** argv)
     });
     cli.process(app);
     try {
-        const kivovik::SessionRuntime runtime;
+        const kivovik::SessionRuntime runtime(refresh);
         QTemporaryDir profile;
         if (!profile.isValid()) throw std::runtime_error("无法创建临时配对目录");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profile.path());

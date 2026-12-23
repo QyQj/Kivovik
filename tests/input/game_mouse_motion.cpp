@@ -1,11 +1,95 @@
 import std;
 import kivovik.game_mouse_motion;
+import kivovik.game_mouse_turn;
 import kivovik.input;
 import kivovik.tests;
 
 namespace kivovik::tests {
+namespace {
+void checkCursorTurn()
+{
+    const auto target = [](int x, int dx, int width) {
+        const auto absolute = cursorTurnCoordinate(x, dx, width);
+        require(absolute && *absolute >= 0 && *absolute <= 65535, "Normalize a valid cursor target");
+        return static_cast<int>(std::int64_t{*absolute} * width / 65536);
+    };
+    for (const int width : {1366, 1920, 2560, 3840}) {
+        for (int x = 0; x < width; ++x) {
+            for (const int dx : {-65535, -37, -1, 0, 1, 37, 65535})
+                require(target(x, dx, width) == std::clamp(x + dx, 0, width - 1),
+                        "Hit the requested physical pixel, including one-pixel steps and screen edges");
+        }
+    }
+    require(!cursorTurnCoordinate(0, 1, 0), "Reject missing display geometry");
+    int slow = 1280;
+    for (int i = 0; i < 400; ++i) slow = target(slow, 1, 2560);
+    require(slow == 1680 && target(1280, 400, 2560) == slow && target(1280, -400, 2560) == 880,
+            "Use the latest cursor origin after recentering and keep fast and slow travel equal");
+
+    std::vector<InputEvent> applied;
+    Playback playback([&](InputEvent event) { applied.push_back(event); return true; });
+    constexpr auto right = std::to_underlying(MouseButton::right);
+    constexpr InputEvent delta{InputKind::relativeMove, 173, -29, 7};
+    require(playback.apply(delta, true) && applied.back().kind == InputKind::relativeMove
+            && playback.apply({InputKind::buttonDown, right})
+            && playback.apply(delta, true) && applied.back().kind == InputKind::cursorDelta
+            && applied.back().x == delta.x && applied.back().y == delta.y && applied.back().modeGeneration == 7,
+            "Only route held right-button movement through cursor playback, without rescaling");
+    require(playback.apply(delta, false) && applied.back().kind == InputKind::relativeMove
+            && playback.apply({InputKind::absoluteMove, 100, 200}, true) && applied.back().kind == InputKind::absoluteMove
+            && playback.apply({InputKind::buttonUp, right}) && playback.apply(delta, true)
+            && applied.back().kind == InputKind::relativeMove, "Keep legacy, desktop and released movement intact");
+    require(!playback.apply({InputKind::cursorDelta, 12, 8}, true), "Disallow external cursor playback events");
+    std::cout << "Cursor turn: 400 single-pixel steps and one 400-pixel step both land at 1680.\n";
+}
+
+void checkGameMouseTurn()
+{
+    using namespace std::chrono_literals;
+    GameMouseTurn turn;
+    const auto now = GameMouseTurn::Clock::now();
+    constexpr InputEvent press{InputKind::absoluteMove, 12456, 43210};
+    const auto atPress = [&](const auto& position) {
+        return position && position->kind == InputKind::absoluteMove && position->x == press.x && position->y == press.y;
+    };
+    turn.press(MouseMode::desktop, press);
+    require(!turn.update(MouseMode::desktop) && !turn.anchor(), "Allow ordinary right drags to move freely");
+    turn.release(now);
+    require(!turn.update(MouseMode::desktop) && !turn.update(MouseMode::game) && !turn.anchor(),
+            "Never warp a desktop drag or a subsequent unrelated game session");
+
+    turn.press(MouseMode::desktop, press);
+    require(!turn.update(MouseMode::game) && atPress(turn.anchor()), "Pin only a confirmed game turn");
+    turn.release(now);
+    require(!turn.update(MouseMode::game) && atPress(turn.anchor()) && turn.ignoreRelativeMove(now + 40ms),
+            "Hold the press point while the host confirms the visible cursor");
+    require(atPress(turn.update(MouseMode::desktop)) && !turn.anchor() && !turn.ignoreRelativeMove(now + 50ms)
+            && !turn.update(MouseMode::desktop), "Restore the exact desktop press point once");
+
+    turn.press(MouseMode::desktop, press);
+    turn.update(MouseMode::game);
+    require(!turn.update(MouseMode::desktop) && atPress(turn.anchor()), "Wait for release if visibility changes first");
+    turn.release(now);
+    require(atPress(turn.update(MouseMode::desktop)), "Restore after the release edge in desktop mode");
+
+    turn.press(MouseMode::desktop, press);
+    turn.update(MouseMode::game);
+    turn.release(now);
+    require(!turn.ignoreRelativeMove(now + 150ms), "Do not freeze a game that keeps the cursor hidden");
+    turn.reset();
+    require(!turn.anchor() && !turn.update(MouseMode::desktop), "Cancel a pending restore on capture loss");
+    turn.press(MouseMode::game, press);
+    turn.update(MouseMode::game);
+    turn.release(now);
+    require(!turn.ignoreRelativeMove(now) && !turn.update(MouseMode::desktop),
+            "No stale desktop position when the press starts in game mode");
+}
+}
+
 void checkGameMouseMotion()
 {
+    checkCursorTurn();
+    checkGameMouseTurn();
     GameMouseMotion motion;
     const auto expect = [&](std::int32_t x, std::int32_t y, std::int32_t expectedX, std::int32_t expectedY) {
         require(motion.scale(x, y) == std::pair{expectedX, expectedY}, "Scale signed game mouse counts");
@@ -68,6 +152,13 @@ void checkGameMouseMotion()
     const auto early = motion.flush(t0 + relativeMoveCoalesceInterval + std::chrono::milliseconds(1));
     require(early && *early == std::pair<std::int32_t, std::int32_t>{7, 2} && !motion.hasPending(),
             "Flush pending relative counts immediately before a button or wheel event");
+    motion.setSpeedPercent(150);
+    for (const auto [x, scaled] : {std::pair{41, 61}, {41, 62}, {-41, -61}, {-41, -62}}) {
+        const auto step = motion.push(x, -x, t0, true);
+        require(step && *step == std::pair{scaled, -scaled} && !motion.hasPending(),
+                "Keep each scaled right drag report across a reversal");
+    }
+    require(!motion.push(2, 0, t0) && motion.hasPending(), "Resume coalescing after right release");
     std::cout << "Game mouse speed: scaling, coalescing, fractional counts, reset and bounds passed.\n";
 }
 }

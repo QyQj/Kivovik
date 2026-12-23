@@ -8,7 +8,7 @@ import std;
 
 namespace kivovik {
 namespace {
-bool submitWindows(InputEvent event)
+bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons)
 {
     INPUT input{};
     input.type = INPUT_MOUSE;
@@ -17,7 +17,21 @@ bool submitWindows(InputEvent event)
         input.mi.dx = event.x;
         input.mi.dy = event.y;
         input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        if (buttons.contains(std::to_underlying(MouseButton::right)))
+            input.mi.dwFlags |= MOUSEEVENTF_MOVE_NOCOALESCE;
         break;
+    case InputKind::cursorDelta: {
+        // A game can recenter its cursor between reports. Never integrate from our last target.
+        POINT origin{};
+        if (!GetPhysicalCursorPos(&origin)) return false;
+        const auto x = cursorTurnCoordinate(origin.x, event.x, GetSystemMetrics(SM_CXSCREEN));
+        const auto y = cursorTurnCoordinate(origin.y, event.y, GetSystemMetrics(SM_CYSCREEN));
+        if (!x || !y) return false;
+        input.mi.dx = *x;
+        input.mi.dy = *y;
+        input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        break;
+    }
     case InputKind::relativeMove:
         input.mi.dx = event.x;
         input.mi.dy = event.y;
@@ -75,10 +89,14 @@ std::int32_t normalizePixel(int position, int extent)
 }
 }
 
-Playback::Playback(Submit submit) : submit(submit ? std::move(submit) : submitWindows) {}
+Playback::Playback(Submit callback) : submit(std::move(callback))
+{
+    if (!submit) submit = [this](InputEvent event) { return submitWindows(event, buttons); };
+}
+
 Playback::~Playback() { releaseAll(); }
 
-bool Playback::apply(InputEvent event)
+bool Playback::apply(InputEvent event, bool cursorTurn)
 {
     switch (event.kind) {
     case InputKind::keyDown:
@@ -101,8 +119,13 @@ bool Playback::apply(InputEvent event)
     case InputKind::absoluteMove:
         return event.x >= 0 && event.x <= 65535 && event.y >= 0 && event.y <= 65535 && submit(event);
     case InputKind::relativeMove:
-        return event.x >= -maxRelativeMoveCounts && event.x <= maxRelativeMoveCounts
-            && event.y >= -maxRelativeMoveCounts && event.y <= maxRelativeMoveCounts && submit(event);
+        if (event.x < -maxRelativeMoveCounts || event.x > maxRelativeMoveCounts
+            || event.y < -maxRelativeMoveCounts || event.y > maxRelativeMoveCounts) return false;
+        if (cursorTurn && buttons.contains(std::to_underlying(MouseButton::right))) {
+            if (!event.x && !event.y) return true;
+            event.kind = InputKind::cursorDelta;
+        }
+        return submit(event);
     case InputKind::wheel:
         return event.x >= -32768 && event.x <= 32767 && (event.y == 0 || event.y == 1) && submit(event);
     default:
@@ -130,7 +153,7 @@ bool foregroundRequiresHigherIntegrity()
     return local && active && *active > *local;
 }
 
-std::optional<CursorAppearance> cursorChange(std::uintptr_t& lastHandle)
+std::optional<CursorAppearance> cursorChange(std::uintptr_t& lastHandle, bool useSystemArrow)
 {
     CURSORINFO pointer{sizeof(CURSORINFO)};
     if (!GetCursorInfo(&pointer)) return {};
@@ -140,6 +163,8 @@ std::optional<CursorAppearance> cursorChange(std::uintptr_t& lastHandle)
     const auto handle = reinterpret_cast<std::uintptr_t>(shape);
     if (handle == std::exchange(lastHandle, handle)) return {};
     if (!shape) return CursorAppearance{};
+    if (useSystemArrow && shape == LoadCursorW(nullptr, IDC_ARROW))
+        return CursorAppearance{.systemArrow = true};
 
     const auto copy = CopyIcon(shape);
     if (!copy) return CursorAppearance{};

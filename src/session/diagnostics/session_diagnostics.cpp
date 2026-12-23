@@ -44,6 +44,8 @@ void session_detail::Context::startTrace(const QUuid& id)
             break;
         }
     }
+    if (const auto refresh = displayRefreshSettings(); !incoming && !refresh.isEmpty())
+        start.insert("displayRefresh", refresh);
     recordStreamEvent(incoming, view.traceId, std::move(start));
 }
 
@@ -56,7 +58,7 @@ void Session::recordCapturePickup(const CapturePickup& pickup, CaptureBackend ba
 }
 
 void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emptyCaptures, int sessionLoopGapMs,
-                           std::optional<CapturePipelineStats> pipelineStats)
+                           int mouseMessageAgeMs, std::optional<CapturePipelineStats> pipelineStats)
 {
     auto& s = *impl;
     const auto now = Clock::now();
@@ -66,7 +68,16 @@ void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emp
         {"bitrateLimit", static_cast<qint64>(s.view.videoSettings.bitrate - s.view.audioReservedBps)}, {"codec", std::to_underlying(s.view.videoSettings.codec)}};
     sample.insert("transport", "ejystream-v2");
     sample.insert("inputCaptured", s.incoming ? s.remoteCaptured : s.view.capture == CaptureState::captured);
-    if (!s.incoming) sample.insert("inputAcquiring", s.view.capture == CaptureState::acquiring);
+    if (s.incoming) {
+        if (s.remoteCaptured) sample.insert("cursorTurn", s.cursorTurn);
+        const int playbackUs = s.maxInputPlaybackUs.exchange(-1);
+        if (playbackUs >= 0) sample.insert("inputPlaybackMaxUs", playbackUs);
+    } else {
+        sample.insert("inputAcquiring", s.view.capture == CaptureState::acquiring);
+        if (mouseMessageAgeMs >= 0) sample.insert("mouseMessageAgeMaxMs", mouseMessageAgeMs);
+        const int queueUs = s.input.takeMaxQueueWaitUs();
+        if (queueUs >= 0) sample.insert("inputQueueMaxUs", queueUs);
+    }
     sample.insert("roiEnabled", s.view.videoSettings.roiEnabled);
     sample.insert("packetLossPercent", s.view.videoPacketLossPercent ? QJsonValue(*s.view.videoPacketLossPercent) : QJsonValue());
     if (s.view.audioActive) {

@@ -6,7 +6,8 @@ export namespace kivovik {
 enum class InputKind : std::uint32_t {
     acquire = 1, acquired, release, released,
     chooseMode, modeChanged,
-    absoluteMove, relativeMove, keyDown, keyUp, buttonDown, buttonUp, wheel
+    absoluteMove, relativeMove, keyDown, keyUp, buttonDown, buttonUp, wheel,
+    cursorDelta // Local playback only. The wire accepts input events through wheel.
 };
 
 inline constexpr std::int32_t maxRelativeMoveCounts = 65535;
@@ -31,10 +32,11 @@ public:
     ~InputLink();
 
     std::uint16_t open(std::string_view localIpv4, std::string_view peerIpv4, const InputMasterKey& keys, bool host);
-    void setPeerPort(std::uint16_t port);
+    void setPeerPort(std::uint16_t port, bool desktopPositions = false);
     // After open, the input worker delivers buffered and subsequent events to this handler.
     void setReceiveHandler(std::function<void(InputEvent)> receive);
     bool isFlushTimerActive() const;
+    int takeMaxQueueWaitUs();
     bool hasFailed() const;
     void close();
     bool send(InputEvent event);
@@ -45,6 +47,15 @@ private:
     std::atomic<std::shared_ptr<Impl>> impl;
 };
 
+// Aim at the center of a physical pixel. Rounding to its left edge can lose a
+// one-pixel move on every report when the next origin is read from Windows.
+constexpr std::optional<std::int32_t> cursorTurnCoordinate(int origin, int delta, int extent)
+{
+    if (extent <= 0) return {};
+    const auto pixel = std::clamp<std::int64_t>(std::int64_t{origin} + delta, 0, extent - 1);
+    return static_cast<std::int32_t>(((2 * pixel + 1) * 32768) / extent);
+}
+
 class Playback {
 public:
     using Submit = std::function<bool(InputEvent)>;
@@ -54,7 +65,7 @@ public:
     Playback(const Playback&) = delete;
     Playback& operator=(const Playback&) = delete;
 
-    bool apply(InputEvent event);
+    bool apply(InputEvent event, bool cursorTurn = false);
     bool releaseAll();
 
 private:
@@ -84,6 +95,7 @@ struct CursorAppearance {
     int hotX = 0;
     int hotY = 0;
     std::vector<std::uint32_t> premultipliedArgb;
+    bool systemArrow = false;
 };
 
 constexpr bool validCursorGeometry(int width, int height, int hotX, int hotY)
@@ -93,6 +105,6 @@ constexpr bool validCursorGeometry(int width, int height, int hotX, int hotY)
 }
 
 std::optional<PointerState> observePointer();
-std::optional<CursorAppearance> cursorChange(std::uintptr_t& lastHandle);
+std::optional<CursorAppearance> cursorChange(std::uintptr_t& lastHandle, bool useSystemArrow);
 bool foregroundRequiresHigherIntegrity();
 }

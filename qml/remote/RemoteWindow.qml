@@ -29,7 +29,7 @@ ApplicationWindow {
     function fitRestoredWindow() {
         if (!sessionShown || visibility !== Window.Windowed || switching)
             return
-        fitOnFirstFrame = bridge.desktopSource.length === 0
+        fitOnFirstFrame = !surface.hasFrame
         bridge.fitRemoteWindow(remoteWindow, titleBar.implicitHeight)
     }
 
@@ -37,14 +37,6 @@ ApplicationWindow {
         id: restoreFit
         interval: 32
         onTriggered: remoteWindow.fitRestoredWindow()
-    }
-
-    Connections {
-        target: remoteWindow.fitOnFirstFrame ? remoteWindow.bridge : null
-        function onDesktopChanged() {
-            if (remoteWindow.fitOnFirstFrame && remoteWindow.bridge.desktopSource.length > 0)
-                remoteWindow.fitRestoredWindow()
-        }
     }
 
     function openFiles() {
@@ -171,6 +163,10 @@ ApplicationWindow {
         }
         RemoteDesktopSurface {
             id: surface
+            onHasFrameChanged: {
+                if (hasFrame && remoteWindow.fitOnFirstFrame)
+                    remoteWindow.fitRestoredWindow()
+            }
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.maximumWidth: remoteWindow.visibility === Window.Maximized ? remoteWindow.screen.width : -1

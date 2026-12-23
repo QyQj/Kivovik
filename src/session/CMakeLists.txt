@@ -9,6 +9,8 @@ target_sources(kivovik_core
         control/session_identity.cpp
         control/session_listener.cpp
         diagnostics/stream_log.cpp
+        diagnostics/cursor_motion.cpp
+        diagnostics/cursor_output.cpp
         service/capture_worker.cpp
         service/service_loop.cpp
     PRIVATE
@@ -21,6 +23,7 @@ target_sources(kivovik_core
         control/session_files.cpp
         control/session_input.cpp
         control/session_reconnect.cpp
+        diagnostics/controller_cursor.cpp
         diagnostics/diagnostics.cpp
         diagnostics/session_diagnostics.cpp
         service/service.cpp

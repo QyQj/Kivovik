@@ -140,18 +140,158 @@ void checkBlockedInputThread(const InputMasterKey& keys)
               << std::chrono::duration_cast<std::chrono::microseconds>(latest - submitted).count() << " us.\n";
 }
 
-void checkDesktopDrag(const InputMasterKey& keys)
+void checkDesktopBacklog(const InputMasterKey& keys)
+{
+    std::promise<void> entered, resume, released;
+    auto queued = resume.get_future();
+    std::vector<InputEvent> events;
+    InputLink controller, host;
+    const auto from = controller.open("127.0.0.1", "127.0.0.1", keys, false);
+    const auto to = host.open("127.0.0.1", "127.0.0.1", keys, true);
+    require(from && to, "Open stalled drag loopback");
+    controller.setPeerPort(to, true);
+    host.setPeerPort(from);
+    host.setReceiveHandler([&](InputEvent event) {
+        events.push_back(event);
+        if (event.kind == InputKind::buttonDown) {
+            entered.set_value();
+            queued.wait_for(1s);
+        }
+        if (event.kind == InputKind::buttonUp) released.set_value();
+    });
+    require(controller.send({InputKind::buttonDown, 1, 0, 1})
+            && entered.get_future().wait_for(1s) == std::future_status::ready, "Pause receiver during drag");
+    // A 1 ms sleep can wake a whole Windows timer tick late, bunching the reports.
+    const auto start = InputClock::now();
+    for (int i = 0; i < 32; ++i) {
+        while (InputClock::now() < start + i * 1ms) std::this_thread::yield();
+        require(controller.send({InputKind::absoluteMove, 100 + i, 500, 1}), "Drag while receiver is stalled");
+    }
+    require(controller.send({InputKind::buttonUp, 1, 0, 1}), "End stalled drag");
+    std::this_thread::sleep_for(5ms);
+    const auto resumed = InputClock::now();
+    resume.set_value();
+    require(released.get_future().wait_for(1s) == std::future_status::ready, "Receive release after stall");
+    const auto delay = std::chrono::duration_cast<std::chrono::microseconds>(InputClock::now() - resumed);
+    require(controller.takeMaxQueueWaitUs() >= 0 && controller.takeMaxQueueWaitUs() == -1,
+            "Read and reset the peak sender queue wait");
+    host.close();
+    controller.close();
+    require(events.size() >= 2, "Receive both button edges");
+    std::cout << "Stalled left drag: " << events.size() - 2 << " positions, first x " << events[1].x
+              << ", release after resume " << delay.count() << " us.\n";
+    require(events.size() == 3 && events[1].x == 131 && events[1].kind == InputKind::absoluteMove,
+            "Skip obsolete drag positions but preserve the landing point");
+}
+
+void checkDesktopLoss(const InputMasterKey& keys)
 {
     std::vector<InputEvent> events;
+    InputLink controller, host;
+    const auto from = controller.open("127.0.0.1", "127.0.0.1", keys, false);
+    const auto to = host.open("127.0.0.1", "127.0.0.1", keys, true);
+    QUdpSocket relay;
+    relay.setProxy(QNetworkProxy::NoProxy);
+    require(from && to && relay.bind(QHostAddress::LocalHost, 0), "Open desktop loss relay");
+    controller.setPeerPort(relay.localPort(), true);
+    host.setPeerPort(relay.localPort());
+    const auto channels = stream::deriveSessionKeys(std::as_bytes(std::span(keys)));
+    stream::PacketProtection inspect(channels.inputH2C, channels.inputC2H);
+    const auto packet = [&](int channel, int sequence) {
+        const auto deadline = InputClock::now() + 200ms;
+        while (InputClock::now() < deadline) {
+            if (!relay.hasPendingDatagrams() && !relay.waitForReadyRead(10)) continue;
+            const auto datagram = relay.receiveDatagram();
+            if (datagram.senderPort() != from) continue;
+            const auto bytes = datagram.data();
+            const auto wire = std::as_bytes(std::span(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+            std::array<std::byte, 1024> payload;
+            const auto plain = inspect.open(wire, payload);
+            require(plain && plain->payload.size() >= 24, "Inspect desktop datagram");
+            // The test uses single-byte sequence numbers. KCP encodes SN little-endian at offset 12.
+            if (std::to_integer<int>(payload[0]) == channel
+                && std::to_integer<int>(payload[channel == 3 ? 7 : 12]) == sequence) return bytes;
+        }
+        throw std::runtime_error("Missing desktop datagram");
+    };
+    const auto forward = [&](const QByteArray& bytes) {
+        require(relay.writeDatagram(bytes, QHostAddress::LocalHost, to) == bytes.size(), "Forward desktop datagram");
+    };
+    const auto drain = [&] {
+        require(host.service([&](InputEvent event) { events.push_back(event); }), "Read delivered positions");
+    };
+    require(controller.send({InputKind::absoluteMove, 10, 20, 1}), "Send a position to withhold");
+    const auto old = packet(3, 1);
+    require(controller.send({InputKind::absoluteMove, 50, 60, 1}), "Send a newer position");
+    forward(packet(3, 2));
+    std::this_thread::sleep_for(10ms);
+    drain();
+    std::cout << "Desktop loss: " << events.size() << " positions before the missing packet returned.\n";
+    require(events.size() == 1 && events[0].x == 50, "Do not wait for a missing desktop position");
+    forward(old);
+    std::this_thread::sleep_for(10ms);
+    drain();
+    require(events.size() == 1, "Ignore late desktop positions");
+
+    require(controller.send({InputKind::absoluteMove, 70, 80, 1})
+            && controller.send({InputKind::buttonDown, 1, 0, 1})
+            && controller.send({InputKind::absoluteMove, 90, 100, 1}), "Queue click and drag");
+    const auto down = packet(0, 0); // Drop the position at press.
+    forward(packet(3, 4));
+    std::this_thread::sleep_for(5ms);
+    drain();
+    require(events.size() == 1, "Hold drag position until its press arrives");
+    forward(down);
+    const auto awaitCount = [&](std::size_t expected) {
+        const auto end = InputClock::now() + 200ms;
+        while (events.size() < expected && InputClock::now() < end) {
+            std::this_thread::sleep_for(1ms);
+            drain();
+        }
+        require(events.size() == expected, "Receive desktop events once in order");
+    };
+    awaitCount(4);
+    require(events[1].x == 70 && events[2].kind == InputKind::buttonDown && events[3].x == 90,
+            "Repair the press position before applying the held drag");
+    require(controller.send({InputKind::absoluteMove, 110, 120, 1})
+            && controller.send({InputKind::buttonUp, 1, 0, 1})
+            && controller.send({InputKind::absoluteMove, 130, 140, 1}), "Queue release and hover");
+    const auto landing = packet(3, 5);
+    const auto up = packet(0, 1);
+    forward(packet(3, 6));
+    forward(up);
+    forward(landing);
+    awaitCount(7);
+    require(events[4].x == 110 && events[5].kind == InputKind::buttonUp && events[6].x == 130,
+            "Repair the landing point and discard the late drag");
+    require(controller.send({InputKind::absoluteMove, 150, 160, 1})
+            && controller.send({InputKind::wheel, 120, 0, 1}), "Queue wheel with a new position");
+    packet(0, 2); // Lose both the position and the first reliable copy.
+    forward(packet(0, 2));
+    awaitCount(9);
+    require(events[7].x == 150 && events[8].kind == InputKind::wheel, "Deliver wheel at the exact position");
+    require(controller.send({InputKind::absoluteMove, 170, 180, 1}), "Send a final hover");
+    packet(3, 8);
+    forward(packet(3, 8));
+    awaitCount(10);
+    require(events[9].x == 170, "Recover a missing final hover without further movement");
+}
+
+void checkDesktopDrag(const InputMasterKey& keys, bool desktopPositions)
+{
+    std::vector<InputEvent> events;
+    std::array<InputClock::time_point, 100> sent{};
+    std::vector<InputClock::time_point> received;
     std::promise<void> released;
     std::promise<void> tail;
     InputLink controller, host;
     const auto from = controller.open("127.0.0.1", "127.0.0.1", keys, false);
     const auto to = host.open("127.0.0.1", "127.0.0.1", keys, true);
     require(from && to, "Open desktop drag loopback");
-    controller.setPeerPort(to);
+    controller.setPeerPort(to, desktopPositions);
     host.setPeerPort(from);
     host.setReceiveHandler([&](InputEvent event) {
+        received.push_back(InputClock::now());
         events.push_back(event);
         if (event.kind == InputKind::buttonUp) released.set_value();
         if (event.kind == InputKind::absoluteMove && event.x == 999) tail.set_value();
@@ -160,10 +300,10 @@ void checkDesktopDrag(const InputMasterKey& keys)
             && controller.send({InputKind::buttonDown, 1, 0, 1}), "Press at the initial position");
     const auto start = InputClock::now();
     for (int i = 0; i < 100; ++i) {
-        std::this_thread::sleep_until(start + i * 1ms);
+        while (InputClock::now() < start + i * 1ms) std::this_thread::yield();
+        sent[i] = InputClock::now();
         require(controller.send({InputKind::absoluteMove, 100 + i, 200 + i, 1}), "Drag at 1000 Hz");
     }
-    const auto elapsed = InputClock::now() - start;
     require(controller.send({InputKind::absoluteMove, 500, 600, 1})
             && controller.send({InputKind::buttonUp, 1, 0, 1})
             && released.get_future().wait_for(1s) == std::future_status::ready, "Release at the final position");
@@ -178,8 +318,65 @@ void checkDesktopDrag(const InputMasterKey& keys)
     const auto landing = events[events.size() - 3];
     require(landing.kind == InputKind::absoluteMove && landing.x == 500 && landing.y == 600,
             "Apply the exact release position before button up");
-    require(events.size() - 5 <= elapsed / 4ms + 1, "Limit continuous desktop movement to 250 Hz");
-    std::cout << "Desktop drag: " << events.size() - 5 << " intermediate positions for 100 reports.\n";
+    std::vector<long long> ages;
+    for (std::size_t i = 2; i + 3 < events.size(); ++i) {
+        const auto& point = events[i];
+        require(point.kind == InputKind::absoluteMove && point.x >= 100 && point.x <= 199
+                && point.x > events[i - 1].x && point.y == point.x + 100,
+                "Never rewind the drag or cross a button edge");
+        ages.push_back(std::chrono::duration_cast<std::chrono::microseconds>(received[i] - sent[point.x - 100]).count());
+    }
+    require(!ages.empty() && ages.size() <= sent.size(), "Deliver positions during the drag");
+    std::ranges::sort(ages);
+    std::cout << (desktopPositions ? "Desktop UDP" : "Legacy KCP") << " left drag: " << ages.size()
+              << " updates for 100 reports, p95 " << ages[(ages.size() * 95 - 1) / 100]
+              << " us, max " << ages.back() << " us.\n";
+}
+
+void checkRightDrag(const InputMasterKey& keys)
+{
+    std::promise<void> entered, resume;
+    auto queued = resume.get_future();
+    InputLink controller, host;
+    const auto from = controller.open("127.0.0.1", "127.0.0.1", keys, false);
+    const auto to = host.open("127.0.0.1", "127.0.0.1", keys, true);
+    require(from && to, "Open right drag loopback");
+    controller.setPeerPort(to, true);
+    host.setPeerPort(from);
+    controller.setReceiveHandler([&](InputEvent) {
+        entered.set_value();
+        queued.wait_for(1s);
+    });
+    require(host.send({InputKind::wheel, 120}) && entered.get_future().wait_for(1s) == std::future_status::ready,
+            "Hold the sender until an entire right drag is queued");
+
+    constexpr auto right = std::to_underlying(MouseButton::right);
+    constexpr std::array path{1000, 1600, 2200, 1600, 1000};
+    constexpr auto left = std::to_underlying(MouseButton::left);
+    require(controller.send({InputKind::buttonDown, right, 0, 1})
+            && controller.send({InputKind::buttonDown, left, 0, 1})
+            && controller.send({InputKind::buttonUp, left, 0, 1}), "Keep right held through a left click");
+    for (const int x : path)
+        require(controller.send({InputKind::absoluteMove, x, 500, 1}), "Queue a fast turn and reversal");
+    require(controller.send({InputKind::buttonUp, right, 0, 1})
+            && controller.send({InputKind::absoluteMove, 1200, 500, 1})
+            && controller.send({InputKind::absoluteMove, 1300, 500, 1}), "Release and resume ordinary movement");
+    resume.set_value();
+
+    std::vector<InputEvent> events;
+    const auto deadline = InputClock::now() + 1s;
+    while ((events.empty() || events.back().x != 1300) && InputClock::now() < deadline) {
+        require(host.service([&](InputEvent e) { events.push_back(e); }), "Receive right drag");
+        std::this_thread::sleep_for(1ms);
+    }
+    require(events.size() == path.size() + 5 && events.front().kind == InputKind::buttonDown
+            && events.front().x == right && events[2].kind == InputKind::buttonUp && events[2].x == left
+            && events[path.size() + 3].kind == InputKind::buttonUp && events.back().x == 1300,
+            "Keep all right drag positions and coalesce only after release");
+    for (std::size_t i = 0; i < path.size(); ++i)
+        require(events[i + 3].kind == InputKind::absoluteMove && events[i + 3].x == path[i],
+                "Preserve the turn and reversal in order");
+    std::cout << "Right drag: kept all " << path.size() << " positions, coalesced after release.\n";
 }
 
 void checkNonHolRelativeMouse(const InputMasterKey& keys)
@@ -288,7 +485,11 @@ void checkInputLanes()
     for (unsigned i = 0; i < keys.size(); ++i) keys[i] = static_cast<std::uint8_t>(i + 1);
     checkLostDiscreteCopy(keys);
     checkBlockedInputThread(keys);
-    checkDesktopDrag(keys);
+    checkDesktopLoss(keys);
+    checkDesktopBacklog(keys);
+    checkDesktopDrag(keys, true);
+    checkDesktopDrag(keys, false);
+    checkRightDrag(keys);
     checkNonHolRelativeMouse(keys);
     InputLink controller, host;
     const auto from = controller.open("127.0.0.1", "127.0.0.1", keys, false);

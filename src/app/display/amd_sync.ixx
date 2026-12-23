@@ -1,10 +1,27 @@
 export module kivovik.amd_sync;
 
+import std;
+
 export namespace kivovik::amd_sync {
-void configure();
+std::string configure();
 
 enum class Lookup { absent, present, failed };
 enum class Result { unchanged, excluded, disabled, unavailable };
+
+// FreeSync uses its own driver area, independently of Enhanced Sync and user 3D profiles.
+template<class Profiles>
+Result applyFreeSync(Profiles& profiles)
+{
+    constexpr auto area = L"DAL";
+    constexpr auto off = L"FreeSyncForceDisableGaming";
+    const auto current = profiles.lookup(area);
+    if (current == Lookup::failed) return Result::unavailable;
+    if (current == Lookup::present)
+        return profiles.freeSyncDisabled() ? Result::disabled : Result::unchanged;
+    if (profiles.exists(area, off) != Lookup::present || profiles.assign(area, off) != Lookup::present)
+        return Result::unavailable;
+    return profiles.freeSyncDisabled() ? Result::disabled : Result::unavailable;
+}
 
 // Keep an existing application mapping intact, including user-created 3D settings.
 template<class Profiles>

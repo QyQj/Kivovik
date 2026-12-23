@@ -17,6 +17,7 @@ target_sources(kivovik_core
 target_sources(kivovik_phase_one_tests
     PRIVATE FILE_SET CXX_MODULES FILES
         test_support.ixx
+        video_lab/run_result.ixx
     PRIVATE
         phase_one.cpp
         audio/local_audio.cpp
@@ -27,6 +28,8 @@ target_sources(kivovik_phase_one_tests
         test_support.cpp
         input/game_mouse_motion.cpp
         input/keyboard_route.cpp
+        input/paste_directory.cpp
+        video_lab/run_result.cpp
         session/background_host.cpp
         session/clipboard.cpp
         session/connection_metrics.cpp

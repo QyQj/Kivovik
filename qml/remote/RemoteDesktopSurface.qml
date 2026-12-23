@@ -8,16 +8,17 @@ Rectangle {
     required property bool dropAvailable
     property alias dropTarget: dropArea
     property alias inputTarget: inputArea
-    color: desktop.visible ? "black" : palette.window
+    readonly property bool hasFrame: desktop.width > 0 && desktop.height > 0
+    color: hasFrame ? "black" : palette.window
 
-    Image {
+    Item {
         id: desktop
-        anchors.fill: parent
-        source: surface.bridge.desktopSource
-        fillMode: Image.PreserveAspectFit
-        cache: false
-        retainWhileLoading: true
-        visible: status === Image.Ready
+        anchors.centerIn: parent
+        anchors.alignWhenCentered: false
+        width: surface.bridge.desktopItem.implicitWidth
+        height: surface.bridge.desktopItem.implicitHeight
+        scale: surface.hasFrame ? Math.min(surface.width / width, surface.height / height) : 1
+        children: [surface.bridge.desktopItem]
         Accessible.role: Accessible.Graphic
         Accessible.name: qsTr("远端主显示器")
     }
@@ -27,9 +28,8 @@ Rectangle {
         anchors.centerIn: parent
         width: parent.width - 32
         spacing: 16
-        visible: !desktop.visible && surface.bridge.controlling && !surface.bridge.recoveryStage
+        visible: !surface.hasFrame && surface.bridge.controlling && !surface.bridge.recoveryStage
         readonly property string errorMessage: surface.bridge.desktopMessage
-            || (desktop.status === Image.Error ? qsTr("无法显示远端画面。") : "")
 
         BusyIndicator {
             objectName: "desktopLoadingIndicator"
@@ -50,7 +50,6 @@ Rectangle {
             font.weight: Font.Medium
             text: {
                 if (loading.errorMessage) return loading.errorMessage
-                if (desktop.status === Image.Loading) return qsTr("正在显示远端画面…")
                 switch (surface.bridge.desktopLoadingStage) {
                 case "display": return qsTr("正在初始化显示设备…")
                 case "decoders": return qsTr("正在检测本机解码能力…")
@@ -75,7 +74,7 @@ Rectangle {
             surface.bridge.inputNotice,
             surface.bridge.files.directNotice,
             surface.bridge.videoSettingsPending
-                ? (desktop.visible ? qsTr("正在应用画面设置…") : "")
+                ? (surface.hasFrame ? qsTr("正在应用画面设置…") : "")
                 : surface.bridge.videoSettingsNotice
         ].join("\n").split("\n").filter(line => line.length > 0)
     }
@@ -85,15 +84,16 @@ Rectangle {
         objectName: "remoteFileDrop"
         anchors.fill: inputArea
         bridge: surface.bridge
-        enabled: surface.dropAvailable && desktop.visible && !surface.bridge.files.busy
+        enabled: surface.dropAvailable && surface.hasFrame && !surface.bridge.files.busy
     }
 
     MouseArea {
         id: inputArea
         anchors.centerIn: parent
-        width: desktop.paintedWidth
-        height: desktop.paintedHeight
-        enabled: surface.inputAvailable && desktop.visible && !dropArea.confirming && !dropArea.containsDrag
+        anchors.alignWhenCentered: false
+        width: desktop.width * desktop.scale
+        height: desktop.height * desktop.scale
+        enabled: surface.inputAvailable && surface.hasFrame && !dropArea.confirming && !dropArea.containsDrag
         hoverEnabled: true
         readonly property bool pointerInVideo: enabled && containsMouse
         readonly property bool capturing: surface.bridge.capturing

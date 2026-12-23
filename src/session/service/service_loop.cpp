@@ -316,7 +316,7 @@ private:
             const auto state = (waitingForSend || pendingFrame) ? "packet_pacing" : capturing ? "capturing"
                 : imagesWithoutOutput ? "encoder_pending" : emptyCaptures ? "no_encoded_frame" : "scheduled";
             session->sampleStream(state, capturing ? streamElapsedMs(captureStarted, now) : 0, emptyCaptures,
-                std::exchange(longestTickMs, 0), pipelineStats);
+                std::exchange(longestTickMs, 0), captureWorker.controller.mouseMessageAgeMs.exchange(-1), pipelineStats);
             lastTraceSample = now;
         }
         if (!hosting || capturing || pendingFrame || (now < nextCapture && !pipelineOutputReady)) return;

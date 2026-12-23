@@ -1,12 +1,12 @@
 module;
 #include <windows.h>
 #include <QObject>
-#include <QPointer>
 
 module kivovik.clipboard_sync:file_paste;
 
 import std;
 import kivovik.session;
+import kivovik.paste_directory;
 import kivovik.shell_folder;
 
 namespace kivovik {
@@ -17,6 +17,7 @@ class FilePaste final : public QObject {
     bool pressed = false;
     DWORD sequence = 0;
     FileRequest download;
+    PasteDirectory directory;
 
     static LRESULT CALLBACK route(int code, WPARAM message, LPARAM data)
     {
@@ -37,16 +38,14 @@ class FilePaste final : public QObject {
         const auto view = files::shellView();
         if (!view) return false;
         pressed = true;
-        QMetaObject::invokeMethod(this, [this, view, stamp = sequence] {
-            if (!hook || stamp != sequence || view != files::shellView()) return;
-            QPointer<FilePaste> guard(this);
-            auto directory = files::shellDirectory(view);
-            if (!guard || !hook || stamp != sequence || sequence != GetClipboardSequenceNumber()
-                || view != files::shellView()) return;
+        directory.request(view, files::shellDirectory, [this, view, stamp = sequence] {
+            return hook && stamp == sequence && stamp == GetClipboardSequenceNumber()
+                && view == files::shellView();
+        }, [this](std::wstring path) {
             auto task = download;
-            task.localDirectory = std::move(directory);
+            task.localDirectory = std::move(path);
             start(std::move(task));
-        }, Qt::QueuedConnection);
+        });
         return true;
     }
 
@@ -57,6 +56,7 @@ public:
 
     void clear()
     {
+        directory.cancel();
         if (hook) UnhookWindowsHookEx(std::exchange(hook, nullptr));
         if (current == this) current = nullptr;
         pressed = false;

@@ -7,6 +7,7 @@
 import std;
 import video_lab.options;
 import video_lab.source;
+import video_lab.run_result;
 
 using namespace kivovik;
 
@@ -30,12 +31,17 @@ public:
             if (!running()) return;
             readClient();
             const auto error = QString::fromUtf8(client.readAllStandardError()).trimmed();
-            if (result == QProcess::NormalExit && !code && presented) finish(tr("接收端已结束，已验证硬编和硬解。"), 0);
+            const int statusCode = run.childExit(result == QProcess::NormalExit, code);
+            if (statusCode == 0) finish(tr("接收端已结束，已验证硬编和硬解。"), 0);
+            else if (statusCode == lab::RunResult::cancelled) finish(tr("接收端已取消限时测试。"), statusCode);
             else finish(error.isEmpty() ? tr("接收端未完成硬件验证。") : error.right(450), 1);
         });
     }
 
     ~Host() override { stop(); }
+
+    Q_INVOKABLE void closing() { run.close(); }
+    int exitCode(int code) const { return run.exitCode(code); }
 
     QStringList adapters() const
     {
@@ -72,7 +78,7 @@ public:
 
     void launch()
     {
-        presented = false;
+        run = {options.seconds > 0 && !manual()};
         hosting = false;
         loggedTrace.clear();
         encoderVerified = false;
@@ -137,7 +143,7 @@ private:
     QString status = tr("仅在本机传输模拟画面，不采集桌面。");
     QString pairing;
     QByteArray peerCode;
-    bool presented = false;
+    lab::RunResult run{options.seconds > 0 && !manual()};
     bool hosting = false;
     std::string loggedTrace;
     bool encoderVerified = false;
@@ -148,14 +154,16 @@ private:
             const auto line = client.readLine().trimmed();
             if (line.startsWith("PAIR ")) peerCode = line.mid(5);
             else {
-                if (line.startsWith("READY ")) presented = true;
-                std::cout << line.toStdString() << std::endl;
+                const auto text = line.toStdString();
+                run.observe(text);
+                std::cout << text << std::endl;
             }
         }
     }
 
     void finish(const QString& message, int code)
     {
+        code = run.finish(code);
         stop();
         status = message;
         emit changed();
@@ -234,7 +242,7 @@ int runHost(lab::Options options)
             QCoreApplication::exit(1);
         }
     });
-    return QCoreApplication::exec();
+    return host.exitCode(QCoreApplication::exec());
 }
 
 #include "host.moc"

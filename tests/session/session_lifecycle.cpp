@@ -303,9 +303,14 @@ void checkInputRejection()
     static_assert(mouseModeForPointer(MouseMode::desktop, hidden, MouseMode::game) == MouseMode::desktop);
 
     std::vector<InputKind> submitted;
+    std::promise<void> dragEnded, rightPressed, turnApplied;
     Session controller(L"rejection-controller");
     Session host(L"rejection-host", [&](InputEvent event) {
         submitted.push_back(event.kind);
+        if (event.kind == InputKind::buttonUp && submitted.size() == 7) dragEnded.set_value();
+        if (event.kind == InputKind::buttonDown && event.x == std::to_underlying(MouseButton::right))
+            rightPressed.set_value();
+        if (event.kind == InputKind::cursorDelta) turnApplied.set_value();
         return event.kind != InputKind::relativeMove;
     }, AuthorizationPolicy::explicitApproval);
     const auto port = freePort();
@@ -323,7 +328,38 @@ void checkInputRejection()
             "Release held buttons after rejected playback");
     require(host.status().state == SessionState::hosting && controller.status().state == SessionState::controlling,
             "Keep video and the authenticated session after playback rejection");
+    controller.chooseMode(MouseMode::desktop);
     capture(controller, host);
     require(controller.status().inputMessage.empty(), "Clear the rejection notice on successful reacquisition");
+    require(controller.status().mode == MouseMode::desktop, "Reacquire in desktop mode");
+    controller.sendInput({InputKind::absoluteMove, 100, 200});
+    controller.sendInput({InputKind::buttonDown, std::to_underlying(MouseButton::left)});
+    controller.sendInput({InputKind::absoluteMove, 300, 400});
+    controller.sendInput({InputKind::buttonUp, std::to_underlying(MouseButton::left)});
+    require(dragEnded.get_future().wait_for(std::chrono::seconds(1)) == std::future_status::ready,
+            "Deliver the desktop drag without servicing the session loop");
+    controller.releaseInput();
+    waitFor(controller, host, [&] { return controller.status().capture == CaptureState::released; },
+            "Close the desktop input worker");
+    require(submitted.size() == 7 && submitted[3] == InputKind::absoluteMove && submitted[4] == InputKind::buttonDown
+            && submitted[5] == InputKind::absoluteMove && submitted[6] == InputKind::buttonUp,
+            "Keep each mouse position before its button on a fresh capture");
+
+    controller.chooseMode(MouseMode::game);
+    controller.acquireInput(true);
+    waitFor(controller, host, [&] { return controller.status().capture == CaptureState::captured; },
+            "Acquire with cursor-based right turns");
+    require(controller.status().cursorTurnAvailable && controller.status().mode == MouseMode::game,
+            "Confirm cursor playback support and game mode");
+    controller.sendInput({InputKind::buttonDown, std::to_underlying(MouseButton::right)});
+    require(rightPressed.get_future().wait_for(1s) == std::future_status::ready, "Hold right before the turn");
+    controller.sendInput({InputKind::relativeMove, 27, -9});
+    require(turnApplied.get_future().wait_for(1s) == std::future_status::ready, "Negotiate cursor playback over TLS");
+    controller.releaseInput();
+    waitFor(controller, host, [&] { return controller.status().capture == CaptureState::released; },
+            "Release the right button on capture loss");
+    require(submitted.size() == 10 && submitted[7] == InputKind::buttonDown
+            && submitted[8] == InputKind::cursorDelta && submitted[9] == InputKind::buttonUp,
+            "Deliver exactly one cursor turn before releasing the held button");
 }
 }

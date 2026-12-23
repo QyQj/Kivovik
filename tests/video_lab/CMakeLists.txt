@@ -7,6 +7,7 @@ set_target_properties(kivovik_video_test PROPERTIES
 target_sources(kivovik_video_test PRIVATE FILE_SET CXX_MODULES FILES
     adapters.ixx
     options.ixx
+    run_result.ixx
     pattern.ixx
     source.ixx
 )

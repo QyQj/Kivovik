@@ -357,6 +357,8 @@ int main(int argc, char** argv)
         std::jthread encoders;
         if (app.arguments().contains("--startup-desktop") && !app.arguments().contains("--stall-hardware"))
             encoders = DesktopVideo::prepareEncoders(QDir::temp().filePath("Kivovik-startup-test").toStdWString());
+        checkPasteDirectory();
+        checkVideoLabResult();
         checkSettings();
         checkLocalAudio();
         checkGameMouseMotion();

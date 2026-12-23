@@ -8,20 +8,20 @@ class QSize;
 
 export import kivovik.codec_load;
 import kivovik.session;
-import kivovik.desktop_images;
+import kivovik.desktop_item;
 import std;
 
 namespace kivovik {
 
-export enum class DesktopEvent { frame, stats, codecLoad, diagnostics, status, releaseInput };
+export enum class DesktopEvent { frame, message, stats, codecLoad, diagnostics, status, releaseInput, textureError };
 
 export class DesktopPresentation {
 public:
-    DesktopPresentation(DesktopImages& images, SessionService& session, const SessionStatus& status,
+    DesktopPresentation(DesktopItem& item, SessionService& session, const SessionStatus& status,
                         std::function<void(DesktopEvent)> notify);
     ~DesktopPresentation();
 
-    void observeWindow(QQuickWindow* window);
+    void observeWindow(QQuickWindow* window, bool allowRefreshBoost = true);
     bool setMinimized(bool minimized);
     bool minimized() const;
     bool ready() const;
@@ -29,7 +29,6 @@ public:
     bool hasFrame() const;
     bool usesLocalCursor() const;
     QSize sourceSize() const;
-    QString source() const;
     QString loadingStage() const;
     const QString& message() const;
     const QString& diagnostics() const;
@@ -38,7 +37,7 @@ public:
 
     void resetVideo();
     void decodeDesktop(EncodedVideoFrame frame);
-    void sampleDesktopStats();
+    void sampleDesktopStats(std::string_view surfaceCursor);
     void refreshDesktopStats();
 
 

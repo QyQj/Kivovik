@@ -5,14 +5,16 @@ module;
 #include <QPointer>
 #include <QQuickWindow>
 #include <QSGRendererInterface>
+#include <QScreen>
 #include <QThread>
 #include <QTimer>
 
 module kivovik.desktop_presentation;
 
 import :worker;
+import :compositor_clock;
 import kivovik.session;
-import kivovik.desktop_images;
+import kivovik.desktop_item;
 import kivovik.video_preferences;
 import kivovik.presentation_queue;
 import std;
@@ -22,20 +24,20 @@ namespace kivovik {
 using Microsoft::WRL::ComPtr;
 
 struct DesktopPresentation::Impl : QObject {
-    Impl(DesktopImages& images, SessionService& session, const SessionStatus& status,
+    Impl(DesktopItem& item, SessionService& session, const SessionStatus& status,
                         std::function<void(DesktopEvent)> notify);
     ~Impl() override;
 
-    void observeWindow(QQuickWindow* window);
+    void observeWindow(QQuickWindow* window, bool allowRefreshBoost);
+    void updateWindowObservation();
     void stopObservingWindow();
     bool setMinimized(bool minimized);
     bool minimized() const { return remoteMinimized; }
     bool ready() const { return displayReady; }
     QQuickWindow* window() const { return remoteDisplay; }
-    bool hasFrame() const { return !desktopImages.size().isEmpty(); }
+    bool hasFrame() const { return !desktopItem.frameSize().isEmpty(); }
     bool usesLocalCursor() const { return displayedLocalCursor; }
     QSize sourceSize() const { return displayedSourceSize; }
-    QString source() const;
     QString loadingStage() const;
     const QString& message() const { return frameMessage; }
     const QString& diagnostics() const { return diagnosticText; }
@@ -44,19 +46,18 @@ struct DesktopPresentation::Impl : QObject {
 
     void resetVideo();
     void decodeDesktop(EncodedVideoFrame frame);
-    void sampleDesktopStats();
+    void sampleDesktopStats(std::string_view surfaceCursor);
     void refreshDesktopStats();
 
 private:
     using VideoClock = std::chrono::steady_clock;
 
-    DesktopImages& desktopImages;
+    DesktopItem& desktopItem;
     SessionService& session;
     const SessionStatus& view;
     std::function<void(DesktopEvent)> notify;
     Microsoft::WRL::ComPtr<ID3D11Device> displayDevice;
     bool displayReady = false;
-    quint64 frameNumber = 0;
     QString frameMessage;
     QString videoStats;
     VideoCodec displayedCodec = VideoCodec::h264;
@@ -77,6 +78,10 @@ private:
     VideoClock::time_point lastIdrRequest{};
     std::int64_t lastReceivedNumber = 0;
     QPointer<QQuickWindow> remoteDisplay;
+    bool refreshBoostEnabled = false;
+    CompositorClockBoost refreshBoost;
+    std::string currentSurfaceCursor;
+    ControllerCursorMonitor cursorMonitor;
     struct WindowObservation {
         std::mutex mutex;
         bool active = true;
@@ -142,6 +147,12 @@ private:
         displayedLoad = next;
         notify(DesktopEvent::codecLoad);
     }
+    void setFrameMessage(const QString& message)
+    {
+        if (frameMessage == message) return;
+        frameMessage = message;
+        notify(DesktopEvent::message);
+    }
     void clearDesktop(const QString& message = {});
 };
 
@@ -169,10 +180,14 @@ QString stageName(std::string_view stage)
 }
 }
 
-DesktopPresentation::Impl::Impl(DesktopImages& images, SessionService& session, const SessionStatus& status,
+DesktopPresentation::Impl::Impl(DesktopItem& item, SessionService& session, const SessionStatus& status,
                                          std::function<void(DesktopEvent)> notify)
-    : desktopImages(images), session(session), view(status), notify(std::move(notify)), videoWorker(new VideoWorker)
+    : desktopItem(item), session(session), view(status), notify(std::move(notify)), videoWorker(new VideoWorker)
 {
+    desktopItem.textureError = [this] {
+        clearDesktop(QStringLiteral("无法显示远端画面。"));
+        this->notify(DesktopEvent::textureError);
+    };
     presentationTimer.setSingleShot(true);
     presentationTimer.setTimerType(Qt::PreciseTimer);
     connect(&presentationTimer, &QTimer::timeout, this, [this] { pumpPresentation(); });
@@ -183,6 +198,7 @@ DesktopPresentation::Impl::Impl(DesktopImages& images, SessionService& session, 
 
 DesktopPresentation::Impl::~Impl()
 {
+    desktopItem.textureError = {};
     stopObservingWindow();
     videoThread.quit();
     videoThread.wait();
@@ -190,6 +206,8 @@ DesktopPresentation::Impl::~Impl()
 
 void DesktopPresentation::Impl::stopObservingWindow()
 {
+    refreshBoost.setTarget({});
+    cursorMonitor.observe({});
     if (!observation) return;
     if (remoteDisplay) disconnect(remoteDisplay, nullptr, this, nullptr);
     // A direct render-thread callback may already have passed Qt's disconnect check.
@@ -197,13 +215,18 @@ void DesktopPresentation::Impl::stopObservingWindow()
     observation->active = false;
 }
 
-void DesktopPresentation::Impl::observeWindow(QQuickWindow* window)
+void DesktopPresentation::Impl::observeWindow(QQuickWindow* window, bool allowRefreshBoost)
 {
     if (!window || remoteDisplay == window) return;
     stopObservingWindow();
     if (observation) setDisplayDevice({}, false);
     remoteDisplay = window;
+    refreshBoostEnabled = allowRefreshBoost;
     observation = std::make_shared<WindowObservation>();
+    connect(window, &QWindow::activeChanged, this, &Impl::updateWindowObservation);
+    connect(window, &QWindow::visibilityChanged, this, &Impl::updateWindowObservation);
+    connect(window, &QObject::destroyed, this, &Impl::updateWindowObservation);
+    updateWindowObservation();
     const auto observe = [this, window](auto signal, auto callback) {
         connect(window, signal, this, [token = observation, callback = std::move(callback)] {
             std::lock_guard lock(token->mutex);
@@ -275,6 +298,7 @@ bool DesktopPresentation::Impl::setMinimized(bool minimized)
 {
     if (remoteMinimized == minimized) return false;
     remoteMinimized = minimized;
+    updateWindowObservation();
     publishCodecLoad(true);
     if (controlling()) {
         session.post([minimized](Session& current) { current.setVideoPaused(minimized); });
@@ -294,12 +318,6 @@ bool DesktopPresentation::Impl::setMinimized(bool minimized)
     }
     if (controlling() && displayedSourceSize.isEmpty()) notify(DesktopEvent::status);
     return true;
-}
-
-QString DesktopPresentation::Impl::source() const
-{
-    if (desktopImages.size().isEmpty()) return {};
-    return QStringLiteral("image://desktop/") + QString::number(frameNumber);
 }
 
 QString DesktopPresentation::Impl::loadingStage() const
@@ -333,6 +351,8 @@ void DesktopPresentation::Impl::requestDecoderRefresh(std::string_view reason)
 
 void DesktopPresentation::Impl::resetVideo()
 {
+    currentSurfaceCursor.clear();
+    updateWindowObservation();
     ++videoEpoch;
     lastIdrRequest = {};
     requestDecoderRefresh("display_ready");
@@ -540,8 +560,7 @@ void DesktopPresentation::Impl::startDecode()
                 session.post([codec, chroma444, native, reason](Session& current) {
                     current.confirmVideoChroma(codec, chroma444, native, reason.toStdWString());
                 });
-                frameMessage = QStringLiteral("等待完整关键帧。") + reason;
-                notify(DesktopEvent::frame);
+                setFrameMessage(QStringLiteral("等待完整关键帧。") + reason);
             } else if (*result && !remoteMinimized) {
                 queuedPresent.emplace(QueuedPresent{std::move(**result), timing, codec, encoder, streamStart,
                     localCursor, chroma444, native, encodeTimeUs, fps, now});
@@ -610,7 +629,7 @@ void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCod
     const QSize encodedSize(image.width, image.height);
     const QSize sourceSize(image.sourceWidth ? image.sourceWidth : image.width,
         image.sourceHeight ? image.sourceHeight : image.height);
-    const bool sizeChanged = desktopImages.size() != encodedSize;
+    const bool sizeChanged = desktopItem.frameSize() != encodedSize;
     const bool sourceChanged = displayedSourceSize != sourceSize;
     const bool drsSwitch = usesVideoPipeline(codec) && displayedCodec == codec && sizeChanged && !sourceChanged;
     const bool streamChanged = (streamStart && !drsSwitch) || displayedCodec != codec
@@ -619,6 +638,7 @@ void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCod
     const bool decoderChanged = displayedHardwareDecode != image.hardwareDecoded || displayedGpuTexture != gpuTexture;
     displayedHardwareDecode = image.hardwareDecoded;
     displayedGpuTexture = gpuTexture;
+    const bool statusChanged = !hasFrame() || displayedLocalCursor != localCursor;
     displayedLocalCursor = localCursor;
     displayedCodec = codec;
     displayedChroma444 = chroma444;
@@ -626,9 +646,8 @@ void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCod
     displayedEncoder = encoder;
     displayedSourceSize = sourceSize;
     displayedDecodeTimeUs = image.decodeTimeUs;
-    desktopImages.setFrame(std::make_shared<DecodedVideoFrame>(std::move(image)));
-    frameMessage.clear();
-    ++frameNumber;
+    desktopItem.setFrame(std::make_shared<DecodedVideoFrame>(std::move(image)));
+    if (!frameMessage.isEmpty()) setFrameMessage({});
     displayedEncodeTimeUs = encodeTimeUs;
     const auto now = VideoClock::now();
     if (streamChanged || sourceChanged) {
@@ -643,13 +662,34 @@ void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCod
     if (streamChanged || sourceChanged || sizeChanged || decoderChanged) refreshDesktopStats();
     ++decodedThisSecond;
     notify(DesktopEvent::frame);
-    notify(DesktopEvent::status);
+    if (statusChanged) notify(DesktopEvent::status);
 }
 
-void DesktopPresentation::Impl::sampleDesktopStats()
+void DesktopPresentation::Impl::updateWindowObservation()
+{
+    const bool visible = controlling() && !remoteMinimized && remoteDisplay && remoteDisplay->isVisible()
+        && remoteDisplay->visibility() != QWindow::Minimized && remoteDisplay->isExposed() && remoteDisplay->screen();
+    const auto window = visible ? reinterpret_cast<HWND>(remoteDisplay->winId()) : nullptr;
+    const bool foreground = window && GetForegroundWindow() == window;
+    const bool boost = refreshBoostEnabled && foreground && remoteDisplay->isActive() && view.recovery == RecoveryStage::none;
+    refreshBoost.setTarget(boost ? std::string_view(view.traceId) : std::string_view{});
+    if (window && !currentSurfaceCursor.empty()) {
+        const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        cursorMonitor.observe({view.traceId, reinterpret_cast<std::uintptr_t>(monitor),
+            remoteDisplay->screen()->refreshRate(), view.capture == CaptureState::captured,
+            displayedLocalCursor, remoteDisplay->visibility() == QWindow::FullScreen, currentSurfaceCursor,
+            foreground, refreshBoost.held()});
+    } else {
+        cursorMonitor.observe({});
+    }
+}
+
+void DesktopPresentation::Impl::sampleDesktopStats(std::string_view surfaceCursor)
 {
     const auto now = VideoClock::now();
     if (controlling()) session.controllerProgress().guiTick.store(now, std::memory_order_relaxed);
+    currentSurfaceCursor = surfaceCursor;
+    updateWindowObservation();
     if (controlling() && !remoteMinimized) {
         const auto age = streamElapsedMs(lastDesktopFrame == VideoClock::time_point{} ? watchingSince : lastDesktopFrame, now);
         QString waiting;
@@ -689,7 +729,7 @@ void DesktopPresentation::Impl::sampleDesktopStats()
         if (!waiting.isEmpty() && !recentStall.isEmpty()) waiting += QLatin1Char('\n');
         updateDiagnosticText(waiting + recentStall);
     }
-    if (remoteMinimized || desktopImages.size().isEmpty()) return;
+    if (remoteMinimized || !hasFrame()) return;
     const auto elapsed = std::chrono::duration<double>(now - lastFpsSample).count();
     if (elapsed < 1.0) return;
     publishCodecLoad();
@@ -726,7 +766,7 @@ void DesktopPresentation::Impl::refreshDesktopStats()
     const auto roundTrip = view.videoRoundTrip ? milliseconds(view.videoRoundTrip->count()) : missing;
     const auto encode = displayedEncodeTimeUs ? milliseconds(displayedEncodeTimeUs) : missing;
     const auto decode = displayedDecodeTimeUs ? milliseconds(displayedDecodeTimeUs) : missing;
-    const auto size = desktopImages.size();
+    const auto size = desktopItem.frameSize();
     auto resolution = QStringLiteral("%1×%2").arg(displayedSourceSize.width()).arg(displayedSourceSize.height());
     if (size != displayedSourceSize)
         resolution += QStringLiteral("（DRS %1×%2）").arg(size.width()).arg(size.height());
@@ -763,24 +803,24 @@ void DesktopPresentation::Impl::clearDesktop(const QString& message)
     publishCodecLoad(true);
     displayedLocalCursor = false;
     displayedSourceSize = {};
-    if (!desktopImages.size().isEmpty() || frameMessage != message) {
-        desktopImages.setFrame({});
-        frameMessage = message;
-        notify(DesktopEvent::frame);
-    }
+    if (hasFrame()) desktopItem.setFrame({});
+    setFrameMessage(message);
     if (!videoStats.isEmpty()) {
         videoStats.clear();
         notify(DesktopEvent::stats);
     }
 }
 
-DesktopPresentation::DesktopPresentation(DesktopImages& images, SessionService& session, const SessionStatus& status,
+DesktopPresentation::DesktopPresentation(DesktopItem& item, SessionService& session, const SessionStatus& status,
                                          std::function<void(DesktopEvent)> notify)
-    : impl(std::make_unique<Impl>(images, session, status, std::move(notify))) {}
+    : impl(std::make_unique<Impl>(item, session, status, std::move(notify))) {}
 
 DesktopPresentation::~DesktopPresentation() = default;
 
-void DesktopPresentation::observeWindow(QQuickWindow* window) { impl->observeWindow(window); }
+void DesktopPresentation::observeWindow(QQuickWindow* window, bool allowRefreshBoost)
+{
+    impl->observeWindow(window, allowRefreshBoost);
+}
 bool DesktopPresentation::setMinimized(bool minimized) { return impl->setMinimized(minimized); }
 bool DesktopPresentation::minimized() const { return impl->minimized(); }
 bool DesktopPresentation::ready() const { return impl->ready(); }
@@ -788,7 +828,6 @@ QQuickWindow* DesktopPresentation::window() const { return impl->window(); }
 bool DesktopPresentation::hasFrame() const { return impl->hasFrame(); }
 bool DesktopPresentation::usesLocalCursor() const { return impl->usesLocalCursor(); }
 QSize DesktopPresentation::sourceSize() const { return impl->sourceSize(); }
-QString DesktopPresentation::source() const { return impl->source(); }
 QString DesktopPresentation::loadingStage() const { return impl->loadingStage(); }
 const QString& DesktopPresentation::message() const { return impl->message(); }
 const QString& DesktopPresentation::diagnostics() const { return impl->diagnostics(); }
@@ -796,6 +835,6 @@ const QString& DesktopPresentation::stats() const { return impl->stats(); }
 const CodecLoad& DesktopPresentation::codecLoad() const { return impl->codecLoad(); }
 void DesktopPresentation::resetVideo() { impl->resetVideo(); }
 void DesktopPresentation::decodeDesktop(EncodedVideoFrame frame) { impl->decodeDesktop(std::move(frame)); }
-void DesktopPresentation::sampleDesktopStats() { impl->sampleDesktopStats(); }
+void DesktopPresentation::sampleDesktopStats(std::string_view surfaceCursor) { impl->sampleDesktopStats(surfaceCursor); }
 void DesktopPresentation::refreshDesktopStats() { impl->refreshDesktopStats(); }
 }

@@ -23,6 +23,9 @@ Item {
         property bool videoSettingsPending: false
         property string videoSettingsNotice: ""
         property int shortcutMode: 0
+        property int preferredMouseMode: 0
+        property bool cursorTurn: true
+        property bool cursorTurnAvailable: true
         property int cursorRendering: 0
         property int gameMouseSpeedPercent: 100
         property int releases: 0
@@ -54,6 +57,9 @@ Item {
             testBridge.audioRequested = false
             testBridge.adaptiveAudio = false
             testBridge.audioPreference = 1
+            testBridge.preferredMouseMode = 0
+            testBridge.cursorTurn = true
+            testBridge.cursorTurnAvailable = true
             testBridge.shortcutMode = 0
             testBridge.requests = []
             testBridge.gameMouseSpeedPercent = 100
@@ -207,13 +213,74 @@ Item {
             clickOutside(menu)
             tryCompare(testBridge, "releases", 1)
         }
+        function test_mouseModeChoice() {
+            testBridge.gameMouseSpeedPercent = 45
+            const menu = openMenu()
+            const peripherals = menu.menuAt(4)
+            verify(!!peripherals, "Object exists")
+            mouseClick(menu.itemAt(4))
+            tryCompare(peripherals, "opened", true)
+            const modes = peripherals.menuAt(0)
+            verify(!!modes, "Object exists")
+            tryCompare(modes, "title", qsTr("鼠标模式"))
+            mouseClick(peripherals.itemAt(0))
+            tryCompare(modes, "opened", true)
+            tryCompare(modes, "count", 3)
+            tryCompare(modes.itemAt(0), "text", qsTr("自动切换"))
+            tryCompare(modes.itemAt(1), "text", qsTr("桌面指针"))
+            tryCompare(modes.itemAt(2), "text", qsTr("游戏鼠标"))
+            tryCompare(modes.itemAt(0), "checked", true)
+            for (const choice of [1, 2, 0]) {
+                mouseClick(modes.itemAt(choice))
+                tryCompare(testBridge, "preferredMouseMode", choice)
+                tryCompare(modes, "opened", true)
+                for (let i = 0; i < modes.count; ++i)
+                    tryCompare(modes.itemAt(i), "checked", i === choice)
+            }
+            tryCompare(testBridge, "gameMouseSpeedPercent", 45)
+            tryCompare(testBridge, "cursorRendering", 0)
+            tryCompare(testBridge, "requests", [])
+            clickOutside(menu)
+        }
+        function test_cursorTurnChoice() {
+            testBridge.preferredMouseMode = 2
+            testBridge.gameMouseSpeedPercent = 55
+            const menu = openMenu()
+            const peripherals = menu.menuAt(4)
+            verify(!!peripherals, "Object exists")
+            mouseClick(menu.itemAt(4))
+            tryCompare(peripherals, "opened", true)
+            const turns = peripherals.menuAt(4)
+            verify(!!turns, "Object exists")
+            tryCompare(turns, "title", qsTr("游戏右键转向"))
+            mouseClick(peripherals.itemAt(4))
+            tryCompare(turns, "opened", true)
+            tryCompare(turns, "count", 2)
+            tryCompare(turns.itemAt(0), "text", qsTr("指针位移"))
+            tryCompare(turns.itemAt(1), "text", qsTr("原始相对移动"))
+            for (const choice of [1, 0]) {
+                mouseClick(turns.itemAt(choice))
+                tryCompare(testBridge, "cursorTurn", choice === 0)
+                tryCompare(turns.itemAt(choice), "checked", true)
+                tryCompare(turns.itemAt(1 - choice), "checked", false)
+                tryCompare(testBridge, "preferredMouseMode", 2)
+                tryCompare(testBridge, "gameMouseSpeedPercent", 55)
+            }
+            testBridge.cursorTurnAvailable = false
+            tryCompare(turns.itemAt(0), "enabled", false)
+            tryCompare(turns.itemAt(1), "checked", true)
+            tryCompare(testBridge, "cursorTurn", true)
+            testBridge.cursorTurnAvailable = true
+            tryCompare(turns.itemAt(0), "checked", true)
+            clickOutside(menu)
+        }
         function test_shortcutChoice() {
             const menu = openMenu()
             const peripherals = menu.menuAt(4)
             mouseClick(menu.itemAt(4))
             tryCompare(peripherals, "opened", true)
-            const shortcuts = peripherals.menuAt(3)
-            mouseClick(peripherals.itemAt(3))
+            const shortcuts = peripherals.menuAt(5)
+            mouseClick(peripherals.itemAt(5))
             tryCompare(shortcuts, "opened", true)
             compare(shortcuts.count, 3)
             compare(shortcuts.itemAt(0).checked, true)
@@ -322,7 +389,7 @@ Item {
             const peripherals = menu.menuAt(4)
             mouseClick(menu.itemAt(4))
             tryCompare(peripherals, "opened", true)
-            const slider = openSlider(peripherals, 1)
+            const slider = openSlider(peripherals, 2)
             keyClick(Qt.Key_End)
             compare(slider.value, 300)
             const point = Qt.point(menu.margins / 2, Math.min(root.height, root.Window.window.height) / 2)
@@ -378,7 +445,7 @@ Item {
             verify(!!peripherals, "Object exists")
             mouseClick(menu.itemAt(4))
             tryCompare(peripherals, "opened", true)
-            const slider = openSlider(peripherals, 1)
+            const slider = openSlider(peripherals, 2)
             compare(slider.value, 100)
             keyClick(Qt.Key_Home)
             compare(slider.value, 10)
@@ -389,14 +456,14 @@ Item {
             compare(slider.value, Math.round(slider.value))
             compare(testBridge.gameMouseSpeedPercent, 100)
             const preview = slider.value
-            const apply = findChild(peripherals.menuAt(1), "applyButton")
+            const apply = findChild(peripherals.menuAt(2), "applyButton")
             verify(!!apply, "Object exists")
             mouseClick(apply)
             tryCompare(testBridge, "gameMouseSpeedPercent", preview)
             compare(menu.chainVisible, true)
-            compare(peripherals.menuAt(1).opened, true)
+            compare(peripherals.menuAt(2).opened, true)
             compare(testBridge.requests.length, 0)
-            mouseClick(peripherals.itemAt(2))
+            mouseClick(peripherals.itemAt(3))
             tryCompare(testBridge, "gameMouseSpeedPercent", 100)
             compare(menu.chainVisible, true)
             clickOutside(menu)

@@ -2,6 +2,7 @@
 target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES
         connection_metrics.ixx
+        files/paste_directory.ixx
         rate_guidance.ixx
         video_preferences.ixx
         display/amd_sync.ixx
@@ -16,13 +17,16 @@ target_sources(kivovik_core
 qt_add_library(kivovik_display STATIC)
 target_sources(kivovik_display
     PUBLIC FILE_SET CXX_MODULES FILES
-        display/desktop_images.ixx
+        display/display_refresh.ixx
+        display/desktop_item.ixx
         display/desktop_presentation.ixx
     PRIVATE FILE_SET display_partitions TYPE CXX_MODULES FILES
+        display/compositor_clock.cpp
         display/video_worker.cpp
     PRIVATE
-        display/desktop_image_provider.cpp
-        display/desktop_images.cpp
+        display/display_refresh.cpp
+        display/desktop_node.cpp
+        display/desktop_item.cpp
         display/desktop_presentation.cpp
 )
 set_property(TARGET kivovik_display PROPERTY CXX_SCAN_FOR_MODULES ON)

@@ -6,6 +6,15 @@ ControlMenu {
     title: qsTr("外设")
 
     SelectionMenu {
+        title: qsTr("鼠标模式")
+        options: [{label: qsTr("自动切换"), value: 0},
+                  {label: qsTr("桌面指针"), value: 1},
+                  {label: qsTr("游戏鼠标"), value: 2}]
+        selectedValue: root.bridge.preferredMouseMode
+        available: root.bridge.controlling
+        onChosen: option => root.bridge.preferredMouseMode = option.value
+    }
+    SelectionMenu {
         title: qsTr("鼠标显示方式")
         options: [{label: qsTr("传输被控端鼠标"), value: 0}, {label: qsTr("控制端绘制鼠标"), value: 1}]
         selectedValue: root.bridge.cursorRendering
@@ -26,6 +35,14 @@ ControlMenu {
         checkable: false
         enabled: root.bridge.gameMouseSpeedPercent !== 100
         onChosen: root.bridge.gameMouseSpeedPercent = 100
+    }
+    SelectionMenu {
+        title: root.bridge.cursorTurnAvailable ? qsTr("游戏右键转向") : qsTr("游戏右键转向（需更新被控端）")
+        options: [{label: qsTr("指针位移"), value: true},
+                  {label: qsTr("原始相对移动"), value: false}]
+        selectedValue: root.bridge.cursorTurnAvailable && root.bridge.cursorTurn
+        available: root.bridge.controlling && root.bridge.cursorTurnAvailable
+        onChosen: option => root.bridge.cursorTurn = option.value
     }
     SelectionMenu {
         title: qsTr("系统快捷键透传")

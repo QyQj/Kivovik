@@ -129,6 +129,7 @@ struct SessionStatus {
     std::wstring message;
     std::wstring inputMessage;
     MouseMode mode = MouseMode::desktop;
+    bool cursorTurnAvailable = true;
     VideoReceiveState videoReceiveState = VideoReceiveState::inactive;
     VideoSettings videoSettings;
     std::optional<VideoCapabilities> videoCapabilities;
@@ -187,7 +188,7 @@ public:
     void cancelFiles();
     FileProgress fileProgress() const;
 
-    void acquireInput();
+    void acquireInput(bool cursorTurn = false);
     void releaseInput();
     void chooseMode(MouseMode mode);
     void sendInput(InputEvent event);
@@ -214,7 +215,7 @@ public:
     void reportPresentation(const PresentationTiming& timing, std::string_view event);
     void recordCapturePickup(const CapturePickup& pickup, CaptureBackend backend);
     void sampleStream(std::string_view hostState, int captureAgeMs, int emptyCaptures, int sessionLoopGapMs,
-                      std::optional<CapturePipelineStats> pipelineStats = {});
+                      int mouseMessageAgeMs, std::optional<CapturePipelineStats> pipelineStats = {});
     void update();
 
 private:
@@ -229,8 +230,34 @@ struct SessionSnapshot {
     std::optional<ClipboardContent> clipboard;
 };
 
+struct CursorDisplay {
+    std::string traceId;
+    std::uintptr_t monitor = 0;
+    double refreshHz = 0;
+    bool inputCaptured = false;
+    bool localCursor = false;
+    bool fullscreen = false;
+    std::string surfaceCursor;
+    bool foreground = false;
+    bool boostHeld = false;
+
+    bool operator==(const CursorDisplay&) const = default;
+};
+
+class ControllerCursorMonitor {
+public:
+    ControllerCursorMonitor();
+    ~ControllerCursorMonitor();
+    void observe(CursorDisplay display);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+
 struct ControllerProgress {
     std::atomic<std::chrono::steady_clock::time_point> guiTick{};
+    std::atomic<int> mouseMessageAgeMs{-1};
     std::atomic<std::int64_t> dispatchedFrame = 0;
     std::atomic<std::int64_t> decodingFrame = 0;
     std::atomic<std::int64_t> decodedFrame = 0;

@@ -25,7 +25,9 @@ bool session_detail::Context::readCursor()
     const auto hotX = qFromBigEndian<quint16>(header.constData() + 5);
     const auto hotY = qFromBigEndian<quint16>(header.constData() + 7);
     const bool hidden = width == 0 && height == 0 && hotX == 0 && hotY == 0;
-    if (!hidden && !validCursorGeometry(width, height, hotX, hotY)) {
+    // A zero-size cursor with marker 1 selects the controller's native arrow.
+    const bool systemArrow = width == 0 && height == 0 && hotX == 1 && hotY == 0;
+    if (!hidden && !systemArrow && !validCursorGeometry(width, height, hotX, hotY)) {
         finish(L"收到无效的鼠标外观。");
         return false;
     }
@@ -35,6 +37,8 @@ bool session_detail::Context::readCursor()
     transport->skip(cursorHeaderBytes);
     if (hidden) {
         view.cursor.reset();
+    } else if (systemArrow) {
+        view.cursor = std::make_shared<CursorAppearance>(CursorAppearance{.systemArrow = true});
     } else {
         auto cursor = std::make_shared<CursorAppearance>(CursorAppearance{width, height, hotX, hotY});
         cursor->premultipliedArgb.resize(width * height);
@@ -60,8 +64,13 @@ quint16 session_detail::Context::openInput(const QByteArray& secret)
 
 void session_detail::Context::sendInputProtocol(InputEvent event, bool releaseAck)
 {
-    sendControl({{"type", "input"}, {"kind", static_cast<int>(event.kind)}, {"x", event.x}, {"y", event.y},
-                 {"generation", qint64(event.modeGeneration)}, {"releaseAck", releaseAck}});
+    QJsonObject message{{"type", "input"}, {"kind", static_cast<int>(event.kind)}, {"x", event.x}, {"y", event.y},
+                        {"generation", qint64(event.modeGeneration)}, {"releaseAck", releaseAck}};
+    if (event.kind == InputKind::acquired) {
+        message.insert("desktopPositions", true);
+        message.insert("supportsCursorTurn", true);
+    }
+    sendControl(message);
 }
 
 void session_detail::Context::publishMode(MouseMode mode, const std::optional<PointerState>& pointer)
@@ -111,7 +120,12 @@ void session_detail::Context::applyHostInput(InputEvent event, std::uint64_t epo
             if (event.modeGeneration != hostInputGeneration
                 || (event.kind == InputKind::relativeMove) != (hostInputMode == MouseMode::game)) return;
         }
-        if (playback.apply(event)) return;
+        const auto start = Clock::now();
+        const bool applied = playback.apply(event, cursorTurn);
+        const auto elapsedUs = static_cast<int>((Clock::now() - start) / std::chrono::microseconds(1));
+        if (elapsedUs > maxInputPlaybackUs.load(std::memory_order_relaxed))
+            maxInputPlaybackUs.store(elapsedUs, std::memory_order_relaxed);
+        if (applied) return;
         hostInputCaptured = false;
     }
     QMetaObject::invokeMethod(this, [this, epoch] {
@@ -242,7 +256,7 @@ void session_detail::Context::sampleCursor(Clock::time_point now)
         || transport->bytesToWrite() + transport->encryptedBytesToWrite() >= cursorWriteWindow)
         return;
     lastCursorSample = now;
-    const auto cursor = cursorChange(lastCursorHandle);
+    const auto cursor = cursorChange(lastCursorHandle, peerSystemArrow);
     if (!cursor) return;
 
     const auto pixels = std::as_bytes(std::span(cursor->premultipliedArgb));
@@ -250,7 +264,7 @@ void session_detail::Context::sampleCursor(Clock::time_point now)
     packet[0] = 'C';
     qToBigEndian<quint16>(cursor->width, packet.data() + 1);
     qToBigEndian<quint16>(cursor->height, packet.data() + 3);
-    qToBigEndian<quint16>(cursor->hotX, packet.data() + 5);
+    qToBigEndian<quint16>(cursor->systemArrow ? 1 : cursor->hotX, packet.data() + 5);
     qToBigEndian<quint16>(cursor->hotY, packet.data() + 7);
     std::ranges::copy(pixels, reinterpret_cast<std::byte*>(packet.data() + cursorHeaderBytes));
     transport->write(packet);
@@ -272,11 +286,16 @@ bool session_detail::Context::handleInputControl(const QJsonObject& message)
             releaseRemoteInput(InputReleaseReason::transportFailed);
             return true;
         }
+        cursorTurn = message.value("cursorTurn").toBool();
         input.setPeerPort(static_cast<quint16>(port));
+        peerSystemArrow = message.value("systemArrow").toBool();
         event.x = localPort;
     } else if (!incoming && event.kind == InputKind::acquired) {
         if (event.x < 1 || event.x > 65535) return false;
-        if (view.capture == CaptureState::acquiring) input.setPeerPort(static_cast<quint16>(event.x));
+        if (view.capture == CaptureState::acquiring) {
+            view.cursorTurnAvailable = message.value("supportsCursorTurn").toBool();
+            input.setPeerPort(static_cast<quint16>(event.x), message.value("desktopPositions").toBool());
+        }
     }
     if (incoming) receiveOnHost(event);
     else receiveOnController(event, message.value("releaseAck").toBool());
@@ -290,7 +309,7 @@ void session_detail::Context::stopSendingInput()
     sendInputProtocol({InputKind::release});
 }
 
-void Session::acquireInput()
+void Session::acquireInput(bool cursorTurn)
 {
     if (impl->view.state != SessionState::controlling
         || impl->reconnect || impl->view.capture != CaptureState::released) return;
@@ -305,7 +324,8 @@ void Session::acquireInput()
     }
     impl->view.capture = CaptureState::acquiring;
     impl->sendControl({{"type", "input"}, {"kind", static_cast<int>(InputKind::acquire)},
-                       {"port", port}, {"keys", session_detail::Context::hexField(secret)}});
+                       {"port", port}, {"keys", session_detail::Context::hexField(secret)},
+                       {"systemArrow", true}, {"cursorTurn", cursorTurn}});
 }
 
 void Session::releaseInput()

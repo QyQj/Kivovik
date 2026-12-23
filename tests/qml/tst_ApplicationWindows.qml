@@ -53,7 +53,7 @@ Item {
         property string initialAddress: ""
         property string discoveryText: ""
         property string statusText: ""
-        property string desktopSource: ""
+        readonly property Item desktopItem: Item {}
         property string desktopStats: ""
         property int connectionSeconds: 0
         property real controlRttMs: -1
@@ -68,6 +68,9 @@ Item {
         property string inputNotice: ""
         property string streamDiagnostic: ""
         property string videoSettingsNotice: ""
+        property int preferredMouseMode: 0
+        property bool cursorTurn: true
+        property bool cursorTurnAvailable: true
         property int cursorRendering: 0
         property int gameMouseSpeedPercent: 100
         property int shortcutMode: 0
@@ -117,7 +120,6 @@ Item {
             function listRemote(path) {}
             function reset() {}
         }
-        signal desktopChanged()
         property int fits: 0
         property int fitTitleHeight: 0
         function fitRemoteWindow(window, titleHeight) {
@@ -177,7 +179,7 @@ Item {
             bridge.capturing = bridge.inputEngaged = false
             bridge.listening = bridge.refuseListening = false
             bridge.statusText = ""
-            bridge.desktopSource = ""
+            bridge.desktopItem.implicitWidth = bridge.desktopItem.implicitHeight = 0
             bridge.desktopMessage = ""
             bridge.desktopLoadingStage = "display"
             bridge.desktopStats = ""
@@ -286,11 +288,37 @@ Item {
                 compare(label.text, message)
                 compare(spinner.running, true)
             }
-            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
-            bridge.desktopChanged()
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
             tryCompare(label, "visible", false)
             compare(spinner.running, false)
             tryCompare(drop, "enabled", true)
+        }
+        function test_desktopGeometry() {
+            connectAs(true)
+            tryCompare(remote, "visibility", Window.Maximized)
+            const frame = bridge.desktopItem
+            const area = bridge.inputArea
+            const drop = findChild(remote, "remoteFileDrop")
+            verify(!!frame.parent && !!area && !!drop, "Desktop item, pointer and drop target are attached")
+            for (const size of [Qt.size(1920, 1080), Qt.size(720, 1280), Qt.size(2560, 1080)]) {
+                frame.implicitWidth = size.width
+                frame.implicitHeight = size.height
+                tryVerify(() => area.enabled && area.width > 0 && area.height > 0)
+                const topLeft = frame.mapToItem(area, 0, 0)
+                const bottomRight = frame.mapToItem(area, frame.width, frame.height)
+                fuzzyCompare(topLeft.x, 0, 0.01)
+                fuzzyCompare(topLeft.y, 0, 0.01)
+                fuzzyCompare(bottomRight.x, area.width, 0.01)
+                fuzzyCompare(bottomRight.y, area.height, 0.01)
+                fuzzyCompare(area.width / area.height, size.width / size.height, 0.001)
+                compare(drop.width, area.width)
+                compare(drop.height, area.height)
+            }
+            frame.implicitWidth = frame.implicitHeight = 0
+            tryCompare(area, "enabled", false)
+            compare(drop.enabled, false)
+            compare(area.width, 0)
         }
         function test_desktopLoadingErrorAndRecovery() {
             connectAs(true)
@@ -322,8 +350,8 @@ Item {
             remote.requestActivate()
             tryCompare(remote, "active", true)
             tryCompare(remote, "height", remote.minimumHeight)
-            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
-            bridge.desktopChanged()
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
             const area = findChild(remote, "remoteFileDrop")
             verify(!!area, "Object exists")
             tryVerify(() => area.enabled && area.width > 50)
@@ -346,8 +374,8 @@ Item {
             const area = findChild(remote, "remoteFileDrop")
             verify(!!area, "Object exists")
             bridge.files.dropped = []
-            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
-            bridge.desktopChanged()
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
             tryVerify(() => area.enabled && area.width > 50 && area.height > 50)
             const paths = ["C:/example/文件.bin", "C:/example/资料"]
             bridge.files.desktopFiles(paths, -1, 20)
@@ -377,8 +405,8 @@ Item {
             tryCompare(remote, "visibility", Window.Maximized)
             waitForRendering(remote.contentItem)
             mouseMove(remote.contentItem, remote.width / 2, remote.height / 2)
-            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
-            bridge.desktopChanged()
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
             tryVerify(() => area.pointerInVideo && bridge.resumes > 0)
             area.forceActiveFocus()
             bridge.capturing = bridge.inputEngaged = true
@@ -397,8 +425,8 @@ Item {
             connectAs(true)
             tryCompare(remote, "visibility", Window.Maximized)
             tryCompare(remote, "active", true)
-            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
-            bridge.desktopChanged()
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
             const area = bridge.inputArea
             tryVerify(() => area.enabled && area.width > 50 && area.height > 50)
             for (const mode of [Window.Maximized, Window.Windowed]) {
@@ -409,6 +437,7 @@ Item {
                     remote.height = 540
                     tryVerify(() => area.height <= 540 && area.height > 300)
                 }
+                waitForRendering(remote.contentItem)
                 mouseMove(bridge.titleLabel, 50, 10)
                 tryCompare(area, "containsMouse", false)
                 const before = bridge.resumes
@@ -441,10 +470,11 @@ Item {
             compare(bridge.fitTitleHeight, 32)
             tryCompare(bridge.titleLabel, "height", bridge.fitTitleHeight)
 
-            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
-            bridge.desktopChanged()
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
             tryCompare(bridge, "fits", 2)
-            bridge.desktopChanged()
+            bridge.desktopItem.implicitWidth = 1280
+            bridge.desktopItem.implicitHeight = 720
             compare(bridge.fits, 2)
 
             remote.showMaximized()
@@ -623,8 +653,8 @@ Item {
             tryCompare(remote, "visibility", Window.Windowed)
             remote.width = 630
             remote.height = 520
-            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
-            bridge.desktopChanged()
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
             const area = bridge.inputArea
             const signalButton = findChild(remote, "connectionSignal")
             verify(!!signalButton, "Object exists")
@@ -669,8 +699,8 @@ Item {
             const center = findChild(remote, "controlCenterMenu")
             verify(!!bitrate && !!frameRate && !!resolution && !!center, "Object exists")
             verify(!bitrate.enabled && !frameRate.enabled && !resolution.enabled)
-            bridge.desktopSource = Qt.resolvedUrl("../../assets/Kivovik.svg").toString()
-            bridge.desktopChanged()
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
             tryCompare(bridge.inputArea, "enabled", true)
             if (data.fullScreen) {
                 bridge.toggleFullScreenRequested()

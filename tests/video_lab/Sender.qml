@@ -5,6 +5,7 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: root
     required property var lab
+    onClosing: root.lab.closing()
     visible: true
     title: qsTr("Kivovik · 视频测试")
     width: 570

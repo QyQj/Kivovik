@@ -20,6 +20,8 @@ public:
     QAbstractNativeEventFilter* eventFilter() const;
 
     void setShortcutMode(int mode);
+    bool cursorTurn() const;
+    void setCursorTurn(bool enabled);
     void setLocalActions(std::function<void()> released, std::function<void()> toggleFullScreen,
                          std::function<bool()> pasteFiles);
     void setSurface(QQuickItem* area);
@@ -34,6 +36,7 @@ public:
     void button(int value, bool down);
     void wheel(int vertical, int horizontal);
 
+    std::string_view surfaceCursorStyle() const;
     bool capturing() const;
     bool engaged() const;
     bool gameMouse() const;

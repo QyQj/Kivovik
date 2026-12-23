@@ -72,6 +72,25 @@ public:
         return found ? Lookup::present : Lookup::absent;
     }
 
+    bool freeSyncDisabled() const
+    {
+        // ADLApplicationProfile starts with the count and a variable-size PropertyRecord.
+        struct Profile {
+            int count;
+            char name[64];
+            int type;
+            int size;
+            std::uint32_t value;
+        };
+        void* record = nullptr;
+        const int status = search(context, L"Kivovik.exe", directory, L"", L"DAL", &record);
+        const auto release = qScopeGuard([&] { std::free(record); });
+        if (status != 0 || !record) return false;
+        const auto& profile = *static_cast<const Profile*>(record);
+        return profile.count == 1 && !std::memcmp(profile.name, "FreeSyncForce", sizeof("FreeSyncForce"))
+            && profile.size == sizeof(profile.value) && profile.value == 2;
+    }
+
     Lookup lookup(Text area) const
     {
         if (!search || !bind) return Lookup::failed;
@@ -108,24 +127,24 @@ public:
 };
 }
 
-void configure()
+std::string configure()
 {
     std::wstring path(32768, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!length || length >= path.size()) return;
+    if (!length || length >= path.size()) return "unavailable";
     path.resize(length);
     const auto split = path.rfind(L'\\');
-    if (split == std::wstring::npos || _wcsicmp(path.c_str() + split + 1, L"Kivovik.exe") != 0) return;
+    if (split == std::wstring::npos || _wcsicmp(path.c_str() + split + 1, L"Kivovik.exe") != 0) return "not_applicable";
     path.resize(split);
-    if (!hasAmdAdapter()) return;
+    if (!hasAmdAdapter()) return "no_amd_adapter";
 
     const auto library = LoadLibraryExW(L"atiadlxx.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!library) return;
+    if (!library) return "unavailable";
     const auto unload = qScopeGuard([&] { FreeLibrary(library); });
     const auto init = resolve<int(decltype(&allocate), int, void**)>(library, "ADL2_Main_Control_Create");
     const auto destroy = resolve<int(void*)>(library, "ADL2_Main_Control_Destroy");
     void* context = nullptr;
-    if (!init || !destroy || init(allocate, 1, &context) != 0 || !context) return;
+    if (!init || !destroy || init(allocate, 1, &context) != 0 || !context) return "unavailable";
     const auto cleanup = qScopeGuard([&] { destroy(context); });
 
     AdlProfiles profiles(library, context, path.c_str());
@@ -135,5 +154,10 @@ void configure()
     case Result::unavailable: qWarning("AMD Enhanced Sync application settings unavailable"); break;
     case Result::unchanged: break;
     }
+    const auto result = applyFreeSync(profiles);
+    if (result == Result::disabled) return "disabled";
+    if (result == Result::unchanged) return "existing_profile";
+    qWarning("AMD FreeSync application settings unavailable");
+    return "unavailable";
 }
 }

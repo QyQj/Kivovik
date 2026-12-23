@@ -84,10 +84,14 @@ private:
 };
 
 std::unique_ptr<StreamLogWriter[]> writers;
+QJsonObject displayRefresh;
 }
 
-export void startStreamLogs()
+export QJsonObject displayRefreshSettings() { return displayRefresh; }
+
+export void startStreamLogs(QJsonObject display)
 {
+    displayRefresh = std::move(display);
     writers = std::make_unique<StreamLogWriter[]>(2);
 }
 
@@ -95,6 +99,7 @@ export void stopStreamLogs()
 {
     // Pool destruction drains queued writes before the cached directories go away.
     writers.reset();
+    displayRefresh = {};
 }
 
 export void recordStreamEvent(bool host, const std::string& id, QJsonObject event)
