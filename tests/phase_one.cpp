@@ -24,6 +24,7 @@ using namespace kivovik::tests;
 extern "C" void checkChromaGpu(kivovik::VideoCodec codec);
 extern "C" void checkNv12ChromaGpu();
 extern "C" void checkDiscoveryRecords() noexcept(false);
+extern "C" void checkDisplayTopology();
 extern "C" void checkAmfRoi();
 extern "C" void checkHevcRoi();
 extern "C" void checkDesktopChangesGpu();
@@ -466,6 +467,8 @@ int main(int argc, char** argv)
         checkInputLanes();
         if (!softwareOnly) checkSessionLifecycle();
         checkDefaultAuthorization();
+        checkLockedDesktop();
+        checkDisplayTopology();
         checkInputRejection();
         checkChromaSession();
         if (!softwareOnly) checkBackgroundHost();

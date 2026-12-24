@@ -13,6 +13,8 @@ import kivovik.app;
 import kivovik.clipboard_sync;
 import kivovik.settings;
 import kivovik.session;
+import kivovik.sign_in;
+import kivovik.startup;
 import kivovik.desktop_item;
 import kivovik.desktop_presentation;
 import kivovik.video_preferences;
@@ -35,6 +37,8 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString peerName READ peerName NOTIFY statusChanged)
     Q_PROPERTY(QString pairingCode READ pairingCode NOTIFY statusChanged)
     Q_PROPERTY(bool listening READ listening NOTIFY statusChanged)
+    Q_PROPERTY(bool startupEnabled READ startupEnabled NOTIFY statusChanged)
+    Q_PROPERTY(bool startupPending READ startupPending NOTIFY statusChanged)
     Q_PROPERTY(bool audioPlaying READ audioPlaying NOTIFY activityChanged)
     Q_PROPERTY(bool mouseActive READ mouseActive NOTIFY activityChanged)
     Q_PROPERTY(bool keyboardActive READ keyboardActive NOTIFY activityChanged)
@@ -95,7 +99,7 @@ public:
         }),
           input(session, view, presentation, localMessage, [this] { refreshStatus(); })
     {
-        if (!discovery.browse()) discoveryMessage = QStringLiteral("无法浏览附近设备。仍可手动输入 IPv4。");
+        if (!loopback && !discovery.browse()) discoveryMessage = QStringLiteral("无法浏览附近设备。仍可手动输入 IPv4。");
         session.onUpdate([this] {
             const auto posted = std::chrono::steady_clock::now();
             QMetaObject::invokeMethod(this, [this, posted] {
@@ -127,7 +131,7 @@ public:
         bool validSpeed = false;
         const int speedPercent = preferences.value("input/gameMouseSpeedPercent", 100).toInt(&validSpeed);
         if (validSpeed) input.setGameMouseSpeedPercent(speedPercent);
-        if (preferences.value("host/allowControl").toBool()) setListening(true);
+        if (startup || preferences.value("host/allowControl").toBool()) setListening(true);
     }
 
     ~AppBridge() override
@@ -159,6 +163,8 @@ public:
     QString peerName() const { return QString::fromStdWString(view.peerName); }
     QString pairingCode() const { return QString::fromStdString(view.pairingCode); }
     bool listening() const { return view.listenEnabled; }
+    bool startupEnabled() const { return startup; }
+    bool startupPending() const { return installing; }
     bool audioPlaying() const { return view.audioPlaying; }
     bool mouseActive() const { return view.mouseActive; }
     bool keyboardActive() const { return view.keyboardActive; }
@@ -183,7 +189,7 @@ public:
         if (!view.audioActive) return label;
         return tr("播放中 · %1").arg(label);
     }
-    bool busy() const { return resolving || recovering() || view.state != SessionState::idle; }
+    bool busy() const { return installing || resolving || recovering() || view.state != SessionState::idle; }
     bool pairing() const { return view.state == SessionState::pairing; }
     bool authorizing() const { return view.state == SessionState::authorizing; }
     bool recovering() const { return view.recovery != RecoveryStage::none; }
@@ -269,7 +275,10 @@ public:
     Q_INVOKABLE void toggleFullScreen(QQuickWindow* window) { windowMode.toggle(window); }
     int cursorRendering() const { return view.videoSettings.localCursor ? 1 : 0; }
     QString initialAddress() const { return savedAddress; }
-    QString desktopMessage() const { return presentation.message(); }
+    QString desktopMessage() const
+    {
+        return view.signInError.empty() ? presentation.message() : QString::fromStdWString(view.signInError);
+    }
     QString desktopLoadingStage() const { return presentation.loadingStage(); }
     QString streamDiagnostic() const { return presentation.diagnostics(); }
     Q_INVOKABLE void openStreamLogs()
@@ -313,11 +322,14 @@ public:
     {
         localMessage.clear();
         bool changed = false;
-        view = session.call([&](Session& current) { changed = current.setListening(enabled); });
+        view = session.call([&](Session& current) {
+            changed = current.setListening(enabled, sessionPort, loopback ? ListenScope::loopback : ListenScope::lan);
+            startup = current.startupEnabled();
+        });
         if (changed) {
             preferences.setValue("host/allowControl", enabled);
             syncPreferences();
-            if (enabled && !discovery.publish(sessionPort))
+            if (enabled && !startup && !loopback && !discovery.publish(sessionPort))
                 discoveryMessage = QStringLiteral("无法发布附近设备公告。仍可用 IPv4 地址连接。");
             if (!enabled) {
                 discovery.unpublish();
@@ -326,6 +338,35 @@ public:
         }
         refreshStatus();
         emit devicesChanged();
+    }
+
+    Q_INVOKABLE void setStartup(bool enabled)
+    {
+        if (installing || busy() || enabled == startup) return;
+        const bool enableControl = enabled && !listening();
+        if (enableControl) {
+            setListening(true);
+            if (!listening()) return;
+        }
+        installing = true;
+        localMessage.clear();
+        refreshStatus();
+        session.post([this, enabled, enableControl](Session& current) {
+            const bool applied = current.setStartup(enabled);
+            const bool active = current.startupEnabled();
+            const auto message = QString::fromStdWString(current.status().message);
+            QMetaObject::invokeMethod(this, [this, applied, active, message, enableControl] {
+                installing = false;
+                startup = active;
+                if (startup) discovery.unpublish();
+                else if (applied && listening() && !loopback && !discovery.publish(sessionPort))
+                    discoveryMessage = QStringLiteral("无法发布附近设备公告。仍可用 IPv4 地址连接。");
+                if (!applied && enableControl) setListening(false);
+                localMessage = message;
+                refreshStatus();
+                refreshDevices();
+            }, Qt::QueuedConnection);
+        });
     }
 
     Q_INVOKABLE void connectAddress(QString ipv4)
@@ -427,10 +468,21 @@ public:
         requestVideoSettings(settings);
     }
 
+    Q_INVOKABLE void changeVirtualDisplay(int width, int height, int refreshMilliHz, int bitsPerChannel,
+                                          bool hdr, bool privacy)
+    {
+        auto settings = view.videoSettings;
+        settings.display = {width, height};
+        settings.virtualDisplay = VirtualDisplayMode{refreshMilliHz, bitsPerChannel, hdr, privacy};
+        if (view.videoCapabilities && supportedVideoSettings(*view.videoCapabilities, settings))
+            requestVideoSettings(settings);
+    }
+
     Q_INVOKABLE void changeVideoResolution(int width, int height)
     {
         auto settings = view.videoSettings;
         settings.display = {width, height};
+        settings.virtualDisplay.reset();
         requestVideoSettings(settings);
     }
 
@@ -566,7 +618,10 @@ private:
     bool previousVideoEncrypted = true;
     std::optional<std::pair<VideoSettings, VideoPreferenceChange>> pendingPreferences;
     bool applyInitialPreferences = false;
-    QSettings preferences = openClientPreferences(QCoreApplication::applicationDirPath());
+    const bool loopback = sign_in::bootOwner() && sign_in::localConnectionsOnly();
+    bool startup = sign_in::bootOwner() && sign_in::bootEnabled();
+    bool installing = false;
+    QSettings preferences = openClientPreferences(QString::fromStdWString(startup::preferencesDirectory()));
     const QString savedAddress = preferences.value("connection/address").toString();
 
     SessionState videoState = SessionState::idle;
@@ -644,6 +699,7 @@ private:
         if (view.state != SessionState::idle || recovering()) cancelResolve();
         clipboard.setSession(view);
         const auto state = view.state;
+        if (state == SessionState::hosting || state == SessionState::pairing) localMessage.clear();
         const auto role = view.recovery == RecoveryStage::grace ? videoState
             : state == SessionState::controlling ? state : SessionState::idle;
         const bool restoring = view.recovery == RecoveryStage::restoring && lastRecovery != view.recovery;
@@ -681,7 +737,7 @@ private:
 
         const std::array activity{audioPlaying(), mouseActive(), keyboardActive()};
         if (std::exchange(previousActivity, activity) != activity) emit activityChanged();
-        QVariantList current{statusText(), peerName(), pairingCode(), listening(), busy(), pairing(),
+        QVariantList current{statusText(), peerName(), pairingCode(), listening(), startup, installing, busy(), pairing(),
                              authorizing(), connected(), controlAvailable(), capturing(), inputEngaged(),
                              audioAllowed(), audioRequested(), audioStatus(),
                              adaptiveAudio(), audioPreference(),
@@ -742,7 +798,13 @@ private:
             || view.videoRoundTrip != snapshot.status.videoRoundTrip
             || view.videoPacketLossPercent != snapshot.status.videoPacketLossPercent;
         const bool targetChanged = view.hostTargetBps != snapshot.status.hostTargetBps;
+        const bool desktopChanged = view.signInDesktop != snapshot.status.signInDesktop;
+        const bool messageChanged = view.signInError != snapshot.status.signInError;
         view = std::move(snapshot.status);
+        if (controlling() && (desktopChanged || (messageChanged && !view.signInError.empty())))
+            presentation.resetVideo();
+        if (desktopChanged) emit videoOptionsChanged();
+        if (messageChanged) emit desktopMessageChanged();
         if (newSample) refreshConnectionMetrics();
         if ((newSample || targetChanged) && controlling() && presentation.hasFrame())
             presentation.refreshDesktopStats();
@@ -771,7 +833,7 @@ private:
             input.takeInputWhenReady();
             refreshConnectionMetrics();
             presentation.sampleDesktopStats(input.surfaceCursorStyle());
-            if (controlAvailable() && presentation.hasFrame() && view.videoCapabilities) {
+            if (controlAvailable() && !view.signInDesktop && presentation.hasFrame() && view.videoCapabilities) {
                 const auto now = std::chrono::steady_clock::now();
                 if (!rateGuidance.running()) {
                     const bool fresh = !preferences.contains("video/bitrate") && !preferences.value("video/firstStream").toBool();

@@ -64,7 +64,11 @@ RowLayout {
                 return qsTr("%1×%2").arg(mode.width).arg(mode.height)
             return modeLabel
         }
-        hint: qsTr("分辨率 · %1").arg(modeLabel)
+        hint: actions.options.virtualDisplay
+              ? qsTr("%1 · %2 · %3 Hz · %4 %5 位").arg(actions.options.privacy ? qsTr("隐私模式") : qsTr("虚拟屏"))
+                  .arg(modeLabel).arg(actions.options.refreshMilliHz / 1000)
+                  .arg(actions.options.hdr ? qsTr("HDR") : qsTr("SDR")).arg(actions.options.bitsPerChannel)
+              : qsTr("分辨率 · %1").arg(modeLabel)
         glyph: "M2 4 Q2 3 3 3 H17 Q18 3 18 4 V13 Q18 14 17 14 H3 Q2 14 2 13 Z M10 14 V17 M6 17 H14 M7 11 L13 6 M10 6 H13 V9"
         compact: actions.hideValues
         dense: actions.denseValues
@@ -78,6 +82,7 @@ RowLayout {
         glyph: "M6 16 H3 Q2 16 2 15 V4 Q2 3 3 3 H7 L9 5 H17 Q18 5 18 6 V7 M9 10 H18 M16 8 L18 10 L16 12 M18 15 H9 M11 13 L9 15 L11 17"
         compact: actions.compact
         dense: actions.denseValues
+        enabled: !actions.options.signInDesktop
         onClicked: actions.filesRequested()
     }
     TitleBarButton {

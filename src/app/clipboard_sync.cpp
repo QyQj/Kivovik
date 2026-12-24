@@ -15,7 +15,7 @@ module kivovik.clipboard_sync;
 
 import std;
 import kivovik.session;
-import kivovik.shell_drop;
+import kivovik.clipboard_files;
 import :file_paste;
 
 namespace kivovik {
@@ -66,7 +66,7 @@ struct ClipboardSync::Impl : QObject {
 
     void setSession(const SessionStatus& status)
     {
-        const auto active = status.recovery == RecoveryStage::none ? status.clipboardSession : 0;
+        const auto active = !status.signInDesktop && status.recovery == RecoveryStage::none ? status.clipboardSession : 0;
         if (active == session) return;
         session = active;
         directFiles = status.directFiles;

@@ -34,9 +34,9 @@ void session_detail::Context::startTrace(const QUuid& id)
     view.traceId = id.toString(QUuid::WithoutBraces).toStdString();
     lastFrame = Clock::now();
     udpTimings.emplace(incoming, view.traceId, lastFrame);
-    const auto local = transport->localAddress();
+    const auto local = localAddress();
     QJsonObject start{{"event", "start"}, {"version", KIVOVIK_VERSION}, {"protocol", streamSessionVersion},
-        {"localAddress", local.toString()}, {"peerAddress", transport->peerAddress().toString()}};
+        {"localAddress", local.toString()}, {"peerAddress", peerAddress().toString()}};
     for (const auto& iface : QNetworkInterface::allInterfaces()) {
         if (std::ranges::any_of(iface.addressEntries(), [&](const auto& entry) { return entry.ip() == local; })) {
             start.insert("interface", iface.humanReadableName());

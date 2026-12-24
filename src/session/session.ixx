@@ -1,6 +1,9 @@
 export module kivovik.session;
 
 import std;
+import kivovik.session_display;
+import kivovik.host_ipc;
+import kivovik.sign_in;
 export import kivovik.discovery;
 export import kivovik.input;
 export import kivovik.files;
@@ -16,7 +19,7 @@ enum class SessionState { idle, connecting, pairing, authorizing, negotiating, h
 enum class VideoReceiveState { inactive, connecting, ready };
 enum class RecoveryStage { none, grace, waiting, reconnecting, restoring, expired };
 enum class CaptureState { released, acquiring, captured, releasing };
-enum class AuthorizationPolicy { automatic, explicitApproval };
+enum class AuthorizationPolicy { automatic, explicitApproval, listener, stream, desktop };
 enum class ListenScope { lan, loopback };
 
 // May enumerate a large directory. Call from a file worker, never from the session loop.
@@ -133,6 +136,8 @@ struct SessionStatus {
     VideoReceiveState videoReceiveState = VideoReceiveState::inactive;
     VideoSettings videoSettings;
     std::optional<VideoCapabilities> videoCapabilities;
+    bool signInDesktop = false;
+    std::wstring signInError;
     bool videoEncrypted = true;
     bool initialVideoNegotiated = false;
     bool videoSettingsPending = false;
@@ -166,6 +171,9 @@ public:
     const std::wstring& computerName() const;
     const std::string& deviceId() const;
     std::vector<TrustedDevice> trustedDevices() const;
+    bool setStartup(bool enabled);
+    bool startupEnabled() const;
+    bool usesHostService() const;
 
     bool setListening(bool enabled, std::uint16_t port = sessionPort, ListenScope scope = ListenScope::lan);
     void setAudioSharing(bool allow);
@@ -188,6 +196,8 @@ public:
     void cancelFiles();
     FileProgress fileProgress() const;
 
+    void setSignInInput(Playback::Route route, std::function<bool()> required);
+    void reportSignInError(std::string_view error);
     void acquireInput(bool cursorTurn = false);
     void releaseInput();
     void chooseMode(MouseMode mode);
@@ -219,6 +229,11 @@ public:
     void update();
 
 private:
+    friend class SessionLoop;
+    std::shared_ptr<sign_in::SessionDisplay> sessionDisplay() const;
+    void attachStream(sign_in::DesktopClient& client);
+    void attachDesktop();
+    std::uint32_t desktopGeneration() const;
     std::unique_ptr<session_detail::Context> impl;
 };
 
@@ -272,6 +287,7 @@ public:
 
     explicit SessionService(std::wstring profile = L"default", Playback::Submit submit = {}, FrameSource source = {},
                             VideoCapabilities sourceCapabilities = {});
+    SessionService(AuthorizationPolicy policy, std::wstring ticket);
     ~SessionService();
 
     const std::wstring& computerName() const;

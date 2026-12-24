@@ -21,6 +21,11 @@ export QSettings openClientPreferences(const QString& directory)
     return QSettings(current, QSettings::IniFormat);
 }
 
+export QString bootProfilePath()
+{
+    return QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\KivovikService");
+}
+
 export QSettings openDeviceProfile(const QString& profile)
 {
     const auto exists = [&](const QString& organization) {

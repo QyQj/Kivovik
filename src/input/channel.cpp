@@ -98,6 +98,8 @@ struct InputLink::Impl {
     Handler handler;
     std::array<std::uint32_t, 2> nextFirstSn{};
     std::atomic<bool> desktopPositions{};
+    std::atomic<std::uint32_t> firstGeneration{};
+    std::atomic_bool desktopChanged{};
     bool txRightDown = false, rxRightDown = false;
     std::uint32_t txMouseMessages = 0, txPositionSeq = 0;
     std::optional<InputEvent> lastPosition;
@@ -221,6 +223,7 @@ struct InputLink::Impl {
 
     void deliver(std::optional<InputEvent> event = {})
     {
+        if (event && event->modeGeneration < firstGeneration) return;
         Handler receive;
         std::deque<InputEvent> cached;
         {
@@ -237,7 +240,7 @@ struct InputLink::Impl {
         }
         for (auto prior : cached) {
             if (stopping) return;
-            receive(prior);
+            if (prior.modeGeneration >= firstGeneration) receive(prior);
         }
         if (event && !stopping) receive(*event);
     }
@@ -283,7 +286,7 @@ struct InputLink::Impl {
             if (channel == desktopMouseChannel) {
                 if (opened->payload.size() != sizeof(MotionDatagram)) continue;
                 const auto fields = unpackMotionPacket(opened->payload);
-                if (fields.x > 65535 || fields.y > 65535) continue;
+                if (fields.modeGeneration < firstGeneration || fields.x > 65535 || fields.y > 65535) continue;
                 queuePosition(rxPositions.receive({fields.seq, fields.afterMessages,
                     {InputKind::absoluteMove, static_cast<int>(fields.x), static_cast<int>(fields.y), fields.modeGeneration}}));
                 continue;
@@ -291,7 +294,8 @@ struct InputLink::Impl {
             if (channel == relativeMouseChannel) {
                 if (opened->payload.size() != sizeof(MotionDatagram)) continue;
                 const auto fields = unpackMotionPacket(opened->payload);
-                if (hasRxRel && static_cast<std::int32_t>(fields.seq - rxRelSeq) <= 0) continue;
+                if (fields.modeGeneration < firstGeneration
+                    || (hasRxRel && static_cast<std::int32_t>(fields.seq - rxRelSeq) <= 0)) continue;
                 std::int32_t dx = 0;
                 std::int32_t dy = 0;
                 if (!hasRxRel || fields.modeGeneration != rxRelGen) {
@@ -335,6 +339,11 @@ struct InputLink::Impl {
                     continue;
                 const InputEvent event{kind, std::bit_cast<std::int32_t>(ntohl(fields[1])),
                                        std::bit_cast<std::int32_t>(ntohl(fields[2])), ntohl(fields[3])};
+                if (event.modeGeneration < firstGeneration) {
+                    // KCP still counts this message in the position stream even though it belonged to the old desktop.
+                    if (!channel) queuePosition(rxPositions.afterMouseMessage());
+                    continue;
+                }
                 if (length == sizeof(PositionedPayload)) {
                     if (keyboard(kind) || movement(kind)) continue;
                     queuePosition(rxPositions.receive({ntohl(fields[4]), rxPositions.messageCount(),
@@ -463,6 +472,12 @@ struct InputLink::Impl {
             const DWORD ready = WaitForMultipleObjects(3, handles, FALSE, INFINITE);
             if (stopping) break;
             if (ready == WAIT_FAILED) { failed = true; break; }
+            if (desktopChanged.exchange(false)) {
+                txRightDown = rxRightDown = false;
+                lastPosition.reset();
+                pendingRepeat.reset();
+                hasTxRel = hasRxRel = false;
+            }
             if (ready == WAIT_OBJECT_0 + 1 || WaitForSingleObject(rxEvent, 0) == WAIT_OBJECT_0) readPackets();
             if (ready == WAIT_OBJECT_0) deliver();
             sendQueued();
@@ -505,6 +520,19 @@ void InputLink::setReceiveHandler(std::function<void(InputEvent)> receive)
     if (auto link = impl.load()) {
         std::lock_guard lock(link->queueMutex);
         link->handler = std::move(receive);
+        SetEvent(link->wakeEvent);
+    }
+}
+
+void InputLink::discardDesktopInput(std::uint32_t firstGeneration)
+{
+    if (auto link = impl.load()) {
+        std::lock_guard lock(link->queueMutex);
+        link->outbound.clear();
+        link->inbound.clear();
+        link->queuedRightDown = false;
+        link->firstGeneration = firstGeneration;
+        link->desktopChanged = true;
         SetEvent(link->wakeEvent);
     }
 }

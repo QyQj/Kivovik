@@ -17,6 +17,7 @@ void checkBackgroundHost()
     std::atomic<int> moves = 0;
     std::atomic<bool> delayCapture = false;
     std::atomic<bool> oversizedFrame = false;
+    std::atomic<bool> rejectMinimumBitrate = false;
     std::atomic<bool> burstFrames = false;
     int burstIndex = 0;
     int outputsAfterOverflow = -1;
@@ -36,7 +37,9 @@ void checkBackgroundHost()
         int unseen = -1;
         firstLocalCursor.compare_exchange_strong(unseen, int(settings.localCursor));
         if (delayCapture.exchange(false)) std::this_thread::sleep_for(1050ms);
-        if (matchesBudget(settings, minVideoBitrate)) throw std::runtime_error("Encoder rejected the requested bitrate");
+        // EjyCC can temporarily spend more than 20% on burst payback. Reject only the requested switch.
+        if (settings.bitrate <= minVideoBitrate && rejectMinimumBitrate.exchange(false))
+            throw std::runtime_error("Encoder rejected the requested bitrate");
         const auto byte = static_cast<std::byte>(settings.bitrate / 1'000'000);
         const bool oneOversized = oversizedFrame.exchange(false);
         const std::size_t size = (settings.frameRate == rejectedFrameRate || oneOversized) ? maxDesktopFrameBytes + 1
@@ -46,7 +49,7 @@ void checkBackgroundHost()
             : matchesBudget(settings, 8'000'000) ? 25'000 : 1;
         const auto encoder = settings.preference == EncoderPreference::software ? VideoEncoder::software : VideoEncoder::hardware;
         const auto display = settings.display == DisplayResolution{1280, 720} || settings.display == DisplayResolution{}
-            ? DisplayResolution{2560, 1440} : settings.display;
+            ? DisplayResolution{2560, 1440} : evenVideoSize(settings.display);
         auto bytes = settings.frameRate == paddedFrameRate ? paddedH264 : std::vector<std::byte>(size, byte);
         bool key = size != 1'000;
         if (oneOversized) outputsAfterOverflow = 0;
@@ -57,8 +60,9 @@ void checkBackgroundHost()
         }
         return EncodedVideoFrame{display.width, display.height, std::move(bytes),
                                  key, encoder, false, settings.codec, 1200, false, settings.frameRate};
-    }, {{2560, 1440}, {{2560, 1440}, {1600, 900}, {1280, 720}}, allVideoCodecs,
-        codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc)});
+    }, {.display = {2560, 1440}, .resolutions = {{2560, 1440}, {1600, 900}, {1280, 720}},
+        .hardwareCodecs = allVideoCodecs, .softwareCodecs = codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc),
+        .canUseVirtualDisplay = true});
     SessionService controller(L"background-controller");
     const auto port = freePort();
     host.call([&](Session& current) {
@@ -230,6 +234,41 @@ void checkBackgroundHost()
     require(!supportedVideoSettings(capabilities, {defaultVideoBitrate, {1234, 567}}),
             "Reject resolutions outside the host list");
 
+    const VideoSettings virtualSettings{.display = {2026, 1140}, .virtualDisplay = VirtualDisplayMode{73500, 10, true, true}};
+    require(capabilities.canUseVirtualDisplay && supportedVideoSettings(capabilities, virtualSettings)
+            && !supportedVideoSettings(VideoCapabilities{}, virtualSettings), "Negotiate custom virtual output explicitly");
+    auto odd = virtualSettings;
+    odd.display = {2025, 1139};
+    require(supportedVideoSettings(capabilities, odd) && evenVideoSize(odd.display) == DisplayResolution{2024, 1138}
+            && !validVideoSize(odd.display.width, odd.display.height), "Separate virtual output dimensions from video alignment");
+    odd.preference = EncoderPreference::hardware;
+    require(!supportedVideoSettings(capabilities, odd), "Never silently downgrade a hardware-only stream");
+    require(!validVirtualDisplay({47, 1140}, {}) && !validVirtualDisplay({8192, 8192}, {})
+            && !validVirtualDisplay({1920, 1080}, {60000, 8, true})
+            && !validVirtualDisplay({1920, 1080}, {0}) && !validVirtualDisplay({1920, 1080}, {1000001})
+            && !validVirtualDisplay({1920, 1080}, {60000, 12}), "Reject invalid virtual display modes");
+    require(selectVideoPreferences(virtualSettings, capabilities).display == DisplayResolution{}
+            && !selectVideoPreferences(virtualSettings, capabilities).virtualDisplay,
+            "Do not silently activate a private output at session startup");
+    const auto applyAndObserve = [&](VideoSettings selected, auto matchesFrame, const char* message) {
+        controller.call([&](Session& current) { current.requestVideoSettings(selected); });
+        // The first UDP frame may arrive before the TLS response. Require both in either order.
+        bool observed = false;
+        wait([&] {
+            const auto snapshot = controller.snapshot(true);
+            if (snapshot.frame && matchesFrame(*snapshot.frame)) observed = true;
+            return observed && !snapshot.status.videoSettingsPending && snapshot.status.videoSettings == selected
+                && host.snapshot().status.videoSettings == selected;
+        }, message);
+    };
+    odd.preference = EncoderPreference::software;
+    for (const auto& selected : {virtualSettings, VideoSettings{}, odd, VideoSettings{}}) {
+        const auto size = selected.virtualDisplay ? evenVideoSize(selected.display) : capabilities.display;
+        applyAndObserve(selected, [&](const auto& frame) {
+            return frame.streamStart && frame.width == size.width && frame.height == size.height;
+        }, "Confirm the virtual mode and restore the physical output over loopback");
+    }
+
     controller.call([](Session& current) {
         current.chooseMode(MouseMode::desktop);
         current.acquireInput();
@@ -248,12 +287,8 @@ void checkBackgroundHost()
 
     {
         const VideoSettings settings{.bitrate = highBitrate, .frameRate = paddedFrameRate};
-        controller.call([&](Session& current) { current.requestVideoSettings(settings); });
-        wait([&] {
-            const auto snapshot = controller.snapshot(true);
-            if (snapshot.status.videoSettings != settings || !snapshot.frame || !snapshot.frame->streamStart) return false;
-            const auto expected = std::span(paddedH264).first(5);
-            return std::ranges::equal(snapshot.frame->bytes, expected);
+        applyAndObserve(settings, [&](const auto& frame) {
+            return frame.streamStart && std::ranges::equal(frame.bytes, std::span(paddedH264).first(5));
         }, "Send only the coded picture at the selected encoder target");
         wait([&] {
             bool sampled = false;
@@ -272,11 +307,8 @@ void checkBackgroundHost()
     }
 
     const VideoSettings capped{.bitrate = 8'000'000, .frameRate = 30};
-    controller.call([&](Session& current) { current.requestVideoSettings(capped); });
-    wait([&] {
-        const auto snapshot = controller.snapshot(true);
-        return snapshot.status.videoSettings == capped && snapshot.frame && snapshot.frame->streamStart
-            && snapshot.frame->frameRate == 30 && snapshot.frame->bytes.size() == 25'000;
+    applyAndObserve(capped, [](const auto& frame) {
+        return frame.streamStart && frame.frameRate == 30 && frame.bytes.size() == 25'000;
     }, "Apply the reduced encoder budget at 8 Mbps and 30 fps");
     const auto capStart = std::chrono::steady_clock::now();
     int cappedFrames = 0;
@@ -289,10 +321,8 @@ void checkBackgroundHost()
     require(cappedElapsed >= 950ms && cappedElapsed <= 1160ms, "Sustain near 30 fps without exceeding the capture cap");
 
     const VideoSettings fastCapture{.bitrate = highBitrate, .frameRate = fastFrameRate};
-    controller.call([&](Session& current) { current.requestVideoSettings(fastCapture); });
-    wait([&] {
-        const auto snapshot = controller.snapshot(true);
-        return snapshot.status.videoSettings == fastCapture && snapshot.frame && snapshot.frame->streamStart;
+    applyAndObserve(fastCapture, [](const auto& frame) {
+        return frame.streamStart && frame.frameRate == fastFrameRate;
     }, "Apply the 120 fps capture rate");
     const auto fastStart = std::chrono::steady_clock::now();
     int fastFrames = 0;
@@ -305,26 +335,26 @@ void checkBackgroundHost()
     require(fastElapsed >= 950ms && fastElapsed <= 1150ms, "Sustain near 120 fps without accumulating timer drift");
 
     constexpr VideoSettings reduced{6'000'000};
-    controller.call([reduced](Session& current) { current.requestVideoSettings(reduced); });
     int reducedTargetFrames = 0;
-    wait([&] {
-        const auto snapshot = controller.snapshot(true);
-        if (snapshot.status.videoSettings != reduced || !snapshot.frame || snapshot.frame->bytes.size() != 64'000)
-            return false;
+    applyAndObserve(reduced, [&](const auto& frame) {
+        if (frame.bytes.size() != 64'000) return false;
         if (reducedTargetFrames == 0)
-            require(snapshot.frame->streamStart && snapshot.frame->keyFrame, "Start the changed stream with a keyframe");
+            require(frame.streamStart && frame.keyFrame, "Start the changed stream with a keyframe");
         return ++reducedTargetFrames == 3;
     }, "Apply the new encoder target on the existing connection");
     require(controller.snapshot().status.capture == CaptureState::captured, "Keep input captured while changing bitrate");
 
     for (const VideoSettings rejected : {VideoSettings{minVideoBitrate},
             VideoSettings{.bitrate = maxVideoBitrate, .frameRate = rejectedFrameRate}}) {
+        rejectMinimumBitrate = rejected.bitrate == minVideoBitrate;
         controller.call([rejected](Session& current) { current.requestVideoSettings(rejected); });
+        bool restarted = false;
         wait([&] {
             const auto snapshot = controller.snapshot(true);
-            return !snapshot.status.videoSettingsMessage.empty() && snapshot.status.videoSettings == reduced
-                && snapshot.frame && snapshot.frame->streamStart;
+            restarted |= snapshot.frame && snapshot.frame->streamStart;
+            return restarted && !snapshot.status.videoSettingsMessage.empty() && snapshot.status.videoSettings == reduced;
         }, "Reject an encoder error or oversized keyframe and resume the previous stream");
+        require(!rejectMinimumBitrate, "Exercise the encoder failure at the minimum configured bitrate");
     }
 
     wait([&] {
@@ -353,17 +383,13 @@ void checkBackgroundHost()
                               VideoSettings{6'000'000, {1600, 900}, VideoCodec::hevc},
                               VideoSettings{6'000'000, {1600, 900}, VideoCodec::hevc, EncoderPreference::software},
                               VideoSettings{6'000'000, {}, VideoCodec::hevc, EncoderPreference::software}}) {
-        controller.call([changed](Session& current) { current.requestVideoSettings(changed); });
-        wait([&] {
-            const auto snapshot = controller.snapshot(true);
-            const bool newStream = encoderParametersChanged(previous, changed) || previous.display != changed.display
-                || previous.preference != changed.preference;
-            return snapshot.status.videoSettings == changed && snapshot.frame && snapshot.frame->streamStart == newStream
-                && snapshot.frame->codec == changed.codec
-                && snapshot.frame->localCursor == changed.localCursor
-                && snapshot.frame->width == (changed.display.width ? changed.display.width : 2560)
-                && snapshot.frame->height == (changed.display.height ? changed.display.height : 1440)
-                && (snapshot.frame->encoder == VideoEncoder::software) == (changed.preference == EncoderPreference::software);
+        const bool newStream = encoderParametersChanged(previous, changed) || previous.display != changed.display
+            || previous.preference != changed.preference;
+        applyAndObserve(changed, [&](const auto& frame) {
+            return frame.streamStart == newStream && frame.codec == changed.codec && frame.localCursor == changed.localCursor
+                && frame.width == (changed.display.width ? changed.display.width : 2560)
+                && frame.height == (changed.display.height ? changed.display.height : 1440)
+                && (frame.encoder == VideoEncoder::software) == (changed.preference == EncoderPreference::software);
         }, "Switch one setting at a time and return to native resolution");
         require(controller.snapshot().status.capture == CaptureState::captured, "Keep input captured while switching video");
         previous = changed;

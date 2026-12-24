@@ -9,6 +9,7 @@ target_sources(kivovik_core
         session/protocol_version.cpp
         transport/v2_gso_transport.cpp
         video/chroma_gpu.cpp
+        video/display_topology.cpp
         video/v2_drs.cpp
         video/v2_gpu_pipeline.cpp
         video/v2_roi_refiner.cpp
@@ -36,6 +37,7 @@ target_sources(kivovik_phase_one_tests
         session/file_transfer.cpp
         session/rate_guidance.cpp
         session/session_authorization.cpp
+        session/locked_desktop.cpp
         session/session_lifecycle.cpp
         session/session_reconnect.cpp
         transport/input_lanes.cpp

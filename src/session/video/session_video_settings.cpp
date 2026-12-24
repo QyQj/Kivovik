@@ -64,24 +64,36 @@ std::optional<VideoSettings> readVideoSettings(const QJsonObject& message)
         && codec >= 0 && codec <= std::to_underlying(VideoCodec::av1)
         && mode >= 0 && mode <= std::to_underlying(EncoderPreference::software)
         && capture >= 0 && capture <= std::to_underlying(CaptureBackend::dxgi)) {
-        const VideoSettings settings{static_cast<std::uint32_t>(bitrate), *display,
+        VideoSettings settings{static_cast<std::uint32_t>(bitrate), *display,
                                      static_cast<VideoCodec>(codec), static_cast<EncoderPreference>(mode),
                                      localCursor.toBool(), frameRate, chroma444.toBool(),
                                      static_cast<CaptureBackend>(capture), roi.toBool(), native.toBool()};
-        if (validVideoSettings(settings) && (*display == DisplayResolution{} || validVideoSize(display->width, display->height)))
-            return settings;
+        if (message.contains("virtualDisplay")) {
+            const auto value = message.value("virtualDisplay").toObject();
+            if (!value.value("hdr").isBool() || !value.value("privacy").isBool()) return {};
+            settings.virtualDisplay = VirtualDisplayMode{value.value("refreshMilliHz").toInt(-1),
+                value.value("bitsPerChannel").toInt(-1), value.value("hdr").toBool(), value.value("privacy").toBool()};
+        }
+        if (validVideoSettings(settings) && (settings.virtualDisplay || *display == DisplayResolution{}
+            || validVideoSize(display->width, display->height))) return settings;
     }
     return {};
 }
 
 QJsonObject videoSettingsJson(const VideoSettings& settings)
 {
-    return {{"bitrate", static_cast<qint64>(settings.bitrate)},
+    QJsonObject result{{"bitrate", static_cast<qint64>(settings.bitrate)},
             {"display", resolutionJson(settings.display)}, {"codec", std::to_underlying(settings.codec)},
             {"mode", std::to_underlying(settings.preference)}, {"frameRate", settings.frameRate},
             {"localCursor", settings.localCursor}, {"chroma444", settings.chroma444},
             {"capture", std::to_underlying(settings.capture)},
             {"roiEnabled", settings.roiEnabled}, {"nativeHevc444", settings.nativeHevc444}};
+    if (settings.virtualDisplay) {
+        const auto mode = *settings.virtualDisplay;
+        result.insert("virtualDisplay", QJsonObject{{"refreshMilliHz", mode.refreshMilliHz},
+            {"bitsPerChannel", mode.bitsPerChannel}, {"hdr", mode.hdr}, {"privacy", mode.privacy}});
+    }
+    return result;
 }
 }
 
@@ -122,7 +134,12 @@ void session_detail::Context::finishVideoSettings(bool applied, std::wstring rea
     if (applied) {
         if (!requestedVideo->localCursor) view.cursor.reset();
         view.videoSettings = *requestedVideo;
+        if (explicitVideoRequest) {
+            initialVideo = view.videoSettings;
+            automaticCodecDecoders.reset();
+        }
     }
+    explicitVideoRequest = false;
     requestedVideo.reset();
     hostUsingUnconfirmedNative = false;
     chromaConfirmationDeadline = {};
@@ -167,6 +184,10 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
     if (type == "videoEncryption" && view.state == SessionState::hosting && desktopStarted
         && !requestedVideo && !requestedVideoEncryption && message.value("enabled").isBool()) {
         const bool enabled = message.value("enabled").toBool();
+        if (view.signInDesktop) {
+            sendControl({{"type", "videoEncryptionResult"}, {"enabled", true}});
+            return true;
+        }
         if (enabled == view.videoEncrypted || !view.videoCapabilities
             || !view.videoCapabilities->canSelectVideoEncryption) return false;
         videoSender->setEncrypted(enabled);
@@ -175,8 +196,10 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
         return true;
     }
     if (type == "videoEncryptionResult" && !incoming && requestedVideoEncryption.has_value()
-        && message.value("enabled").isBool() && message.value("enabled").toBool() == *requestedVideoEncryption) {
-        view.videoEncrypted = *requestedVideoEncryption;
+        && message.value("enabled").isBool()
+        && (message.value("enabled").toBool() == *requestedVideoEncryption
+            || (view.signInDesktop && message.value("enabled").toBool()))) {
+        view.videoEncrypted = view.signInDesktop || *requestedVideoEncryption;
         requestedVideoEncryption.reset();
         view.videoSettingsPending = false;
         return true;
@@ -248,12 +271,17 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
                 automaticCodecDecoders = static_cast<std::uint32_t>(hardware);
             }
         }
+        peerDesktopUpdates = message.value("desktopUpdates").toBool();
+        peerDesktopModes = peerDesktopUpdates && message.value("desktopModes").toBool();
+        keepDesktopInput = inStream() && peerDesktopUpdates && message.value("keepDesktopInput").toBool();
         desktopStarted = true;
+        if (view.signInDesktop || inStream()) publishSignIn();
         setHostTimerResolution(true);
         return true;
     }
     if (type == "videoCapabilities" && view.state == SessionState::controlling && desktopStarted
-        && !view.videoCapabilities) {
+        && (!view.videoCapabilities
+            || (message.value("resumed").toBool() && (view.videoCapabilities->signInOnly || message.value("desktopModes").toBool())))) {
         const auto display = readResolution(message.value("display"));
         const auto modes = message.value("resolutions").toArray();
         const int hardware = message.value("hardware").toInt(-1);
@@ -273,7 +301,8 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
                                 message.value("amfRoi").toBool(), hardwareDecoders.codecs,
                                 message.value("hevc444Hardware").toBool() && hardwareDecoders.nativeHevc444
                                     && (hardware & codecBit(VideoCodec::hevc)),
-                                message.value("amfHevcRoi").toBool()};
+                                message.value("amfHevcRoi").toBool(), message.value("virtualDisplay").toBool(),
+                                message.value("signInOnly").toBool()};
         for (const auto& value : modes) {
             const auto mode = readResolution(value);
             if (!mode || *mode == DisplayResolution{}) return false;
@@ -283,10 +312,11 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
             const auto selected = readVideoSettings(message.value("initialSettings").toObject());
             const bool automatic = message.value("autoCodec").toBool();
             if (!initialVideo || !selected || (automatic && !automaticCodecDecoders)
-                || *selected != selectVideoPreferences(*initialVideo, caps, automatic)) return false;
+                || *selected != selectVideoPreferences(*initialVideo, caps, automatic,
+                                                       view.videoSettings.virtualDisplay.has_value())) return false;
             // Older hosts ignore autoCodecDecoders. Apply the local default once their first settings settle.
             view.initialVideoNegotiated = !automaticCodecDecoders || automatic;
-            if (!automaticCodecDecoders && initialVideo->codec != selected->codec)
+            if (!caps.signInOnly && !automaticCodecDecoders && initialVideo->codec != selected->codec)
                 view.videoSettingsMessage = L"双方不支持上次选择的编码格式，本次使用 H.264，已保留原偏好。";
             if (*selected != view.videoSettings) {
                 requestedVideo = *selected;
@@ -304,7 +334,10 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
                 && message.value("retryHardware").toBool();
             if (settings == view.videoSettings && !retryHardware)
                 sendControl({{"type", "videoSettingsResult"}, {"applied", true}});
-            else requestedVideo = settings;
+            else {
+                requestedVideo = settings;
+                explicitVideoRequest = true;
+            }
             return true;
         }
         sendControl({{"type", "videoSettingsResult"}, {"applied", false}});
@@ -345,24 +378,20 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
 stream::UdpTransportConfig session_detail::Context::videoConfig(const QByteArray& key) const
 {
     const std::span bytes(reinterpret_cast<const std::byte*>(key.constData()), static_cast<std::size_t>(key.size()));
-    return {transport->localAddress().toString().toStdString(), stream::deriveSessionKeys(bytes), static_cast<std::uint32_t>(maxDesktopFrameBytes)};
+    return {localAddress().toString().toStdString(), stream::deriveSessionKeys(bytes), static_cast<std::uint32_t>(maxDesktopFrameBytes)};
 }
 
 stream::UdpPeer session_detail::Context::videoRemote(quint16 port) const
 {
-    return {transport->peerAddress().toString().toStdString(), port};
+    return {peerAddress().toString().toStdString(), port};
 }
 
 void session_detail::Context::startActiveSession()
 {
     timerPeriodActive = timeBeginPeriod(1) == TIMERR_NOERROR;
     view.state = incoming ? SessionState::hosting : SessionState::controlling;
-    view.message = incoming ? L"正在共享主显示器，对端可控制键鼠并传输文件。" : L"已连接。";
-    if (peerClipboard) {
-        view.clipboardSession = nextClipboardSession++;
-        view.directFiles = peerDirectFiles;
-        view.message += L" 正在同步剪贴板文字和图片。";
-    }
+    if (peerClipboard) view.clipboardSession = nextClipboardSession++;
+    updateDesktopMessage();
     if (!incoming) {
         startTrace(QUuid::createUuid());
         if (displayDecoders) startDesktop();
@@ -398,6 +427,9 @@ void session_detail::Context::startDesktop()
                       {"decode444", bool(hardwareDecoders.paired444Codecs & codecBit(VideoCodec::h264))},
                  {"port", videoReceiver->localPort()}, {"mediaKeys", hexField(key)}, {"traceId", QString::fromStdString(view.traceId)}};
     start.insert("decodePaired444", static_cast<int>(hardwareDecoders.paired444Codecs & extendedPairedCodecs));
+    start.insert("desktopUpdates", true);
+    start.insert("desktopModes", true);
+    start.insert("keepDesktopInput", true);
     start.insert("decodeRegional444", true);
     start.insert("decodeRegionalAv1", bool(hardwareDecoders.paired444Codecs & codecBit(VideoCodec::av1)));
     start.insert("decodeHevc444Hardware", hardwareDecoders.nativeHevc444);
@@ -440,8 +472,13 @@ void Session::setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapab
         return;
     }
     const auto current = impl->view.videoSettings;
-    if (current.chroma444 && !supportedVideoSettings(*caps, current))
-        requestVideoSettings(selectVideoPreferences(current, *caps));
+    if (current.chroma444 && !supportedVideoSettings(*caps, current)) {
+        auto fallback = selectVideoPreferences(current, *caps);
+        // A decoder change is not a new connection. Only the user may leave an active private screen.
+        fallback.display = current.display;
+        fallback.virtualDisplay = current.virtualDisplay;
+        requestVideoSettings(fallback);
+    }
 }
 
 bool Session::needsInitialCapabilities() const
@@ -451,7 +488,11 @@ bool Session::needsInitialCapabilities() const
 
 void Session::publishVideoCapabilities(VideoCapabilities capabilities)
 {
-    if (impl->view.state != SessionState::hosting || !impl->desktopStarted || impl->view.videoCapabilities) return;
+    if (impl->view.state != SessionState::hosting || !impl->desktopStarted) return;
+    const bool resumed = impl->view.videoCapabilities.has_value();
+    if (resumed && !impl->peerDesktopModes
+        && (!impl->view.videoCapabilities->signInOnly || !impl->peerDesktopUpdates || capabilities.signInOnly)) return;
+    capabilities.signInOnly &= impl->peerDesktopUpdates;
     capabilities.hardwareCodecs &= impl->peerDecoderFormats;
     capabilities.paired444Codecs &= impl->peerDecoder444 & capabilities.hardwareCodecs;
     capabilities.nativeHevc444 = capabilities.nativeHevc444 && impl->peerNativeHevc444
@@ -463,27 +504,34 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
     for (const auto resolution : capabilities.resolutions) modes.append(resolutionJson(resolution));
     QJsonObject offer{{"type", "videoCapabilities"}, {"hardware", static_cast<int>(capabilities.hardwareCodecs)},
                        {"software", static_cast<int>(capabilities.softwareCodecs)},
+                       {"resumed", resumed}, {"signInOnly", capabilities.signInOnly}, {"desktopModes", impl->peerDesktopModes},
                        {"display", resolutionJson(capabilities.display)}, {"resolutions", modes},
-                 {"selectFrameRate", capabilities.canSelectFrameRate},
+                       {"selectFrameRate", capabilities.canSelectFrameRate},
                        {"renderLocalCursor", capabilities.canRenderLocalCursor}, {"plainVideo", capabilities.canSelectVideoEncryption},
                        {"chroma444", bool(capabilities.paired444Codecs & codecBit(VideoCodec::h264))},
                        {"paired444", static_cast<int>(capabilities.paired444Codecs & extendedPairedCodecs)},
                        {"hevc444Hardware", capabilities.nativeHevc444},
-                       {"dxgi", capabilities.canUseDxgi},
+                       {"dxgi", capabilities.canUseDxgi}, {"virtualDisplay", capabilities.canUseVirtualDisplay},
                        {"amfRoi", capabilities.supportsAmfRoi(VideoCodec::h264)},
                        {"amfHevcRoi", capabilities.supportsAmfRoi(VideoCodec::hevc)}};
-    if (impl->initialVideo) {
+    // A device switch can change capture modes or the available GPU. A manual request which is
+    // already in flight still owns its result. Never overwrite it with the original preference.
+    const bool restorePreference = resumed && impl->view.videoCapabilities->signInOnly && !capabilities.signInOnly;
+    if (impl->initialVideo && !impl->requestedVideo
+        && (!resumed || restorePreference || !supportedVideoSettings(capabilities, impl->view.videoSettings))) {
         if (impl->automaticCodecDecoders) {
             capabilities.hardwareDecoders = *impl->automaticCodecDecoders;
             offer.insert("autoCodec", true);
         }
+        const bool retained = impl->view.videoSettings.virtualDisplay.has_value();
         const auto selected = selectVideoPreferences(*impl->initialVideo, capabilities,
-                                                     impl->automaticCodecDecoders.has_value());
+                                                     impl->automaticCodecDecoders.has_value(), retained);
         const auto settings = videoSettingsJson(selected);
         offer.insert("initialSettings", settings);
         recordStreamEvent(true, impl->view.traceId, {{"event", "startup_video"},
             {"requested", videoSettingsJson(*impl->initialVideo)}, {"selected", settings}});
-        if (selected != impl->view.videoSettings) impl->requestedVideo = selected;
+        if (selected != impl->view.videoSettings || (!resumed && retained))
+            impl->requestedVideo = selected;
     }
     impl->sendControl(std::move(offer));
     impl->view.videoCapabilities = std::move(capabilities);
@@ -491,7 +539,7 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
 
 void Session::requestVideoEncryption(bool enabled)
 {
-    if (impl->view.state != SessionState::controlling || impl->view.videoSettingsPending
+    if (impl->view.state != SessionState::controlling || impl->view.signInDesktop || impl->view.videoSettingsPending
         || !impl->view.videoCapabilities || !impl->view.videoCapabilities->canSelectVideoEncryption
         || enabled == impl->view.videoEncrypted) return;
     impl->requestedVideoEncryption = enabled;
@@ -502,12 +550,14 @@ void Session::requestVideoEncryption(bool enabled)
 
 void Session::requestVideoSettings(VideoSettings settings, bool retryHardware)
 {
-    if (impl->view.state != SessionState::controlling || impl->view.videoSettingsPending || !impl->view.videoCapabilities) return;
+    if (impl->view.state != SessionState::controlling || impl->view.videoSettingsPending
+        || !impl->view.videoCapabilities) return;
     settings.selectChromaPath(*impl->view.videoCapabilities);
     if (!supportedVideoSettings(*impl->view.videoCapabilities, settings)
         || (settings == impl->view.videoSettings && !(retryHardware && settings.preference == EncoderPreference::automatic)))
         return;
     impl->requestedVideo = settings;
+    impl->explicitVideoRequest = true;
     impl->view.videoSettingsPending = true;
     impl->view.videoSettingsMessage.clear();
     auto message = videoSettingsJson(settings);
@@ -541,7 +591,12 @@ void Session::resolveVideoSettings(bool applied, std::string error)
         if (impl->view.videoSettings.localCursor != impl->requestedVideo->localCursor)
             impl->lastCursorHandle = std::numeric_limits<std::uintptr_t>::max();
         impl->view.videoSettings = *impl->requestedVideo;
+        if (impl->explicitVideoRequest) {
+            impl->initialVideo = impl->view.videoSettings;
+            impl->automaticCodecDecoders.reset();
+        }
     }
+    impl->explicitVideoRequest = false;
     if (impl->initialVideo && !impl->frameNumber) recordStreamEvent(true, impl->view.traceId,
         {{"event", "startup_settings_result"}, {"applied", applied}, {"settings", videoSettingsJson(*impl->requestedVideo)}});
     impl->requestedVideo.reset();

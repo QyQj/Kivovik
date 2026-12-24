@@ -91,7 +91,12 @@ std::int32_t normalizePixel(int position, int extent)
 
 Playback::Playback(Submit callback) : submit(std::move(callback))
 {
-    if (!submit) submit = [this](InputEvent event) { return submitWindows(event, buttons); };
+    if (!submit) submit = [this](InputEvent event) {
+        if (signIn) {
+            if (const auto result = signIn(event)) return *result;
+        }
+        return submitWindows(event, buttons);
+    };
 }
 
 Playback::~Playback() { releaseAll(); }

@@ -7,6 +7,7 @@ module;
 module kivovik.session:service_loop;
 
 import kivovik.session;
+import kivovik.session_display;
 import :stream_log;
 import :capture_worker;
 import std;
@@ -48,10 +49,22 @@ public:
         connect(&tick, &QTimer::timeout, this, [this] { update(); });
     }
 
-    void start(std::wstring profile, Playback::Submit submit)
+    void start(std::wstring profile, Playback::Submit submit, AuthorizationPolicy policy)
     {
-        session.emplace(std::move(profile), std::move(submit));
-        session->setDecoderCapabilities(availableVideoDecoders());
+        session.emplace(std::move(profile), std::move(submit), policy);
+        if (policy == AuthorizationPolicy::desktop) {
+            desktopOnly = true;
+            session->attachDesktop();
+            tick.start(5);
+            return;
+        }
+        if (captureWorker.capturesWindowsDesktop()) {
+            auto* client = &captureWorker.desktopSource.client;
+            session->setSignInInput([client](InputEvent event) { return client->input(event); },
+                                    [client] { return client->required(); });
+        }
+        if (policy == AuthorizationPolicy::stream) session->attachStream(captureWorker.desktopSource.client);
+        else session->setDecoderCapabilities(availableVideoDecoders());
         if (auto handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE)) {
             highRateTick.emplace(handle);
             highRateTick->setEnabled(false);
@@ -70,7 +83,7 @@ public:
         }
         ++captureEpoch;
         pipelineStats.reset();
-        if (session) session->disconnect();
+        if (session && !session->usesHostService() && !desktopOnly) session->disconnect();
         session.reset();
     }
 
@@ -115,15 +128,17 @@ public:
                 && videoEncoder == latest.videoEncoder) return;
             if (status.clipboardSession != latest.status.clipboardSession
                 || status.clipboardRevision != latest.status.clipboardRevision
-                || status.recovery != RecoveryStage::none)
+                || status.signInDesktop || status.recovery != RecoveryStage::none)
                 latest.clipboard = session->takeClipboard();
+            if (status.signInDesktop != latest.status.signInDesktop || !status.signInError.empty())
+                latest.frame.reset();
             latest.status = status;
             latest.captureError = captureError;
             latest.videoEncoder = videoEncoder;
             if (status.state != SessionState::controlling) {
                 latest.frame.reset();
                 frameRequested = false;
-            } else if (frame) {
+            } else if (frame && status.signInError.empty()) {
                 frameRequested = false;
                 latest.frame = std::move(frame);
             }
@@ -132,6 +147,8 @@ public:
         notifyUpdate();
     }
 
+    bool desktopOnly = false;
+    std::uint32_t desktopGeneration{};
     std::optional<Session> session;
     std::string captureError;
     std::optional<VideoEncoder> videoEncoder;
@@ -149,6 +166,7 @@ private:
         EncodedVideoFrame frame;
         std::optional<VideoSettings> requested;
         std::string error;
+        bool signIn;
     };
 
     struct PreparedCapabilities {
@@ -179,11 +197,22 @@ private:
     int emptyCaptures = 0;
     int imagesWithoutOutput = 0;
 
+    void discardVirtualOutput()
+    {
+        auto* worker = &captureWorker;
+        QMetaObject::invokeMethod(worker, [worker] { worker->discardVirtualOutput(); }, Qt::QueuedConnection);
+    }
+
     void sendPendingFrame(Clock::time_point now)
     {
         if (!pendingFrame || !session->needsDesktopFrame()) return;
-        auto [frame, requested, error] = std::move(*pendingFrame);
+        auto [frame, requested, error, signIn] = std::move(*pendingFrame);
         pendingFrame.reset();
+        if (signIn != session->status().signInDesktop) {
+            refreshAfterRejectedSettings = undeliveredStreamStart = true;
+            nextCapture = now;
+            return;
+        }
         if (requested) {
             if (frame.bytes.empty() && error.empty()) {
                 nextCapture = now + 100ms;
@@ -191,13 +220,21 @@ private:
             }
             const bool modeMatches = requested->preference == EncoderPreference::automatic
                 || ((requested->preference == EncoderPreference::hardware) == (frame.encoder == VideoEncoder::hardware));
-            const auto currentDisplay = session->status().videoSettings.display;
-            const bool resolutionMatches = requested->display == currentDisplay || requested->display == DisplayResolution{}
-                || requested->display == DisplayResolution{frame.width, frame.height};
+            const auto& current = session->status().videoSettings;
+            const DisplayResolution source{frame.sourceWidth ? frame.sourceWidth : frame.width,
+                                           frame.sourceHeight ? frame.sourceHeight : frame.height};
+            const bool resolutionMatches = requested->virtualDisplay ? evenVideoSize(requested->display) == source
+                : requested->display == current.display || requested->display == DisplayResolution{} || requested->display == source;
             const bool applied = !frame.bytes.empty()
                 && frame.frameRate == requested->frameRate && frame.codec == requested->codec
                 && frame.chroma444 == requested->chroma444 && frame.nativeHevc444 == requested->nativeHevc444
                 && modeMatches && resolutionMatches;
+            if (!applied && current.virtualDisplay && !requested->virtualDisplay) {
+                session->disconnect();
+                return;
+            }
+            if (!applied && requested->virtualDisplay && !current.virtualDisplay)
+                discardVirtualOutput();
             session->resolveVideoSettings(applied, error);
             settingsDeadline = {};
             if (!applied) {
@@ -229,9 +266,15 @@ private:
         // Authorization is complete. The controller can initialize its display in parallel.
         capturing = true;
         captureStarted = now;
-        QMetaObject::invokeMethod(&captureWorker, [this, epoch = captureEpoch] {
+        QMetaObject::invokeMethod(&captureWorker, [this, epoch = captureEpoch, display = session->sessionDisplay()] {
             const auto start = Clock::now();
+            captureWorker.setSessionDisplay(display);
             std::string error;
+            captureWorker.displayLost = [this, epoch] {
+                QMetaObject::invokeMethod(this, [this, epoch] {
+                    if (epoch == captureEpoch && hosting) session->disconnect();
+                }, Qt::QueuedConnection);
+            };
             auto caps = captureWorker.capabilities(error);
             const int elapsed = streamElapsedMs(start, Clock::now());
             QMetaObject::invokeMethod(this, [this, epoch, caps = std::move(caps), elapsed, error = std::move(error)]() mutable {
@@ -248,7 +291,20 @@ private:
         session->update();
         const auto updated = Clock::now();
         publish();
-        const bool isHosting = session->status().state == SessionState::hosting;
+        if (desktopOnly) return;
+        const bool isHosting = !session->usesHostService() && session->status().state == SessionState::hosting;
+        const auto generation = session->desktopGeneration();
+        if (isHosting && hosting && generation != desktopGeneration) {
+            ++captureEpoch;
+            capturing = pipelineOutputReady = false;
+            pendingFrame.reset();
+            prepared.reset();
+            nextCapture = {};
+            settingsDeadline = {};
+            refreshAfterRejectedSettings = undeliveredStreamStart = true;
+            prepareCapabilities(Clock::now());
+        }
+        desktopGeneration = generation;
         const auto now = Clock::now();
         const bool controlling = session->status().state == SessionState::controlling;
         if (tracingController != controlling) {
@@ -306,6 +362,21 @@ private:
             previousTick = {};
             longestTickMs = 0;
         }
+        // A minimized controller may never drain a pending frame. Do not leave its unconfirmed screen active.
+        if (hosting && !capturing && settingsDeadline != Clock::time_point{} && now >= settingsDeadline) {
+            settingsDeadline = {};
+            if (const auto requested = session->requestedVideoSettings()) {
+                pendingFrame.reset();
+                if (!requested->virtualDisplay && session->status().videoSettings.virtualDisplay) {
+                    session->disconnect();
+                    return;
+                }
+                if (requested->virtualDisplay && !session->status().videoSettings.virtualDisplay)
+                    discardVirtualOutput();
+                session->resolveVideoSettings(false, "等待新画面超时。");
+                refreshAfterRejectedSettings = true;
+            }
+        }
         sendPendingFrame(now);
         const bool captureReady = hosting && session->readyForDesktopCapture(captureTime);
         const bool waitingForSend = hosting && !session->status().traceId.empty() && !captureReady;
@@ -323,7 +394,17 @@ private:
 
         if (prepared) {
             // Only desktopStart supplies the current display's decoder mask and trace ID.
-            if (!session->needsInitialCapabilities()) return;
+            if (!session->status().videoCapabilities && !session->needsInitialCapabilities()) return;
+            if (prepared->caps.signInOnly && !prepared->caps.softwareCodecs && !prepared->caps.hardwareCodecs) {
+                session->reportSignInError(prepared->error);
+                prepared.reset();
+                capturing = true;
+                QTimer::singleShot(500ms, this, [this, epoch = captureEpoch] {
+                    if (epoch == captureEpoch && hosting) prepareCapabilities(Clock::now());
+                });
+                return;
+            }
+            session->reportSignInError({});
             session->publishVideoCapabilities(std::move(prepared->caps));
             recordStreamEvent(true, session->status().traceId, {{"event", "startup_capabilities"},
                 {"elapsedMs", prepared->elapsedMs}, {"error", QString::fromStdString(prepared->error)}});
@@ -334,16 +415,13 @@ private:
         auto requested = session->requestedVideoSettings();
         const bool retryHardware = requested && *requested == session->status().videoSettings
             && settingsDeadline == Clock::time_point{};
-        if (requested && settingsDeadline != Clock::time_point{} && now >= settingsDeadline) {
-            session->resolveVideoSettings(false);
-            requested.reset();
-        }
         if (!requested) settingsDeadline = {};
         const auto settings = requested.value_or(session->status().videoSettings);
         const bool outputOnly = pipelineOutputReady && !requested && (!captureReady || now < nextCapture);
         if (!outputOnly && (!captureReady || now < nextCapture)) return;
         auto rate = outputOnly ? VideoCaptureRate{.outputOnly = true} : session->prepareCaptureRate(settings);
-        if (requested && settingsDeadline == Clock::time_point{}) settingsDeadline = now + 5s;
+        if (requested && settingsDeadline == Clock::time_point{})
+            settingsDeadline = now + (requested->virtualDisplay != session->status().videoSettings.virtualDisplay ? 20s : 5s);
         rate.retryHardware = retryHardware;
         const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(rate.budget.captureInterval);
         const auto scheduledCapture = nextCapture;
@@ -361,13 +439,14 @@ private:
         pipelineOutputReady = false;
         capturing = true;
         captureStarted = now;
-        QMetaObject::invokeMethod(&captureWorker, [this, epoch = captureEpoch, requested, settings, rate, period, scheduledCapture] {
+        const bool encrypted = session->status().videoEncrypted;
+        QMetaObject::invokeMethod(&captureWorker, [this, epoch = captureEpoch, requested, settings, rate, period, scheduledCapture, encrypted] {
             std::optional<EncodedVideoFrame> frame;
             std::string error;
             std::optional<CapturePickup> pickup;
             const auto workStart = Clock::now();
             try {
-                frame = captureWorker.capture(settings, rate, pickup, error);
+                frame = captureWorker.capture(settings, rate, encrypted, pickup, error);
             } catch (const std::exception& failure) {
                 error = failure.what();
                 frame.emplace();
@@ -381,12 +460,20 @@ private:
             auto setup = captureWorker.takeSetupTiming();
             const bool hasImage = captureWorker.capturedNewImage();
             const auto stats = captureWorker.pipelineStats();
+            const bool signIn = captureWorker.desktopSource.active();
+            auto resumed = std::exchange(captureWorker.resumedCapabilities, {});
             QMetaObject::invokeMethod(this, [this, epoch, requested, hasImage, stats, pickup, period,
-                                            scheduledCapture, settings, rate, setup = std::move(setup),
+                                            scheduledCapture, settings, rate, setup = std::move(setup), signIn, resumed = std::move(resumed),
                                             frame = std::move(frame), error = std::move(error)]() mutable {
                 if (epoch != captureEpoch) return;
                 capturing = false;
                 pipelineStats = stats;
+                if (resumed) session->publishVideoCapabilities(std::move(*resumed));
+                if (signIn && !requested && frame) session->reportSignInError(error);
+                if (signIn && !session->status().videoEncrypted) {
+                    nextCapture = Clock::now() + 500ms;
+                    return;
+                }
                 if (!setup.pipelineError.empty())
                     recordStreamEvent(true, session->status().traceId, {{"event", "pipeline_error"},
                         {"error", QString::fromStdString(setup.pipelineError)}, {"retryMs", setup.pipelineRetryMs}});
@@ -415,7 +502,7 @@ private:
                     if (!rate.outputOnly) ++emptyCaptures;
                     if (hasImage) ++imagesWithoutOutput;
                 } else {
-                    pendingFrame.emplace(PendingFrame{std::move(*frame), requested, std::move(error)});
+                    pendingFrame.emplace(PendingFrame{std::move(*frame), requested, std::move(error), signIn});
                     sendPendingFrame(Clock::now());
                 }
 

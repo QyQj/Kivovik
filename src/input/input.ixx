@@ -35,6 +35,7 @@ public:
     void setPeerPort(std::uint16_t port, bool desktopPositions = false);
     // After open, the input worker delivers buffered and subsequent events to this handler.
     void setReceiveHandler(std::function<void(InputEvent)> receive);
+    void discardDesktopInput(std::uint32_t firstGeneration);
     bool isFlushTimerActive() const;
     int takeMaxQueueWaitUs();
     bool hasFailed() const;
@@ -59,17 +60,20 @@ constexpr std::optional<std::int32_t> cursorTurnCoordinate(int origin, int delta
 class Playback {
 public:
     using Submit = std::function<bool(InputEvent)>;
+    using Route = std::function<std::optional<bool>(InputEvent)>;
 
     explicit Playback(Submit submit = {});
     ~Playback();
     Playback(const Playback&) = delete;
     Playback& operator=(const Playback&) = delete;
 
+    void setSignInRoute(Route route) { signIn = std::move(route); }
     bool apply(InputEvent event, bool cursorTurn = false);
     bool releaseAll();
 
 private:
     Submit submit;
+    Route signIn;
     std::set<std::int32_t> keys;
     std::set<std::int32_t> buttons;
 };

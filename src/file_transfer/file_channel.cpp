@@ -73,15 +73,16 @@ public:
         if (!workerStarted) progress->finish(FileState::failed);
     }
 
-    void run(QSslSocket* control, quint16 port, Listener::AdoptSocket adopt = {})
+    void run(QSslSocket* control, QHostAddress address, QSslCertificate peer, quint16 port,
+             Listener::AdoptSocket adopt = {})
     {
         deadline = {};
         // Each generation owns its socket and progress until its last blocking I/O returns.
         workerStarted = true;
         auto exchange = [adopt = std::move(adopt), job = progress,
                          task = std::move(request), secret = token, port,
-                         receipt = uploadReceipt, address = control->peerAddress(),
-                         config = control->sslConfiguration(), cert = control->peerCertificate()]() mutable {
+                         receipt = uploadReceipt, address = std::move(address),
+                         config = control->sslConfiguration(), cert = std::move(peer)]() mutable {
             const bool controller = !adopt;
             try {
                 FileStream stream(*job);

@@ -23,6 +23,7 @@ export QString codecName(VideoCodec codec)
 export QVariantMap videoOptionsFor(const SessionStatus& view)
 {
     const auto& settings = view.videoSettings;
+    const bool oddSize = settings.virtualDisplay && settings.display != evenVideoSize(settings.display);
     const auto resolutionName = [](DisplayResolution value) {
         return value == DisplayResolution{} ? QStringLiteral("跟随被控机当前分辨率")
             : QStringLiteral("%1 × %2").arg(value.width).arg(value.height);
@@ -41,7 +42,7 @@ export QVariantMap videoOptionsFor(const SessionStatus& view)
             resolutions.append(QVariantMap{{"label", label}, {"value", label}, {"width", mode.width}, {"height", mode.height}});
         }
         for (const auto codec : videoCodecs) {
-            const bool hardware = (view.videoCapabilities->hardwareCodecs & codecBit(codec)) != 0;
+            const bool hardware = !oddSize && (view.videoCapabilities->hardwareCodecs & codecBit(codec)) != 0;
             const bool software = (view.videoCapabilities->softwareCodecs & codecBit(codec)) != 0;
             if (settings.chroma444 && !(view.videoCapabilities->chroma444Codecs() & codecBit(codec))) continue;
             if (software || (hardware && settings.preference != EncoderPreference::software))
@@ -50,19 +51,27 @@ export QVariantMap videoOptionsFor(const SessionStatus& view)
         }
     }
 
-    return {{"resolutions", std::move(resolutions)}, {"codecs", std::move(codecs)},
+    const auto mode = settings.virtualDisplay.value_or(VirtualDisplayMode{});
+    const bool supportsOddSize = settings.preference != EncoderPreference::hardware && view.videoCapabilities
+        && (view.videoCapabilities->softwareCodecs & codecBit(settings.codec));
+    return {{"signInDesktop", view.signInDesktop}, {"canUseVirtualDisplay", view.videoCapabilities && view.videoCapabilities->canUseVirtualDisplay},
+            {"virtualDisplay", settings.virtualDisplay.has_value()}, {"privacy", mode.privacy},
+            {"supportsOddSize", supportsOddSize},
+            {"width", settings.display.width}, {"height", settings.display.height},
+            {"refreshMilliHz", mode.refreshMilliHz}, {"bitsPerChannel", mode.bitsPerChannel}, {"hdr", mode.hdr},
+            {"resolutions", std::move(resolutions)}, {"codecs", std::move(codecs)},
             {"display", resolutionName(settings.display)}, {"codec", static_cast<int>(settings.codec)},
             {"capture", std::to_underlying(settings.capture)}, {"canUseDxgi", view.videoCapabilities && view.videoCapabilities->canUseDxgi},
-            {"chroma444", settings.chroma444}, {"canSelectChroma444", view.videoCapabilities
+            {"chroma444", settings.chroma444}, {"canSelectChroma444", !oddSize && view.videoCapabilities
                 && (view.videoCapabilities->chroma444Codecs() & codecBit(settings.codec))},
             {"preference", settings.preference == EncoderPreference::software ? 2 : 0}, {"bitrateMbps", settings.bitrate / 1'000'000},
             {"roiEnabled", settings.roiEnabled},
-            {"canUseAmfRoi", !settings.chroma444 && view.videoCapabilities
+            {"canUseAmfRoi", !oddSize && !settings.chroma444 && view.videoCapabilities
                 && view.videoCapabilities->supportsAmfRoi(settings.codec)},
             {"frameRate", settings.frameRate}, {"minFrameRate", minDesktopFrameRate}, {"maxFrameRate", maxDesktopFrameRate},
             {"canSelectFrameRate", view.videoCapabilities && view.videoCapabilities->canSelectFrameRate},
             {"videoEncrypted", view.videoEncrypted},
-            {"canSelectVideoEncryption", view.videoCapabilities && view.videoCapabilities->canSelectVideoEncryption},
+            {"canSelectVideoEncryption", !view.signInDesktop && view.videoCapabilities && view.videoCapabilities->canSelectVideoEncryption},
             {"canRenderLocalCursor", view.videoCapabilities && view.videoCapabilities->canRenderLocalCursor}};
 }
 
@@ -130,7 +139,7 @@ export void writeVideoPreferences(QSettings& preferences, const VideoSettings& b
     if (change == VideoPreferenceChange::automaticCodec) preferences.remove("video/codec");
     if (settings.preference != before.preference)
         preferences.setValue("video/encoder", static_cast<int>(settings.preference));
-    if (settings.display != before.display)
+    if (!settings.virtualDisplay && !before.virtualDisplay && settings.display != before.display)
         preferences.setValue("video/resolution", QSize(settings.display.width, settings.display.height));
 }
 

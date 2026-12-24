@@ -43,6 +43,15 @@ struct DisplayResolution {
     bool operator==(const DisplayResolution&) const = default;
 };
 
+struct VirtualDisplayMode {
+    int refreshMilliHz = 60'000;
+    int bitsPerChannel = 8;
+    bool hdr = false;
+    bool privacy = false;
+
+    bool operator==(const VirtualDisplayMode&) const = default;
+};
+
 struct VideoCapabilities {
     DisplayResolution display;
     std::vector<DisplayResolution> resolutions;
@@ -58,6 +67,8 @@ struct VideoCapabilities {
     std::uint32_t hardwareDecoders = 0;
     bool nativeHevc444 = false;
     bool canUseHevcRoi = false;
+    bool canUseVirtualDisplay = false;
+    bool signInOnly = false;
 
     constexpr bool supportsAmfRoi(VideoCodec codec) const
     {
@@ -87,6 +98,8 @@ struct VideoSettings {
 
     bool nativeHevc444 = false;
 
+    std::optional<VirtualDisplayMode> virtualDisplay;
+
     constexpr void selectChromaPath(const VideoCapabilities& caps)
     {
         nativeHevc444 = chroma444 && codec == VideoCodec::hevc && caps.nativeHevc444;
@@ -105,22 +118,40 @@ constexpr bool encoderParametersChanged(VideoSettings current, VideoSettings nex
     return current.bitrate != next.bitrate || encoderFormatChanged(current, next);
 }
 
+constexpr bool validDisplaySize(int width, int height)
+{
+    return width >= 48 && width <= desktopFrameMaxDimension && height >= 48 && height <= desktopFrameMaxDimension
+        && width * height <= desktopFrameMaxPixels;
+}
+
+constexpr DisplayResolution evenVideoSize(DisplayResolution size)
+{
+    return {size.width & ~1, size.height & ~1};
+}
+
+constexpr bool validVideoSize(int width, int height)
+{
+    return validDisplaySize(width, height) && width % 2 == 0 && height % 2 == 0;
+}
+
+constexpr bool validVirtualDisplay(DisplayResolution size, VirtualDisplayMode mode)
+{
+    return validDisplaySize(size.width, size.height)
+        && mode.refreshMilliHz >= 1'000 && mode.refreshMilliHz <= 1'000'000
+        && (mode.bitsPerChannel == 10 || (mode.bitsPerChannel == 8 && !mode.hdr));
+}
+
 constexpr bool validVideoSettings(VideoSettings settings, unsigned minimumBitrate = minVideoBitrate)
 {
     return settings.frameRate >= minDesktopFrameRate && settings.frameRate <= maxDesktopFrameRate
         && settings.bitrate >= minimumBitrate && settings.bitrate <= maxVideoBitrate
         && settings.codec <= VideoCodec::av1 && settings.preference <= EncoderPreference::software
+        && (!settings.virtualDisplay || validVirtualDisplay(settings.display, *settings.virtualDisplay))
         && settings.capture <= CaptureBackend::dxgi
         && (!settings.roiEnabled || ((settings.codec == VideoCodec::h264 || settings.codec == VideoCodec::hevc)
             && settings.preference == EncoderPreference::hardware && !settings.chroma444))
         && (!settings.chroma444 || settings.preference == EncoderPreference::hardware)
         && (!settings.nativeHevc444 || (settings.chroma444 && settings.codec == VideoCodec::hevc));
-}
-
-constexpr bool validVideoSize(int width, int height)
-{
-    return width >= 48 && width <= desktopFrameMaxDimension && height >= 48 && height <= desktopFrameMaxDimension
-        && width * height <= desktopFrameMaxPixels && width % 2 == 0 && height % 2 == 0;
 }
 
 inline bool supportedVideoSettings(const VideoCapabilities& capabilities, VideoSettings settings)
@@ -129,7 +160,12 @@ inline bool supportedVideoSettings(const VideoCapabilities& capabilities, VideoS
         || (settings.roiEnabled && !capabilities.supportsAmfRoi(settings.codec))
         || (!capabilities.canSelectFrameRate && settings.frameRate != defaultDesktopFrameRate)
         || (!capabilities.canRenderLocalCursor && settings.localCursor)) return false;
-    if (settings.display != DisplayResolution{}
+    if (settings.virtualDisplay) {
+        if (!capabilities.canUseVirtualDisplay) return false;
+        if (settings.display != evenVideoSize(settings.display) && (settings.preference == EncoderPreference::hardware
+            || !(capabilities.softwareCodecs & codecBit(settings.codec)))) return false;
+    }
+    if (!settings.virtualDisplay && settings.display != DisplayResolution{}
         && (!validVideoSize(settings.display.width, settings.display.height)
             || (settings.display != capabilities.display
                 && std::ranges::find(capabilities.resolutions, settings.display) == capabilities.resolutions.end())))
@@ -151,13 +187,17 @@ constexpr VideoCodec defaultVideoCodec(const VideoCapabilities& caps, EncoderPre
 }
 
 inline VideoSettings selectVideoPreferences(VideoSettings settings, const VideoCapabilities& caps,
-                                             bool automaticCodec = false)
+                                             bool automaticCodec = false, bool keepVirtualDisplay = false)
 {
     if (!caps.canSelectFrameRate) settings.frameRate = defaultDesktopFrameRate;
     settings.localCursor &= caps.canRenderLocalCursor;
     if (!caps.canUseDxgi) settings.capture = CaptureBackend::wgc;
-    if (settings.display != caps.display && !std::ranges::contains(caps.resolutions, settings.display))
+    // Only an explicit request during an authorized session may change the display topology.
+    if (settings.virtualDisplay ? !keepVirtualDisplay
+                                : (settings.display != caps.display && !std::ranges::contains(caps.resolutions, settings.display))) {
+        settings.virtualDisplay.reset();
         settings.display = {};
+    }
     if (automaticCodec && !settings.roiEnabled)
         settings.codec = defaultVideoCodec(caps, settings.preference, settings.chroma444);
     if (settings.chroma444 && !(caps.hardwareCodecs & caps.chroma444Codecs() & codecBit(settings.codec))) {
@@ -408,14 +448,24 @@ struct CapturePipelineStats {
     bool drsAtLowestTier = false;
 };
 
+// Only reuse encoder results for the same DXGI adapter within one connection.
+// Each worker still checks capture access and output capabilities on its desktop.
+struct SessionEncoders {
+    std::uint64_t adapter{};
+    std::uint32_t codecs{};
+    bool nativeHevc444{}, h264Roi{}, hevcRoi{};
+};
+
 class DesktopVideo {
 public:
     DesktopVideo();
     ~DesktopVideo();
     static std::jthread prepareEncoders(const std::wstring& cacheDirectory);
     static int probeHardware(std::string_view stage);
-    VideoCapabilities capabilities(std::string& error);
+    VideoCapabilities capabilities(std::string& error, SessionEncoders* known = nullptr);
     bool capturedNewImage() const;
+    bool virtualDisplayIntact() const;
+    void suspendCapture();
     std::optional<CapturePipelineStats> pipelineStats() const;
     CaptureSetupTiming takeSetupTiming();
     void setSettings(VideoSettings settings);

@@ -4,11 +4,23 @@
 
 **Kivovik 是一款面向 Windows 的局域网远程桌面与游戏串流工具。** 两端运行同一个程序，无需注册账号或搭建中转服务器。
 
-[Features](#features) · [视频编码与色度](#视频编码与色度) · [当前限制](#当前限制) · [尚未实现](#尚未实现) · [首次连接](#首次连接) · [从源码构建](#从源码构建) · [参与开发](#参与开发) · [许可证](#许可证)
+[安装与卸载](#安装更新与卸载) · [Features](#features) · [视频编码与色度](#视频编码与色度) · [当前限制](#当前限制) · [尚未实现](#尚未实现) · [首次连接](#首次连接) · [从源码构建](#从源码构建) · [参与开发](#参与开发) · [许可证](#许可证)
+
+## 安装、更新与卸载
+
+从 [GitHub Releases](https://github.com/QyQj/Kivovik/releases/latest) 下载 `Kivovik-版本号-windows-x64-setup.exe`。安装时需要管理员权限。安装目录固定为 `%ProgramFiles%\Kivovik.Startup`，主程序与开机服务使用同一套文件。安装器不会主动开启远程访问和开机自启。
+
+- **虚拟屏**　首次使用可勾选安装 MttVDD 26.12.3。Windows 必须信任驱动发布者，安装器不会导入证书。已有驱动、设备或配置时会保留原状，请按[虚拟屏说明](#虚拟屏与隐私模式)核对。驱动安装失败不影响普通串流。
+- **更新**　从开始菜单打开「Kivovik → Kivovik - 检查更新」。确认后会从本仓库最新正式版下载 x64 安装包，检查大小、产品名和版本，再请求管理员权限。也可手动下载覆盖安装。先断开远控并从托盘退出程序。安装期间服务会暂停，升级保留配对与自启设置。
+- **卸载**　在 Windows「设置 → 应用 → 已安装的应用」中卸载。程序会检查服务和任务的启动路径，移除登录任务、两项服务、机器配对副本、程序和快捷方式。若 Windows 仍占用专用服务账户配置，请按提示重启。一次性任务会在下次开机时清理该配置并移除自身。
+- **清除数据**　默认删除执行卸载的账户下的 `%APPDATA%\Kivovik\default.ini` 和旧版 `%APPDATA%\EjyRDP\default.ini`、编码与渲染缓存、安装目录中的 `Kivovik.ini` 和串流日志。便携版共用这些配对，清除后需要重新配对。卸载时选「否」可保留，静默卸载默认清除。其他账户的文件、外部便携目录及用户传输的文件不在清理范围内。
+- **驱动归属**　仅移除安装器新增且仍匹配的驱动包和专用设置。发现其他设备使用、配置路径改变或驱动已更换，会保留共用资源。
 
 ## Features
 
 - **设备发现与配对**　自动发现局域网内的设备，也可通过 IPv4 直连。支持配对码确认、撤销控制权和取消配对。
+- **开机远控**　开启「开机自启」后，已配对的设备可从 Windows 登录界面开始串流，登录后在原窗口继续操作。见[配置步骤和 RDP 限制](#windows-登录和虚拟屏)。
+- **虚拟屏与隐私**　可按会话创建虚拟主屏，自定义分辨率、刷新率、HDR 和 8/10 位输出，也可停用被控机其他屏幕。
 - **桌面采集与显示**　通过 DXGI 桌面复制或 Windows Graphics Capture（WGC）采集主屏幕，支持窗口和全屏显示。取消最大化时，窗口按被控机的桌面分辨率居中还原。优先按原始像素显示，较大时等比缩小到当前屏幕可用宽高的 90% 以内，仍受窗口最小尺寸限制。
 - **视频编解码**　支持 H.264、HEVC 和 AV1，可选择 4:2:0 或 4:4:4。被控端按采集显卡直接调用 AMD AMF、NVIDIA NVENC 或 Intel oneVPL（Quick Sync Video）。
 - **自适应串流**　根据网络状况和画面变化调整码率与编码分辨率，按需请求关键帧。缩放只改变编码尺寸，原桌面和鼠标坐标保持不变。可自定义码率上限，并按设备能力选择 30、60、90、120 或 144 FPS 的帧率上限。
@@ -53,7 +65,7 @@ AMD AMF 的 H.264、HEVC 和 AV1 在目标码率变化时直接更新编码器�
 - **平台与网络**　两端均需运行 Windows x64，使用可直连的 IPv4 地址。同一时间只能与一台设备建立远控会话。
 - **显示刷新**　主程序在 Qt 创建窗口前请求按垂直同步呈现，避免主动启用 DXGI 撕裂模式下的可变刷新率（VRR）。系统支持时，调用 `DXGIDisableVBlankVirtualization` 让当前进程看到 Windows 动态刷新率（DRR）切换后的时序。控制端远程窗口在前台时通过 `DCompositionBoostCompositorClock` 请求 DRR 高刷新率，失焦、隐藏、最小化或断开时释放。Windows 决定是否升频，同一屏幕上的其他窗口也会看到刷新变化。全局设置不变，驱动强制开启的 VRR 可能继续生效。
 - **AMD 同步设置**　启动时按当前目录的 `Kivovik.exe` 分别尝试绑定驱动内置的增强同步排除配置 `TSBlacklistProfile` 和 FreeSync 禁用配置 `FreeSyncForceDisableGaming`。保留已有绑定和用户 3D 配置。FreeSync 不创建专属配置。仅在增强同步内置排除不可用、程序没有 3D 配置且专属名称未被占用时，才尝试创建关闭增强同步的专属配置。驱动保存应用设置，不改其他程序。
-- **显示与输入**　只共享被控端主屏幕，无法切换到其他显示器。字符由被控端的键盘布局和输入法决定。使用美式英文布局时，左、右 `Shift` 配合主键区的 `/` 都可输入 `?`。`Ctrl+Alt+Del` 和 `Win+L` 不会发送到远端。
+- **显示与输入**　共享被控端主屏幕，可将 Kivovik 创建的虚拟屏设为主屏。暂不支持任意选择另一台实体显示器。字符由被控端的键盘布局和输入法决定。使用美式英文布局时，左、右 `Shift` 配合主键区的 `/` 都可输入 `?`。`Ctrl+Alt+Del` 和 `Win+L` 不会发送到远端。
 - **声音**　开启「允许本机被控制」后，已获远控授权的设备默认可收听本机系统声音。被控端没有单独的声音开关。控制端关闭播放后，自动重连仍保持关闭，主动断开再连接时恢复默认播放。不会采集麦克风、调节音量或关闭本地播放。最小化远程窗口会暂停声音，恢复后重新建立音频通道。静音或断开时，旧音频设备在后台关闭，远控会话无需等待设备退出。双方使用新版时，切换默认输出设备、声音连接中断或带宽暂时不足后，只要仍允许并勾选播放，程序就会自动重试。连续失败时间隔逐步延长到 4 秒，无需重新勾选或重连桌面。
 - **剪贴板**　两端都支持时自动启用。纯文本按 UTF-8 计算，最多 1 MiB。图片最多 16,777,216 像素，单边不超过 16,384 像素，PNG 编码后不超过 32 MiB。超限内容和清空操作不传输。剪贴板同时提供图片和文字时优先同步图片。富文本不保留排版。跨机文件粘贴使用 `Ctrl+V`，不支持系统右键菜单粘贴、剪切移动和应用内虚拟文件。
 - **文件传输**　每次只能运行一个任务，可包含多个文件和文件夹。仅支持固定磁盘上的普通文件和目录，不支持网络共享、符号链接、目录联接或硬链接。取消或失败后已写入的文件和目录会保留，同名项自动改名。双栏窗口发起的任务可点「重新开始」重传全部内容。直接粘贴或拖入的任务请重新执行原操作。
@@ -65,6 +77,52 @@ AMD AMF 的 H.264、HEVC 和 AV1 在目标码率变化时直接更新编码器�
 - 文件断点续传。暂停的任务可以继续，连接断开后需重新传输。
 - HDR 串流和 AV1 原生单帧 4:4:4。
 - 内置 NAT 穿透和中继服务。
+
+## Windows 登录和虚拟屏
+
+### 在登录前开始串流
+
+1. 在被控机上以管理员身份运行完整的 Kivovik，在连接页打开「开机自启」。这会一并打开「允许本机被控制」。默认关闭。只要两台设备已配对且未撤销权限，就能连接，无需为开机访问逐台确认。新设备需在 Windows 解锁后完成配对。任意一方取消配对后，双方都要重新核对配对码。
+2. 重新开机后，等 Windows 服务和网络就绪，在控制端照常选择设备或输入 IPv4 地址。进入 Windows 登录界面后，使用系统提供的登录方式完成验证。Kivovik 不保存 Windows 密码或 PIN。关机状态、固件界面、BitLocker 启动前验证、UAC 和必须发送 `Ctrl+Alt+Del` 的流程不在此功能范围内。
+3. 两端使用新版时，锁屏、登录和解锁沿用同一条连接、同一个串流进程和已确认的画面设置。切换桌面时画面会短暂停顿，收到新桌面的关键帧后继续操作。两端按实际能力协商 H.264、HEVC、AV1、分辨率、目标帧率和码率。硬件、驱动和当前桌面决定可用选项与实际帧率。
+4. 登录画面始终加密，光标随画面传输。文件、剪贴板和系统声音仅在普通桌面可用。锁屏会取消传输中的文件，解锁后可重新发起。登录前后均可在「控制中心 → 虚拟屏与隐私」请求切屏。开机时新建虚拟屏需要可用的本地控制台。Windows 拒绝切换时会显示原因并保留原画面。
+5. 即使退出托盘程序或注销 Windows，已启用的远程连接服务也会继续监听。断开微软远程桌面后，可以连接本地控制台的登录界面或开启自启的用户桌面。若 Windows 仅保留了已断开的 RDP 会话，程序会提示正在等待桌面就绪并保留连接。它不会强制迁移 RDP 会话或打开其他用户的桌面。
+
+**安装与停用**　开关会将程序和运行库安装到 `%ProgramFiles%\Kivovik.Startup`。每台电脑由一个 Windows 帐户管理，机器级 DPAPI 和受限注册表权限保护开机用的设备身份。登录任务 `Kivovik - Desktop` 仅启动界面，沿用原程序目录中可用的 `Kivovik.ini`。
+
+| 进程 | 启动时间与职责 |
+| --- | --- |
+| `KivovikService.exe` | 随 Windows 启动，负责发现、配对、TLS 控制连接、撤权和会话管理 |
+| `KivovikStream.exe` | 已配对设备通过身份检查后启动，负责媒体和键鼠传输、拥塞控制、码率、FEC、加密和重传 |
+| `KivovikWorker.exe` | 按需启动，选定可用的 Windows 会话，并在目标桌面执行采集、编码和输入。用户桌面还负责声音采集、剪贴板和文件 |
+| `KivovikDisplay.exe` | 请求虚拟屏时启动，独立管理显示布局和恢复，跨锁屏、登录保留同一虚拟输出 |
+
+请只在可信的专用网络中允许本目录下的服务、串流进程、用户桌面进程和主程序通信，勿开放到公网。诊断开机连接时，在 `%SystemRoot%\ServiceProfiles\KivovikService\AppData\Local` 下查看 `KivovikService\logs` 的连接记录和 `KivovikStream\logs` 的串流记录。
+
+取消配对或撤销权限会同步移除开机访问。关闭「开机自启」会停用开机服务、删除登录任务以及开机用的设备身份和配对副本，保留普通配对、程序文件和按需启动的桌面服务。关闭「允许本机被控制」也会关闭「开机自启」。停用开机服务时，当前的被控会话会结束。控制端收到通知后释放键鼠，不再自动重连。使用便携目录升级时，请退出旧版托盘程序，从新版完整目录重新开启开关。
+
+### 虚拟屏与隐私模式
+
+使用 [Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3) 的 x64 驱动文件。它使用全机共享的配置位置。如果本机已有 MttVDD 配置或设备，请保留原配置，不要直接覆盖。首次安装时在包含 `MttVDD.inf` 和同包驱动文件的目录打开管理员 PowerShell。只将驱动加入驱动程序存储，设备由 Kivovik 在会话中创建。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$key = 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver'
+$dir = Join-Path $env:ProgramFiles 'Kivovik\VirtualDisplay'
+if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $dir)) {
+    throw '已存在虚拟屏配置，请先核对。'
+}
+pnputil.exe /add-driver .\MttVDD.inf
+if ($LASTEXITCODE -ne 0) { throw '驱动未加入 Windows 驱动程序存储，请检查驱动签名和发布者。' }
+New-Item -ItemType Directory -Path $dir | Out-Null
+New-Item -Path $key -Force | Out-Null
+New-ItemProperty -LiteralPath $key -Name VDDPATH -Value $dir -PropertyType String
+```
+
+- 确认 Windows 信任该驱动的发布者，保留驱动签名检查。重新连接后，在「控制中心 → 虚拟屏与隐私」输入宽高和刷新率，选择 SDR 8 位、SDR 10 位或 HDR 10 位。HDR 需要支持该功能的 Windows、显卡和驱动。**这些选项控制 Windows 输出，网络视频仍为 SDR 8 位。**
+- 宽高均为 48–8192，像素总数不超过 8192 × 4320。奇数尺寸要求当前格式支持软件编码，保留 Windows 输出尺寸，串流画面向下取偶数。可输入 1–1000 Hz，最多三位小数。显示刷新率与串流 FPS 上限独立。Windows 和驱动决定可用组合。例如，MttVDD 26.12.3.103 的[像素时钟计算](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/26.12.3/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp#L4190-L4208)在 3840 × 2160 的 59.94 和 119.88 Hz 模式下会溢出，程序会在切屏前拒绝请求。可改用 60 Hz。驱动创建显示器成功后，仍需 Windows 接受实际显示模式和色彩设置。
+- 虚拟屏会成为主屏。勾选「隐私模式」后，程序先确认虚拟屏可用，再停用其他显示输出。**请等到显示已启用隐私模式再处理敏感内容**。其他显示器失去桌面信号，电源状态由硬件决定。进入用户桌面时沿用当前会话已经确认的虚拟屏。选择「恢复原屏幕」或断开时尝试恢复原布局，桌面可能重新可见。重新连接需重新启用隐私模式。程序检测到隐私输出失效时会断开会话。
+- 若要停用，先恢复原屏幕并断开，移除仅由上述步骤创建的 `VDDPATH` 值和 `VirtualDisplay\vdd_settings.xml`。如需删除驱动，请在 Windows 驱动程序存储中核对安装时的发布名称，确保其他软件未使用该驱动。
 
 ## 首次连接
 
@@ -85,7 +143,7 @@ AMD AMF 的 H.264、HEVC 和 AV1 在目标码率变化时直接更新编码器�
 
 - **控制端到被控端**　在本机按 `Ctrl+C`，在远程画面中点一下桌面或资源管理器文件夹的空白处，按 `Ctrl+V`。
 - **被控端到控制端**　在远程画面中按 `Ctrl+C`，切回本机桌面或资源管理器文件夹，按 `Ctrl+V`。
-- **直接拖入**　将本机文件拖到远程画面里的桌面或资源管理器空白处，核对设备和文件清单后点「上传」。请先打开目标文件夹，直到传输开始前不要切换该窗口的目录或标签页。拖到文件夹图标上不会进入子目录。
+- **直接拖入**　将本机文件拖到远程画面里的桌面或资源管理器空白处，核对设备和文件清单后点「上传」。拖到文件夹图标上不会进入子目录。
 
 直接粘贴或拖入时，请保持目标文件夹可见，直到开始连接文件通道。上传时，被控端会在收到请求时记住目标标签页，并在后台查询目录。若目录不可用，上传会停止并提示重新选择目标。下载时，控制端在处理快捷键时确定目录。开始传输后切换文件夹或标签页不会改变写入位置。
 
@@ -122,7 +180,7 @@ AMD AMF 的 H.264、HEVC 和 AV1 在目标码率变化时直接更新编码器�
 
 编解码分别取最近一个统计周期（约 1 秒）内的单帧峰值。按视频帧率计算帧间隔，例如 60 fps 时三级阈值约为 33.3、66.7、100 ms。硬件解码路径采用解码提交耗时，无法直接测量 GPU 内部执行时间。所有图标只用于显示，不改变码率或画质设置。
 
-每台电脑只运行一个 Kivovik 主程序。关闭连接页通常只会收起到托盘，在同一桌面再次启动会唤回原窗口。要完全退出，请在托盘菜单选择「退出 Kivovik」。
+每台电脑只运行一个 Kivovik 主程序。关闭连接页通常只会收起到托盘，在同一桌面再次启动会唤回原窗口。托盘菜单的「退出 Kivovik」会结束主程序。已开启「开机自启」时，退出主程序不影响被控连接。要同时停止被控服务，请先在连接页关闭「允许本机被控制」。
 
 关闭远程画面会断开本次连接。要阻止后续访问，请在被控端关闭「允许本机被控制」，或在「已配对设备」中撤销对应设备的控制权。
 
@@ -147,7 +205,7 @@ AMD AMF 的 H.264、HEVC 和 AV1 在目标码率变化时直接更新编码器�
 
 在 Windows x64 上安装以下工具。首次配置需要联网，CMake 会通过 Git 获取 KCP 1.7.1、AMD AMF SDK 1.5.3、nv-codec-headers n12.1.14.1 和 Intel libvpl v2.15.0。NVENC 接口和 oneVPL 2.x 硬件实现由显卡驱动提供，oneVPL 调度库静态链接到程序。 CMake 还会从 Xiph 下载 [Opus 1.6.1 源码](https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz) 并编译静态库。
 
-- Visual Studio 的「使用 C++ 的桌面开发」工作负载、支持 C++23 标准库模块的 MSVC 和带有 `fxc.exe` 的 Windows SDK。构建时编译 [HLSL 着色器](src/video/shaders/)并将字节码嵌入程序。
+- Visual Studio 的「使用 C++ 的桌面开发」工作负载、支持 C++23 标准库模块的 MSVC 和带有 `fxc.exe` 及 HDR 显示配置接口的 Windows SDK。已验证 SDK 10.0.26100.0。构建时编译 [HLSL 着色器](src/video/shaders/)并将字节码嵌入程序。
 - Git、CMake 4.5 或更高版本、Ninja。
 - Qt 6.8 或更高版本的 MSVC x64 套件，包含 Network、Quick、Quick Controls 和 FluentWinUI3 样式。推荐使用已验证的 Qt 6.12.1。
 - [FFmpeg 8.1 Windows x64 GPL shared SDK](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)。选择名称含 `win64-gpl-shared` 的 8.1 构建，解压后应有 `bin`、`include`、`lib` 和 `LICENSE.txt`。软件编解码使用 libx264、libx265、libaom-av1 和 libdav1d。音频转换使用同一 SDK 的 `swresample.lib` 和 `swresample-6.dll`。
@@ -167,11 +225,22 @@ cmake --build build
 .\build\Kivovik.exe
 ```
 
-以上命令在当前终端使用 Qt 运行库。换一台电脑运行时，也要准备相应的 Qt DLL、QML 模块、插件和 FFmpeg DLL。单独复制 `Kivovik.exe` 无法运行。
+以上命令在当前终端使用 Qt 运行库。换一台电脑运行时，也要准备相应的 Qt DLL、QML 模块、插件和 FFmpeg DLL。开机自启还需要同一版本的 `KivovikService.exe`、`KivovikStream.exe`、`KivovikWorker.exe`、`KivovikDisplay.exe` 和 TLS 插件 `tls/qschannelbackend.dll`。单独复制 `Kivovik.exe` 无法运行。
+
+### 生成 Windows 安装包
+
+在上述 Release 构建完成后，使用 Inno Setup 6.7.3、含 `sbom` 的 Qt 套件和 Visual Studio x64 开发环境执行以下命令。先将 [x64 驱动包](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip) 解压到 vdd 目录，把[同版本的 MIT 许可](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/26.12.3/LICENSE) 保存为 vdd/LICENSE.txt。可用 `-Chinese` 指定 [简体中文语言文件](https://github.com/jrsoftware/issrc/blob/main/Files/Languages/ChineseSimplified.isl)。
+
+```powershell
+.\packaging\windows\Build.ps1 -Build build -Output dist -Driver .\vdd -Qt $qt -ISCC 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+```
+
+发布构建请使用不含用户名的源码和构建路径，避免编译器将本机路径写入二进制。脚本在输出目录新建独立的 `stage-*`，只复制正式程序、依赖、文档和许可，并用 `windeployqt` 部署 QML。发布时将安装包作为 `v主版本.次版本.修订号` 正式版的附件上传，保留生成的文件名。见[依赖许可与分发说明](docs/third-party.md)。
 
 ## 参与开发
 
 - [应用和界面](src/app/)负责 Windows 输入、远程窗口和画面呈现，界面组件在 [qml/](qml/)。控制端与 Video Lab 共用 [Qt Quick 视频项](src/app/display/desktop_item.cpp)，复用场景图节点和硬解纹理包装，也支持软件解码画面。鼠标和文件拖放区域跟随画面等比缩放。
+- [Windows 服务和桌面进程](src/sign_in/)负责开机监听、串流进程管理和桌面切换。[虚拟屏](src/video/display/)负责设备创建、布局、色彩设置和原屏幕恢复。
 - [会话](src/session/)负责配对、授权与重连。[文件传输](src/file_transfer/)处理目录浏览和传输任务。
 - [公共传输](src/transport/)提供 EjyStream 包头、加密认证、防重放、UDP 端点和 Reed-Solomon 纠错。键鼠、视频与声音各自维护收发状态。
 - [视频引擎](src/video/)负责采集、编解码、视频分片与重组、丢包恢复和 EjyCC 拥塞控制。

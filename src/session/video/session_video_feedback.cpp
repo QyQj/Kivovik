@@ -25,7 +25,7 @@ void session_detail::Context::configureCongestion(const VideoSettings& settings,
     } else {
         congestionConfig = {.userCapBps = double(settings.bitrate), .initialBps = 12'000'000.0,
             .minEncoderBps = double(minEncoderBitrate), .pathMtu = videoSender->mtu(), .targetFps = fps,
-            .ipv6 = transport->localAddress().protocol() == QAbstractSocket::IPv6Protocol};
+            .ipv6 = localAddress().protocol() == QAbstractSocket::IPv6Protocol};
         congestionControl.emplace(congestionConfig, nowUs);
         previousCongestionDecision = congestionControl->decision();
     }

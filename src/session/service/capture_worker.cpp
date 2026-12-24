@@ -9,6 +9,9 @@ module kivovik.session:capture_worker;
 
 import kivovik.session;
 import :stream_log;
+import :desktop_source;
+import kivovik.sign_in;
+import kivovik.session_display;
 import std;
 
 namespace kivovik {
@@ -21,10 +24,31 @@ public:
         : source(std::move(frameSource)), declaredCapabilities(std::move(sourceCapabilities))
     {
         connect(&progressTimer, &QTimer::timeout, this, [this] { sampleController(); });
+        connect(&displayTimer, &QTimer::timeout, this, [this] {
+            try {
+                if (sessionDisplay && sessionDisplay->attached()) {
+                    if (sessionDisplay->active()) return;
+                } else if (desktop && desktop->virtualDisplayIntact()) return;
+            } catch (const std::exception& failure) {
+                qWarning("Cannot verify virtual display: %s", failure.what());
+            }
+            displayTimer.stop();
+            if (displayLost) displayLost();
+        });
     }
 
+    bool capturesWindowsDesktop() const { return !source; }
+    DesktopSource desktopSource;
+    std::optional<VideoCapabilities> resumedCapabilities;
+    std::function<void()> displayLost;
     ControllerProgress controller;
     std::atomic<CaptureClock::time_point> sessionTick{};
+
+    void setSessionDisplay(std::shared_ptr<sign_in::SessionDisplay> display)
+    {
+        sessionDisplay = std::move(display);
+        if (sessionDisplay && sessionDisplay->attached()) displayTimer.start(std::chrono::milliseconds(250));
+    }
 
     void watchController(std::string id)
     {
@@ -41,20 +65,31 @@ public:
     VideoCapabilities capabilities(std::string& error)
     {
         if (source) return declaredCapabilities;
+        if (desktopSource.update()) {
+            startingStream = true;
+            recovery = VideoRecovery{};
+            refreshRetryAt = {};
+        }
+        if (desktopSource.usesWorker()) {
+            loginCapabilities = desktopSource.active();
+            return desktopSource.capabilities(error);
+        }
+        loginCapabilities = false;
         if (!desktop) desktop.emplace();
         return desktop->capabilities(error);
     }
 
     CaptureSetupTiming takeSetupTiming() { return desktop ? desktop->takeSetupTiming() : CaptureSetupTiming{}; }
 
-    bool capturedNewImage() const { return desktop && desktop->capturedNewImage(); }
+    bool capturedNewImage() const { return desktopSource.usesWorker() ? desktopSource.client.capturedNewImage() : (desktop && desktop->capturedNewImage()); }
 
     std::optional<CapturePipelineStats> pipelineStats() const
     {
+        if (desktopSource.usesWorker()) return desktopSource.client.pipelineStats();
         return desktop ? desktop->pipelineStats() : std::nullopt;
     }
 
-    std::optional<EncodedVideoFrame> capture(VideoSettings settings, VideoCaptureRate rate,
+    std::optional<EncodedVideoFrame> capture(VideoSettings settings, VideoCaptureRate rate, bool encrypted,
                                              std::optional<CapturePickup>& pickup, std::string& error)
     {
         if (rate.recovery && (!recovery || !recovery->requiresIdr() || rate.recovery->requiresIdr())) {
@@ -64,7 +99,27 @@ public:
         const auto now = CaptureClock::now();
         if (now < refreshRetryAt) return {};
         std::optional<EncodedVideoFrame> frame;
-        if (source) {
+        if (!source && desktopSource.update()) {
+            if (desktop) desktop->suspendCapture();
+            if (desktopSource.active()) loginCapabilities = true;
+            if (!desktopSource.active() && (loginCapabilities || !desktop)) {
+                std::string probeError;
+                resumedCapabilities = capabilities(probeError);
+                if (!probeError.empty()) qWarning("Desktop capture after login: %s", probeError.c_str());
+            }
+            startingStream = true;
+            recovery = VideoRecovery{};
+            refreshRetryAt = {};
+        }
+        if (!source && !rate.outputOnly) prepareOutput(settings);
+        if (!source && desktopSource.usesWorker()) {
+            rate.recovery = recovery;
+            frame = desktopSource.capture(settings, rate, encrypted, pickup);
+            if (displayTimer.isActive() && sessionDisplay && !sessionDisplay->active()) {
+                if (displayLost) displayLost();
+                return {};
+            }
+        } else if (source) {
             startingStream |= encoderParametersChanged(sourceSettings, settings);
             sourceSettings = settings;
             settings.bitrate = rate.bitrate;
@@ -79,6 +134,8 @@ public:
             if (!rate.outputOnly) {
                 settings.bitrate = rate.bitrate;
                 desktop->setSettings(settings);
+                if (settings.virtualDisplay && !displayTimer.isActive()) displayTimer.start(std::chrono::milliseconds(250));
+                if (!settings.virtualDisplay && !(sessionDisplay && sessionDisplay->attached())) displayTimer.stop();
                 if (recovery && !desktop->requestIndependentRefresh(*recovery)) desktop->restartEncoder();
             }
             frame = desktop->capture(pickup, error, std::move(rate));
@@ -112,17 +169,72 @@ public:
         return frame;
     }
 
+    void discardVirtualOutput()
+    {
+        if (!displayTimer.isActive()) return;
+        discardDesktop();
+        if (sessionDisplay && sessionDisplay->attached()) {
+            try {
+                desktopSource.client.suspend();
+                sessionDisplay->restore();
+            } catch (const std::exception& error) {
+                qWarning("Could not restore session display: %s", error.what());
+                if (displayLost) displayLost();
+            }
+        }
+    }
+
+    void discardDesktop()
+    {
+        displayTimer.stop();
+        desktop.reset();
+        startingStream = true;
+    }
+
     void reset()
     {
-        desktop.reset();
+        discardDesktop();
+        desktopSource.reset();
+        sessionDisplay.reset();
+        loginCapabilities = false;
+        resumedCapabilities.reset();
+        displayLost = {};
         sourceSettings = {};
         sourceFormat.reset();
-        startingStream = true;
         recovery.reset();
         refreshRetryAt = {};
     }
 
 private:
+    QTimer displayTimer{this};
+    std::shared_ptr<sign_in::SessionDisplay> sessionDisplay;
+    bool loginCapabilities = false;
+
+    void prepareOutput(VideoSettings& settings)
+    {
+        if (!sessionDisplay) return;
+        if (sessionDisplay->attached() && !settings.virtualDisplay) {
+            desktopSource.client.suspend();
+            displayTimer.stop();
+            sessionDisplay->restore();
+            startingStream = true;
+            return;
+        }
+        if (!settings.virtualDisplay) return;
+        if (!sessionDisplay->attached() && !displayTimer.isActive()) {
+            desktopSource.client.suspend();
+            sessionDisplay->activate(settings);
+            displayTimer.start(std::chrono::milliseconds(250));
+            startingStream = true;
+        }
+        if (!sessionDisplay->matches(settings))
+            throw std::runtime_error("虚拟屏已改变，请先恢复原屏幕。");
+        // The display owner already applied this mode. The capture process must
+        // never request a second monitor or take ownership of the system layout.
+        settings.display = {};
+        settings.virtualDisplay.reset();
+    }
+
     QTimer progressTimer{this};
     std::string traceId;
     CaptureClock::time_point lastCheck{};

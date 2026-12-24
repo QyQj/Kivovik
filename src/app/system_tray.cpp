@@ -75,7 +75,7 @@ public:
     {
         if (std::exchange(quitting, true)) return;
         emit exitingChanged();
-        emit disconnectRequested();
+        // Only the explicit Disconnect command may end a service-owned session.
         QCoreApplication::quit();
     }
 
@@ -153,7 +153,10 @@ private:
         auto* self = reinterpret_cast<SystemTray*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (self) {
             if (self->taskbarCreated && msg == self->taskbarCreated) self->refresh();
-            if (msg == WM_ENDSESSION && w) self->quit();
+            if (msg == WM_ENDSESSION && w) {
+                self->quit();
+                return 0;
+            }
             if (msg == restoreWindowMessage) {
                 if (!self->quitting) emit self->restoreRequested();
                 return 0;

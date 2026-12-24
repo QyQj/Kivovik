@@ -11,6 +11,7 @@ module;
 module kivovik.session;
 
 import kivovik.settings;
+import kivovik.startup;
 import :state;
 import :reconnect_plan;
 import :identity;
@@ -18,16 +19,40 @@ import :file_channel;
 import :listener;
 import :stream_log;
 import std;
+import kivovik.session_display;
+import kivovik.sign_in;
+import kivovik.host_ipc;
+import kivovik.desktop_exchange;
+import :host_panel;
+import :stream_process;
 
 namespace kivovik {
 
+static QSettings sessionProfile(const std::wstring& profile, AuthorizationPolicy policy)
+{
+    if (policy == AuthorizationPolicy::listener) return QSettings(bootProfilePath(), QSettings::NativeFormat);
+    return openDeviceProfile(policy == AuthorizationPolicy::desktop || policy == AuthorizationPolicy::stream
+        ? QStringLiteral("default") : QString::fromStdWString(profile));
+}
+
 session_detail::Context::Context(std::wstring profile, Playback::Submit submit, AuthorizationPolicy policy)
-    : store(openDeviceProfile(QString::fromStdWString(profile))),
+    : store(sessionProfile(profile, policy)),
       playback(std::move(submit)), authorizationPolicy(policy)
 {
     if (QSslSocket::activeBackend() != "schannel" && !QSslSocket::setActiveBackend("schannel"))
         throw std::runtime_error("The Qt Schannel TLS backend is unavailable.");
-    identity = loadIdentity(store);
+    if (inStream() || inDesktop()) ticket = std::move(profile);
+    if (inStream()) return;
+    managesBoot = !onService() && !inDesktop() && profile == L"default";
+    if (onService()) {
+        if (!host::serviceRunning(GetCurrentProcessId()))
+            throw std::runtime_error("远程访问只能由 Windows 服务启动。");
+        panel = std::make_unique<HostPanel>(true);
+        store.setFallbacksEnabled(false);
+        if (store.value("Enabled").toInt() != 1)
+            throw std::runtime_error("开机访问已关闭。");
+    }
+    identity = loadIdentity(store, onService());
     localFingerprint = sha256(identity.certificate.toDer());
     localId = localFingerprint.toHex().toStdString();
     listener.setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
@@ -39,7 +64,8 @@ session_detail::Context::~Context() { finish({}); }
 bool session_detail::Context::persist()
 {
     store.sync();
-    return store.status() == QSettings::NoError;
+    if (store.status() != QSettings::NoError) return false;
+    return !startupEnabled() || syncBootDevices(false);
 }
 
 void session_detail::Context::finish(std::wstring message, bool graceful)
@@ -51,6 +77,20 @@ void session_detail::Context::finish(std::wstring message, bool graceful)
 void session_detail::Context::closeConnection(std::wstring message, bool graceful)
 {
     peerCanReconnect = false;
+    peerHasPairing = false;
+    peerSystemAudio = false;
+    if (onService()) panel->needsGrant = false;
+    stream.reset();
+    if (exchange) exchange->close();
+    if (sessionDisplay) {
+        sessionDisplay->cancel();
+        sessionDisplay.reset();
+    }
+    forwardedLocal.clear();
+    forwardedPeer.clear();
+    forwardedCertificate = QSslCertificate();
+    peerDesktopUpdates = peerDesktopModes = false;
+    keepDesktopInput = sourcePending = inputPaused = false;
     stopAudio(false);
     audioSequence = 0;
     audioRetryDelay = {};
@@ -63,6 +103,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     receivedClipboard.reset();
     transfer.cancel();
     closeInput();
+    firstInputGeneration = 0;
     if (!view.traceId.empty())
         recordStreamEvent(incoming, view.traceId, {{"event", "end"}, {"frame", frameNumber},
             {"frameAgeMs", streamElapsedMs(lastFrame, Clock::now())}, {"reason", QString::fromStdWString(message)}});
@@ -99,7 +140,12 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     sentBps = 0;
     wireBps = 0;
     videoSetupDeadline = {};
-    if (auto* closing = std::exchange(transport, nullptr)) {
+    if (auto* local = std::exchange(transport, nullptr); local && local != tls) {
+        local->disconnect(this);
+        local->close();
+        local->deleteLater();
+    }
+    if (auto* closing = std::exchange(tls, nullptr)) {
         closing->disconnect(this);
         if (graceful && closing->state() == QAbstractSocket::ConnectedState) {
             QObject::connect(closing, &QSslSocket::disconnected, closing, &QObject::deleteLater);
@@ -109,6 +155,8 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
             };
             QObject::connect(closing, &QSslSocket::errorOccurred, closing, abortClose, Qt::QueuedConnection);
             QTimer::singleShot(std::chrono::seconds(2), closing, abortClose);
+            // The service event loop may exit immediately after the end notification.
+            if (onService()) closing->flush();
             closing->disconnectFromHost();
         } else {
             closing->abort();
@@ -149,7 +197,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     peerNativeHevc444 = false;
     peerRegional444Codecs = 0;
     revertingChroma = false;
-    peerLocalCursor = recheckDecoder = false;
+    peerLocalCursor = recheckDecoder = explicitVideoRequest = false;
     hostUsingUnconfirmedNative = false;
     chromaConfirmationDeadline = {};
     chromaPresentation.reset();
@@ -157,6 +205,10 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
 
 void session_detail::Context::update()
 {
+    if (panel) updatePanel(Clock::now());
+    if (stream) return;
+    if (inStream() && transport) updateStream();
+    if (inDesktop()) return updateDesktop();
     if (!videoPaused && chromaConfirmationDeadline != Clock::time_point{} && Clock::now() >= chromaConfirmationDeadline) {
         chromaPresentation = L"等待首个完整画面超时。";
         completeChromaSwitch();
@@ -171,6 +223,8 @@ void session_detail::Context::update()
         return;
     }
     if (phase != Phase::input) return;
+    if (incoming && signInRequired) updateSignIn();
+    if (!transport) return;
     if (view.state == SessionState::controlling && !desktopStarted && now >= videoSetupDeadline) {
         startDesktop();
         if (!transport) return;
@@ -202,42 +256,43 @@ Session::Session(std::wstring profile, Playback::Submit submit, AuthorizationPol
                  std::optional<audio::Devices> devices, std::function<std::wstring(int, int)> uploadDirectory)
     : impl(std::make_unique<session_detail::Context>(std::move(profile), std::move(submit), policy))
 {
-    impl->soundDevices = std::move(devices);
+    if (policy != AuthorizationPolicy::desktop) impl->soundDevices = std::move(devices);
     impl->uploadDirectory = std::move(uploadDirectory);
 }
 Session::~Session() = default;
 
-const SessionStatus& Session::status() const { return impl->view; }
+const SessionStatus& Session::status() const { return impl->showingHost() ? impl->panel->status : impl->view; }
+bool Session::usesHostService() const { return impl->showingHost(); }
 const std::wstring& Session::computerName() const { return impl->localName; }
 const std::string& Session::deviceId() const { return impl->localId; }
 
-std::vector<TrustedDevice> Session::trustedDevices() const
-{
-    std::vector<TrustedDevice> devices;
-    auto& store = impl->store;
-    store.beginGroup("peers");
-    for (const auto& id : store.childGroups()) {
-        const auto name = store.value(id + "/name").toString();
-        if (!name.isEmpty())
-            devices.push_back({id.toStdString(), name.toStdWString(), store.value(id + "/" + desktopPermission).toBool()});
-    }
-    store.endGroup();
-    return devices;
-}
-
 bool Session::setListening(bool enabled, std::uint16_t port, ListenScope scope)
 {
-    if (impl->view.listenEnabled == enabled) return true;
+    if (impl->inStream() || impl->inDesktop()) return false;
+    if (impl->view.listenEnabled == enabled) {
+        // A detached UI can still own an active machine listener.
+        if (!enabled && startupEnabled()) return setStartup(false);
+        return true;
+    }
     const auto address = scope == ListenScope::loopback ? QHostAddress::LocalHost : QHostAddress::AnyIPv4;
-    if (enabled && !impl->listener.listen(address, port)) {
+    if (enabled && port == sessionPort && startupEnabled()) {
+        try {
+            impl->attachPanel();
+        } catch (const std::exception& error) {
+            impl->view.message = QString::fromUtf8(error.what()).toStdWString();
+            return false;
+        }
+    } else if (enabled && !impl->listener.listen(address, port)) {
         impl->view.message = impl->listener.errorString().toStdWString();
         return false;
     }
+    impl->loopback = scope == ListenScope::loopback;
     impl->view.listenEnabled = enabled;
     setAudioSharing(enabled);
     if (!enabled) {
         impl->listener.close();
         if (impl->incoming && impl->transport) impl->endByUser(L"已停止接受本机控制。");
+        if (startupEnabled() && !setStartup(false)) return false;
     }
     return true;
 }
@@ -249,7 +304,7 @@ void Session::connect(Endpoint endpoint, std::string expectedDevice)
 
 void Session::connect(Endpoint endpoint, std::string expectedDevice, VideoSettings initialSettings, bool automaticCodec)
 {
-    if (impl->transport || impl->reconnect) return;
+    if (impl->transport || impl->reconnect || impl->showingHost() || impl->onService() || impl->inStream() || impl->inDesktop()) return;
     QHostAddress address;
     if (!address.setAddress(QString::fromStdString(endpoint.ipv4))
         || address.protocol() != QAbstractSocket::IPv4Protocol || !endpoint.port
@@ -274,41 +329,21 @@ void session_detail::Context::dial()
     socket->connectToHostEncrypted(QString::fromStdString(target.ipv4), target.port);
 }
 
-void Session::confirmPairing(bool matches) { impl->confirmPairing(matches); }
+void Session::confirmPairing(bool matches)
+{
+    if (impl->showingHost() && status().state == SessionState::pairing) {
+        auto& panel = *impl->panel;
+        if (matches) panel.approved = panel.remote.request;
+        panel.send(matches ? session_detail::HostCommand::approve : session_detail::HostCommand::reject);
+    } else impl->confirmPairing(matches);
+}
 void Session::authorize(bool allow) { impl->authorize(allow); }
 
-static bool validPeerId(std::string_view id)
+void Session::disconnect()
 {
-    return id.size() == 64 && id.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+    if (impl->showingHost()) impl->panel->send(session_detail::HostCommand::disconnect);
+    else impl->endByUser(L"已断开。");
 }
-
-void Session::revoke(std::string_view deviceId)
-{
-    if (!validPeerId(deviceId)) return;
-    const QByteArray id(deviceId.data(), static_cast<qsizetype>(deviceId.size()));
-    impl->store.setValue(impl->peerGroup(id) + desktopPermission, false);
-    if (impl->incoming && !impl->remoteId.isEmpty() && impl->remoteId == id)
-        impl->endByUser(L"已撤销该设备的控制权。");
-    if (!impl->persist()) {
-        setListening(false);
-        impl->view.message = L"权限变更无法写入磁盘，已关闭入站控制。";
-    }
-}
-
-void Session::forget(std::string_view deviceId)
-{
-    if (!validPeerId(deviceId)) return;
-    const QByteArray id(deviceId.data(), static_cast<qsizetype>(deviceId.size()));
-    impl->store.remove(impl->peerGroup(id).chopped(1));
-    if (impl->remoteId == id || (impl->reconnect && impl->reconnect->device == deviceId))
-        impl->endByUser(L"已取消配对。");
-    if (!impl->persist()) {
-        setListening(false);
-        impl->view.message = L"配对变更无法写入磁盘，已关闭入站控制。";
-    }
-}
-
-void Session::disconnect() { impl->endByUser(L"已断开。"); }
 
 void Session::update()
 {

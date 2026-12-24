@@ -7,6 +7,7 @@ module;
 module kivovik.session;
 
 import :state;
+import kivovik.sign_in;
 import :identity;
 import std;
 
@@ -52,8 +53,8 @@ quint16 session_detail::Context::openInput(const QByteArray& secret)
 {
     InputMasterKey keys;
     std::memcpy(keys.data(), secret.constData(), keys.size());
-    const auto port = input.open(transport->localAddress().toString().toStdString(),
-                                 transport->peerAddress().toString().toStdString(), keys, incoming);
+    const auto port = input.open(localAddress().toString().toStdString(),
+                                 peerAddress().toString().toStdString(), keys, incoming);
     if (port && incoming) {
         input.setReceiveHandler([this, epoch = inputEpoch](InputEvent event) { applyHostInput(event, epoch); });
     } else if (port) {
@@ -115,7 +116,7 @@ void session_detail::Context::applyHostInput(InputEvent event, std::uint64_t epo
 {
     {
         std::lock_guard lock(playbackMutex);
-        if (!hostInputCaptured) return;
+        if (!hostInputCaptured || event.modeGeneration < firstInputGeneration) return;
         if (event.kind == InputKind::absoluteMove || event.kind == InputKind::relativeMove) {
             if (event.modeGeneration != hostInputGeneration
                 || (event.kind == InputKind::relativeMove) != (hostInputMode == MouseMode::game)) return;
@@ -160,11 +161,11 @@ void session_detail::Context::receiveOnHost(InputEvent event)
         }
         view.inputMessage.clear();
         stableModeSamples = 0;
-        const auto pointer = observePointer();
+        const auto pointer = view.signInDesktop ? std::nullopt : desktopPointer();
         remoteCaptured = true;
         lastCursorHandle = std::numeric_limits<std::uintptr_t>::max();
-        publishMode(mouseModeForPointer(requestedMode, pointer, MouseMode::desktop), pointer);
-        hostInputCaptured = true;
+        publishMode(view.signInDesktop ? MouseMode::desktop : mouseModeForPointer(requestedMode, pointer, MouseMode::desktop), pointer);
+        hostInputCaptured = !sourcePending;
         sendInputProtocol({InputKind::acquired, event.x});
         return;
     }
@@ -177,8 +178,8 @@ void session_detail::Context::receiveOnHost(InputEvent event)
             return;
         requestedMode = static_cast<MouseMode>(event.x);
         stableModeSamples = 0;
-        if (remoteCaptured && requestedMode != MouseMode::automatic && requestedMode != view.mode)
-            publishMode(requestedMode, observePointer());
+        if (!view.signInDesktop && remoteCaptured && requestedMode != MouseMode::automatic && requestedMode != view.mode)
+            publishMode(requestedMode, desktopPointer());
         return;
     default:
         return;
@@ -191,7 +192,7 @@ void session_detail::Context::receiveOnController(InputEvent event, bool release
     case InputKind::acquired:
         if (view.capture == CaptureState::acquiring) {
             view.capture = CaptureState::captured;
-            inputSendActive = true;
+            inputSendActive = !inputPaused;
         }
         break;
     case InputKind::released:
@@ -230,13 +231,18 @@ void session_detail::Context::sampleInputActivity(Clock::time_point now)
     view.mouseActive = !sentButtonsDown.empty() || now - lastMouseInput < hold;
 }
 
+std::optional<PointerState> session_detail::Context::desktopPointer() const
+{
+    return desktopClient ? desktopClient->pointer() : observePointer();
+}
+
 void session_detail::Context::samplePointer(Clock::time_point now)
 {
-    if (!incoming || !remoteCaptured || requestedMode != MouseMode::automatic
+    if (!incoming || view.signInDesktop || !remoteCaptured || requestedMode != MouseMode::automatic
         || now - lastPointerSample < std::chrono::milliseconds(16))
         return;
     lastPointerSample = now;
-    const auto pointer = observePointer();
+    const auto pointer = desktopPointer();
     const auto mode = mouseModeForPointer(requestedMode, pointer, view.mode);
     if (mode != pendingMode || mode == view.mode) {
         pendingMode = mode;
@@ -252,11 +258,12 @@ void session_detail::Context::samplePointer(Clock::time_point now)
 void session_detail::Context::sampleCursor(Clock::time_point now)
 {
     constexpr qint64 cursorWriteWindow = 64 * 1024;
-    if (!remoteCaptured || !view.videoSettings.localCursor || now - lastCursorSample < std::chrono::milliseconds(16)
-        || transport->bytesToWrite() + transport->encryptedBytesToWrite() >= cursorWriteWindow)
+    if (!remoteCaptured || view.signInDesktop || !view.videoSettings.localCursor || now - lastCursorSample < std::chrono::milliseconds(16)
+        || pendingControl() >= cursorWriteWindow)
         return;
     lastCursorSample = now;
-    const auto cursor = cursorChange(lastCursorHandle, peerSystemArrow);
+    const auto cursor = desktopClient ? desktopClient->cursor(lastCursorHandle, peerSystemArrow)
+                                      : cursorChange(lastCursorHandle, peerSystemArrow);
     if (!cursor) return;
 
     const auto pixels = std::as_bytes(std::span(cursor->premultipliedArgb));
@@ -302,11 +309,46 @@ bool session_detail::Context::handleInputControl(const QJsonObject& message)
     return true;
 }
 
+void session_detail::Context::pauseControllerInput(bool pause)
+{
+    std::lock_guard lock(inputSendMutex);
+    if (std::exchange(inputPaused, pause) == pause) return;
+    inputSendActive = !pause && view.capture == CaptureState::captured;
+    sentKeysDown.clear();
+    sentButtonsDown.clear();
+    lastKeyboardInput = lastMouseInput = {};
+    view.keyboardActive = view.mouseActive = false;
+    input.discardDesktopInput(inputGeneration);
+}
+
+void session_detail::Context::resumeDesktopInput()
+{
+    if (!sourcePending) return;
+    sourcePending = false;
+    if (remoteCaptured) {
+        const auto pointer = view.signInDesktop ? std::nullopt : desktopPointer();
+        publishMode(view.signInDesktop ? MouseMode::desktop
+            : mouseModeForPointer(requestedMode, pointer, MouseMode::desktop), pointer);
+        const std::lock_guard lock(playbackMutex);
+        firstInputGeneration = hostInputGeneration.load();
+        input.discardDesktopInput(firstInputGeneration);
+        hostInputCaptured = true;
+    }
+    publishSignIn();
+}
+
 void session_detail::Context::stopSendingInput()
 {
     closeInput();
     view.capture = CaptureState::releasing;
     sendInputProtocol({InputKind::release});
+}
+
+void Session::setSignInInput(Playback::Route route, std::function<bool()> required)
+{
+    std::lock_guard lock(impl->playbackMutex);
+    impl->playback.setSignInRoute(std::move(route));
+    impl->signInRequired = std::move(required);
 }
 
 void Session::acquireInput(bool cursorTurn)

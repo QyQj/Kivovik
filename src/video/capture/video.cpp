@@ -9,6 +9,8 @@ module;
 module kivovik.video;
 
 import :primary_display;
+import :virtual_output;
+import kivovik.virtual_device;
 import :pipeline_recovery;
 import :encoding_session;
 import :frame_payload;
@@ -25,6 +27,7 @@ struct DesktopVideo::Impl {
     using Clock = std::chrono::steady_clock;
 
     PrimaryDisplay display;
+    std::optional<VirtualOutput> virtualOutput;
     HDC target = nullptr;
     HBITMAP bitmap = nullptr;
     HGDIOBJ previous = nullptr;
@@ -92,13 +95,16 @@ struct DesktopVideo::Impl {
     bool captureDesktop()
     {
         const QSize size(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        if (!validVideoSize(size.width(), size.height()))
+        // RDP can resize the desktop to an odd number of pixels. Keep the full image in a 4:2:0 frame.
+        const auto [width, height] = evenVideoSize({size.width(), size.height()});
+        const QSize output(width, height);
+        if (!validDisplaySize(size.width(), size.height()))
             throw std::runtime_error("The primary display size is outside the supported video dimensions");
         const HDC screen = GetDC(nullptr);
         if (!screen) return false;
         const auto releaseScreen = qScopeGuard([&] { ReleaseDC(nullptr, screen); });
 
-        if ((frameSize != size || !previous) && !allocate(screen, size)) return false;
+        if ((frameSize != output || !previous) && !allocate(screen, output)) return false;
 
         // shortcut: GDI covers ordinary desktop windows; use GPU capture for exclusive fullscreen.
         if (!StretchBlt(target, 0, 0, frameSize.width(), frameSize.height(),
@@ -167,14 +173,55 @@ struct DesktopVideo::Impl {
         resendTexture = true;
     }
 
+    void suspendCapture()
+    {
+        restartEncoder();
+        graphics.reset();
+        releaseBitmap();
+        capturedAt = {};
+        pipelineRecovery = {};
+        tryGraphics = retryGraphics = true;
+        hardwareStartupFailed = false;
+        newImage = false;
+    }
+
+    void switchDisplay(const VideoSettings& next)
+    {
+        if (!next.virtualDisplay && !virtualOutput) {
+            display.change(next.display);
+            return;
+        }
+        if (next.virtualDisplay && virtualOutput)
+            throw std::runtime_error("请先恢复实体屏，再修改虚拟屏参数。");
+
+        suspendCapture();
+        if (next.virtualDisplay) {
+            display.change({});
+            try {
+                virtualOutput.emplace(next.display, *next.virtualDisplay);
+                virtualOutput->activate();
+            } catch (...) {
+                virtualOutput.reset();
+                display.change(settings.display);
+                throw;
+            }
+        } else {
+            const bool restored = virtualOutput->restore();
+            virtualOutput.reset();
+            if (!restored) throw std::runtime_error("Windows 未能恢复原显示器布局。");
+            display.change(next.display);
+        }
+    }
+
     void setSettings(VideoSettings next)
     {
         if (next.preference == EncoderPreference::automatic && !(hardwareCodecs & codecBit(next.codec)))
             next.preference = EncoderPreference::software;
         if (settings == next) return;
-        if (settings.display != next.display) display.change(next.display);
+        const bool displayChanged = settings.virtualDisplay != next.virtualDisplay || settings.display != next.display;
+        if (displayChanged) switchDisplay(next);
 
-        const bool captureSettingsChanged = settings.capture != next.capture || settings.display != next.display
+        const bool captureSettingsChanged = settings.capture != next.capture || displayChanged
             || settings.localCursor != next.localCursor
             || settings.chroma444 != next.chroma444 || settings.nativeHevc444 != next.nativeHevc444;
         const bool frameRateChanged = settings.frameRate != next.frameRate;
@@ -205,7 +252,7 @@ struct DesktopVideo::Impl {
             && next.preference != EncoderPreference::software) hardwareSize = {};
 
         reopenGraphics |= reopen;
-        if (settings.capture != next.capture || next.preference == EncoderPreference::hardware)
+        if (displayChanged || settings.capture != next.capture || next.preference == EncoderPreference::hardware)
             tryGraphics |= !hardwareStartupFailed;
         resendTexture = true;
         settings = next;
@@ -359,6 +406,9 @@ struct DesktopVideo::Impl {
             pipelineRecovery = {};
         }
         if (rate.outputOnly && !pipeline) return {};
+        if (tryGraphics && !pipeline && !graphics && settings.preference != EncoderPreference::hardware
+            && ((GetSystemMetrics(SM_CXSCREEN) | GetSystemMetrics(SM_CYSCREEN)) & 1))
+            tryGraphics = false;
         if ((tryGraphics || pipelineRecovery.retrying())
             && useCapturePipeline(settings, path) && pipelineRecovery.ready(Clock::now())) {
             if (!pipeline && (graphics || encoder)) {
@@ -440,13 +490,14 @@ int DesktopVideo::probeHardware(std::string_view stage)
     return probeVideoStage(stage);
 }
 
-VideoCapabilities DesktopVideo::capabilities(std::string& error)
+VideoCapabilities DesktopVideo::capabilities(std::string& error, SessionEncoders* known)
 {
     error.clear();
     auto caps = softwareEncoderCapabilities();
+    caps.canUseVirtualDisplay = VirtualDisplayDevice::configured();
     caps.display = impl->display.resolution();
     caps.resolutions = impl->display.resolutions();
-    impl->tryGraphics = probeVideoHardware(caps, impl->path, error);
+    impl->tryGraphics = probeVideoHardware(caps, impl->path, error, known);
     impl->hardwareStartupFailed = !impl->tryGraphics;
     impl->hardwareCodecs = caps.hardwareCodecs;
     if (!impl->tryGraphics) error += "; using GDI and FFmpeg software encoding";
@@ -455,12 +506,19 @@ VideoCapabilities DesktopVideo::capabilities(std::string& error)
 
 CaptureSetupTiming DesktopVideo::takeSetupTiming() { return std::exchange(impl->setup, {}); }
 bool DesktopVideo::capturedNewImage() const { return impl->newImage; }
+
+bool DesktopVideo::virtualDisplayIntact() const
+{
+    return impl->virtualOutput && impl->virtualOutput->active();
+}
+
 std::optional<CapturePipelineStats> DesktopVideo::pipelineStats() const
 {
     return impl->pipeline ? std::optional(impl->pipeline->stats()) : std::nullopt;
 }
 void DesktopVideo::setSettings(VideoSettings settings) { impl->setSettings(settings); }
 void DesktopVideo::restartEncoder() { impl->restartEncoder(); }
+void DesktopVideo::suspendCapture() { impl->suspendCapture(); }
 
 bool DesktopVideo::requestIndependentRefresh(VideoRecovery recovery)
 {

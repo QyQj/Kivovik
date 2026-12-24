@@ -123,7 +123,18 @@ std::jthread prepareVideoEncoders(const std::wstring& directory)
     });
 }
 
-bool probeVideoHardware(VideoCapabilities& caps, HardwarePath& path, std::string& error)
+static std::uint64_t adapterId(HardwarePath expected)
+{
+    winrt::com_ptr<IDXGIFactory1> factory;
+    winrt::com_ptr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), factory.put_void()))
+        || FAILED(factory->EnumAdapters1(0, adapter.put())) || FAILED(adapter->GetDesc1(&desc))
+        || hardwarePath(desc.VendorId) != expected) return 0;
+    return std::bit_cast<std::uint64_t>(desc.AdapterLuid);
+}
+
+bool probeVideoHardware(VideoCapabilities& caps, HardwarePath& path, std::string& error, SessionEncoders* known)
 {
     const auto capture = runStage("capture", 1500,
         dxgiFlag | cursorFlag | pairedFlag | nativeFlag | compatibilityFlag | firstFramePending, error, 1);
@@ -134,7 +145,17 @@ bool probeVideoHardware(VideoCapabilities& caps, HardwarePath& path, std::string
     caps.canRenderLocalCursor = *capture & cursorFlag;
     if (*capture & firstFramePending) qInfo("WGC initialized, first frame still pending");
 
-    encoderCache().resolve(caps, path, checkEncoders);
+    const auto adapter = known ? adapterId(path) : 0;
+    if (adapter && known->adapter == adapter && !(known->codecs & ~allVideoCodecs)) {
+        caps.hardwareCodecs = known->codecs;
+        caps.nativeHevc444 = path == HardwarePath::nativeGpu && known->nativeHevc444
+            && (caps.hardwareCodecs & codecBit(VideoCodec::hevc));
+        caps.canUseH264Roi = path == HardwarePath::amf && known->h264Roi;
+        caps.canUseHevcRoi = path == HardwarePath::amf && known->hevcRoi;
+    } else {
+        encoderCache().resolve(caps, path, checkEncoders);
+        if (known) *known = {adapter, caps.hardwareCodecs, caps.nativeHevc444, caps.canUseH264Roi, caps.canUseHevcRoi};
+    }
     if (*capture & pairedFlag) caps.paired444Codecs = caps.hardwareCodecs;
     return true;
 }

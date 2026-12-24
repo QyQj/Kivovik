@@ -301,7 +301,8 @@ Item {
                     groups.push(submenu.title)
             }
             compare(groups, ["画质", "桌面采集", "编码", "外设", "声音", "窗口", "工具"])
-            compare(menu.count, 10)
+            compare(menu.count, 11)
+            compare(menu.itemAt(8).text, qsTr("虚拟屏与隐私…"))
             compare(menu.itemAt(menu.count - 1).text, qsTr("断开连接"))
             const quality = qualityMenu(menu)
             compare(quality.count, 2)

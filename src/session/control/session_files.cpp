@@ -33,7 +33,7 @@ FileListing listLocalFiles(const std::wstring& directory, bool openDesktop, bool
 bool Session::startFiles(FileRequest request)
 {
     auto& s = *impl;
-    if (s.view.state != SessionState::controlling || s.reconnect || s.transfer.busy()
+    if (s.view.state != SessionState::controlling || s.view.signInDesktop || s.reconnect || s.transfer.busy()
         || request.operation > FileOperation::download || request.limitMbps < 1 || request.limitMbps > 1000
         || ((request.openDesktop || request.includeLocations) && request.operation != FileOperation::list)
         || (request.openDesktop && !request.remoteDirectory.empty())
@@ -97,6 +97,10 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
         const int limit = message.value("limit").toInt(-1);
         if (op < 0 || op > int(FileOperation::download) || limit < 1 || limit > 1000) return false;
         const auto operation = FileOperation(op);
+        if (view.signInDesktop) {
+            sendControl({{"type", "fileReject"}, {"id", hexField(id)}, {"reason", "请先完成 Windows 登录。"}});
+            return true;
+        }
         if (transfer.busy()) {
             sendControl({{"type", "fileReject"}, {"id", hexField(id)}});
             return true;
@@ -167,7 +171,7 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
         transfer.request.openDesktop = transfer.request.openDesktop && message.value("desktop").toBool();
         transfer.request.includeLocations = transfer.request.includeLocations && message.value("locations").toBool();
         transfer.uploadReceipt = transfer.request.operation == FileOperation::upload && message.value("receipt").toBool();
-        transfer.run(transport, quint16(port));
+        transfer.run(tls, peerAddress(), peerCertificate(), quint16(port));
     } else return false;
     return true;
 }
@@ -177,9 +181,9 @@ void session_detail::Context::openFilePort()
     transfer.token = secureRandom(32);
     transfer.listener.acceptConnection = [this](Listener::AdoptSocket adopt) {
         transfer.listener.close();
-        transfer.run(transport, 0, std::move(adopt));
+        transfer.run(tls, peerAddress(), peerCertificate(), 0, std::move(adopt));
     };
-    if (transfer.token.isEmpty() || !transfer.listener.listen(transport->localAddress(), 0)) {
+    if (transfer.token.isEmpty() || !transfer.listener.listen(localAddress(), 0)) {
         transfer.progress->finish(FileState::failed, L"无法建立文件监听。");
         return;
     }

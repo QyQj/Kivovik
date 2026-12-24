@@ -8,6 +8,9 @@ module;
 module kivovik.session;
 
 import :state;
+import kivovik.desktop_exchange;
+import :host_panel;
+import :stream_process;
 import :listener;
 import :reconnect_plan;
 import :identity;
@@ -29,7 +32,7 @@ QString session_detail::Context::hexField(const QByteArray& bytes) { return QStr
 void session_detail::Context::sendControl(QJsonObject message)
 {
     auto line = QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n';
-    transport->write(line);
+    if (!writeControl(line)) return finish(L"本地控制通道已关闭。");
     lastControlWrite = Clock::now();
 }
 
@@ -39,13 +42,8 @@ void session_detail::Context::deny(std::wstring message)
     finish(std::move(message), true);
 }
 
-void session_detail::Context::setup(QSslSocket* socket, bool accepting)
+void session_detail::Context::configureTls(QSslSocket* socket)
 {
-    transport = socket;
-    incoming = accepting;
-    view.state = SessionState::connecting;
-    view.message = L"正在建立加密连接…";
-    deadline = Clock::now() + connectionTimeout;
     auto options = QSslConfiguration::defaultConfiguration();
     options.setProtocol(QSsl::TlsV1_2OrLater);
     options.setLocalCertificate(identity.certificate);
@@ -68,6 +66,16 @@ void session_detail::Context::setup(QSslSocket* socket, bool accepting)
             }
         })) socket->ignoreSslErrors(errors);
     });
+}
+
+void session_detail::Context::setup(QSslSocket* socket, bool accepting)
+{
+    transport = tls = socket;
+    incoming = accepting;
+    view.state = SessionState::connecting;
+    view.message = L"正在建立加密连接…";
+    deadline = Clock::now() + connectionTimeout;
+    configureTls(socket);
     QObject::connect(socket, &QSslSocket::encrypted, this, [this] { encrypted(); });
     QObject::connect(socket, &QSslSocket::readyRead, this, [this] { readControl(); });
     QObject::connect(socket, &QSslSocket::errorOccurred, this, [this, socket](QAbstractSocket::SocketError error) {
@@ -96,8 +104,8 @@ void session_detail::Context::accept(Listener::AdoptSocket adopt)
 
 void session_detail::Context::encrypted()
 {
-    transport->setSocketOption(QAbstractSocket::LowDelayOption, 1);
-    const auto peer = transport->peerCertificate();
+    tls->setSocketOption(QAbstractSocket::LowDelayOption, 1);
+    const auto peer = tls->peerCertificate();
     if (peer.isNull() || !peer.isSelfSigned()) {
         finish(L"对端没有提供可核验的设备证书。");
         return;
@@ -109,6 +117,14 @@ void session_detail::Context::encrypted()
         finish(L"实际设备身份与连接目标不符。");
         return;
     }
+    if (onService()) {
+        store.sync();
+        ++panel->request;
+        if (!incoming || (!pairedControl() && (!panel->canPair() || store.contains(peerGroup() + desktopPermission)))) {
+            deny(L"设备尚未配对或控制权已撤销。");
+            return;
+        }
+    }
     localSecret = secureRandom(32);
     if (localSecret.isEmpty()) {
         finish(L"无法生成配对随机数。");
@@ -116,8 +132,11 @@ void session_detail::Context::encrypted()
     }
     lastControlRead = Clock::now();
     QJsonObject hello{{"type", "hello"}, {"version", streamSessionVersion},
-                      {"name", QString::fromStdWString(localName)}, {"canReconnect", true}, {"clipboard", 1}, {"directFiles", 1},
+                      {"name", QString::fromStdWString(localName)}, {"canReconnect", true},
                       {"commit", hexField(commitment(localFingerprint, localSecret))}};
+    hello.insert("paired", store.contains(peerGroup() + "name"));
+    hello.insert("clipboard", 1);
+    hello.insert("directFiles", 1);
     if (soundDevices) {
         hello.insert("systemAudio", 1);
         hello.insert("audioRecovery", 1);
@@ -136,6 +155,14 @@ QByteArray session_detail::Context::commitment(const QByteArray& fingerprint, co
 void session_detail::Context::readControl()
 {
     while (transport && transport->bytesAvailable() > 0) {
+        if (stream) {
+            stream->readControl();
+            return;
+        }
+        if (inStream() && exchange && exchange->state().user && exchange->state().toUser.pending() >= 120) {
+            pendingDesktopRead = true;
+            return;
+        }
         const auto record = transport->peek(1);
         if (record == "C") {
             if (!readCursor()) return;
@@ -144,7 +171,7 @@ void session_detail::Context::readControl()
         } else {
             if (!transport->canReadLine() && transport->bytesAvailable() < maxMessageBytes) return;
             const auto line = transport->readLine(maxMessageBytes + 1);
-            if (!line.endsWith('\n') || !transport->isEncrypted()) {
+            if (!line.endsWith('\n') || !secureControl()) {
                 finish(L"收到无效的会话消息。");
                 return;
             }
@@ -243,20 +270,23 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         if (remoteCommitment.isEmpty() || name.isEmpty() || name.size() > 63 || localSecret.isEmpty())
             return false;
         peerCanReconnect = message.value("canReconnect").toBool();
+        // Older peers did not send this hint. Only a local saved identity can authorize automatic approval.
+        peerHasPairing = message.value("paired").toBool(true);
         peerClipboard = message.value("clipboard").toInt() == 1;
         peerDirectFiles = peerClipboard && message.value("directFiles").toInt() == 1;
-        view.audioSupported = soundDevices && message.value("systemAudio").toInt() == 1;
+        peerSystemAudio = message.value("systemAudio").toInt() == 1;
+        view.audioSupported = soundDevices && peerSystemAudio;
         view.adaptiveAudio = view.audioSupported && message.value("audioRecovery").toInt() == 1;
         peerAudioClock = view.adaptiveAudio && message.value("audioClock").toInt() == 1;
         if (incoming && message.contains("resume")) {
             const auto resume = message.value("resume").toString().toStdString();
-            if (resume.empty() || resume == stoppedTrace || !store.value(peerGroup() + desktopPermission).toBool()
+            if (resume.empty() || resume == stoppedTrace || !peerHasPairing || !pairedControl()
                 || !store.contains(peerGroup() + "name")) {
                 deny(L"上次会话已结束或控制权已撤销。");
                 return true;
             }
         }
-        if (reconnect && (!peerCanReconnect || !store.contains(peerGroup() + "name"))) {
+        if (reconnect && (!peerCanReconnect || !peerHasPairing || !store.contains(peerGroup() + "name"))) {
             deny(L"重连需要双方支持并保留配对。");
             return true;
         }
@@ -269,6 +299,11 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         const auto secret = decodeHex(message, "secret", 32);
         if (secret.isEmpty() || commitment(remoteFingerprint, secret) != remoteCommitment)
             return false;
+        if (incoming && (!peerHasPairing || !pairedControl())
+            && ((signInRequired && signInRequired()) || (onService() && !panel->canPair()))) {
+            deny(L"Windows 已锁定，请先解锁被控机并完成配对。");
+            return true;
+        }
         const auto transcript = incoming ? remoteFingerprint + localFingerprint + secret + localSecret
                                          : localFingerprint + remoteFingerprint + localSecret + secret;
         view.pairingCode = sha256("EjyRDP pairing display v1" + transcript).toHex().left(8).toUpper().toStdString();
@@ -279,7 +314,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
                                 : L"请在两台电脑上核对本次配对码。";
         if (peerClipboard) view.message += L" 远控期间会双向同步新复制的文字和图片。";
         if (peerDirectFiles) view.message += L" 复制文件会共享选择信息，粘贴时传输。";
-        if (store.contains(peerGroup() + "name")) confirmPairing(true);
+        if (peerHasPairing && store.contains(peerGroup() + "name")) confirmPairing(true);
         return true;
     }
     if (type == "approved" && phase == Phase::approval && !remoteApproval) {
@@ -288,11 +323,31 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         return true;
     }
     if (type == "offer" && !incoming && phase == Phase::offer) {
+        view.signInDesktop = message.value("signIn").toBool();
         applyAudioPermission(view.audioSupported && message.value("audioAllowed").toBool());
         phase = Phase::input;
-        transport->setReadBufferSize(maxCursorDimension * maxCursorDimension * 4 + cursorHeaderBytes + maxMessageBytes);
+        tls->setReadBufferSize(maxCursorDimension * maxCursorDimension * 4 + cursorHeaderBytes + maxMessageBytes);
         startActiveSession();
         if (reconnect && transport) awaitRecoveryFrame(Clock::now());
+        return true;
+    }
+    if (type == "desktopStatus" && !incoming && phase == Phase::input && desktopStarted
+        && message.value("signIn").isBool() && message.value("error").isString()) {
+        const bool signIn = message.value("signIn").toBool();
+        const bool stable = message.value("keepDesktopInput").toBool();
+        if (stable) pauseControllerInput(message.value("pauseInput").toBool());
+        if (view.signInDesktop != signIn) {
+            if (!stable && (view.capture == CaptureState::captured || view.capture == CaptureState::acquiring))
+                stopSendingInput();
+            view.cursor.reset();
+            if (signIn) {
+                view.videoEncrypted = true;
+                pauseDesktopSharing();
+            }
+        }
+        view.signInDesktop = signIn;
+        updateDesktopMessage();
+        view.signInError = signIn ? message.value("error").toString().left(256).toStdWString() : std::wstring{};
         return true;
     }
     if (type == "input" && phase == Phase::input) return handleInputControl(message);
@@ -300,7 +355,8 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         if (view.audioSupported) audioControl(type, message);
         return true;
     }
-    if (phase == Phase::input && type.startsWith("file")) return fileControl(type, message);
+    if (phase == Phase::input && type.startsWith("file"))
+        return inStream() ? forwardFile(type, message) : fileControl(type, message);
     return handleVideoControl(type, message);
 }
 
@@ -324,11 +380,16 @@ void session_detail::Context::checkApprovals()
     if (!localApproval || !remoteApproval) return;
     const auto grant = store.value(peerGroup() + desktopPermission);
     const bool revoked = incoming && grant.isValid() && !grant.toBool();
-    if (revoked && authorizationPolicy == AuthorizationPolicy::automatic) {
+    if (revoked && (authorizationPolicy == AuthorizationPolicy::automatic || onService())) {
         deny(L"本机已撤销该设备的控制权。");
         return;
     }
-    if (!revoked) {
+    if (onService() && !grant.toBool()) {
+        if (!panel->canPair()) return deny(L"请在已登录的被控机完成配对。");
+        panel->needsGrant = true;
+        return;
+    }
+    if (!revoked && !onService()) {
         store.setValue(peerGroup() + "name", QString::fromStdWString(view.peerName));
         if (!persist()) {
             deny(L"无法保存配对设备。");
@@ -356,15 +417,33 @@ void session_detail::Context::authorize(bool allow)
         deny(L"已拒绝控制请求。");
         return;
     }
-    store.setValue(peerGroup() + "name", QString::fromStdWString(view.peerName));
-    store.setValue(peerGroup() + desktopPermission, true);
-    if (!persist()) {
-        store.remove(peerGroup() + desktopPermission);
-        deny(L"无法保存本机授予的权限。");
+    const bool signIn = signInRequired && signInRequired();
+    if (signIn && !pairedControl()) {
+        deny(L"Windows 已锁定，无法授予新的远控权限。");
         return;
     }
-    QJsonObject offer{{"type", "offer"}};
-    if (view.audioSupported) offer.insert("audioAllowed", view.audioSharing);
+    if (onService()) {
+        if (!pairedControl()) return deny(L"设备尚未配对或控制权已撤销。");
+        launchStream();
+        return;
+    }
+    {
+        store.setValue(peerGroup() + "name", QString::fromStdWString(view.peerName));
+        store.setValue(peerGroup() + desktopPermission, true);
+        if (!persist()) {
+            store.remove(peerGroup() + desktopPermission);
+            deny(L"无法保存本机授予的权限。");
+            return;
+        }
+    }
+    beginHosting(signIn);
+}
+
+void session_detail::Context::beginHosting(bool signIn)
+{
+    view.signInDesktop = signIn;
+    QJsonObject offer{{"type", "offer"}, {"signIn", view.signInDesktop}};
+    if (view.audioSupported) offer.insert("audioAllowed", view.audioSharing && !view.signInDesktop);
     sendControl(std::move(offer));
     phase = Phase::input;
     lastControlRead = Clock::now();

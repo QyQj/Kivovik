@@ -139,7 +139,7 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
         | (frame.chroma444 && frame.codec != VideoCodec::h264 ? extended444Flag : 0)
         | ((frame.pairedChroma() && frame.codec != VideoCodec::av1 ? avc444WireCodec : std::to_underlying(frame.codec)) << 2)
         | (frame.encoder == VideoEncoder::hardware ? hardwareFlag : 0)
-        | (impl->view.videoSettings.localCursor ? localCursorFlag : 0);
+        | (impl->view.videoSettings.localCursor && !impl->view.signInDesktop ? localCursorFlag : 0);
     const auto captureToEnqueue = frame.encodeTiming ? std::chrono::duration_cast<std::chrono::microseconds>(
         now - frame.encodeTiming->captured).count() : 0;
     const auto number = nextVideoFrameNumber(impl->frameNumber);
@@ -181,6 +181,7 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
     // Every produced access unit advances the codec reference sequence, even if UDP rejects it.
     if (available) impl->frameNumber = number;
     if (!impl->videoSender->enqueue(std::move(packet))) return;
+    if (available && frame.keyFrame) impl->resumeDesktopInput();
     impl->drsAtLowestTier = available && frame.drsAtLowestTier;
     if (available && impl->peerAudioClock && impl->view.audioActive)
         impl->sendAudioMark(frame, std::uint32_t(number), now);

@@ -11,7 +11,10 @@ target_sources(kivovik_core
         diagnostics/stream_log.cpp
         diagnostics/cursor_motion.cpp
         diagnostics/cursor_output.cpp
+        service/host_panel.cpp
+        service/stream_process.cpp
         service/capture_worker.cpp
+        service/desktop_source.cpp
         service/service_loop.cpp
     PRIVATE
         session.cpp
@@ -22,7 +25,12 @@ target_sources(kivovik_core
         control/session_control.cpp
         control/session_files.cpp
         control/session_input.cpp
+        control/session_permissions.cpp
+        control/session_stream.cpp
+        control/session_host.cpp
+        control/session_desktop.cpp
         control/session_reconnect.cpp
+        control/session_sign_in.cpp
         diagnostics/controller_cursor.cpp
         diagnostics/diagnostics.cpp
         diagnostics/session_diagnostics.cpp

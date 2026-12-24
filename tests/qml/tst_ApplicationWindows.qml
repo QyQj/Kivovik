@@ -35,6 +35,14 @@ Item {
         property bool pairing: false
         property bool authorizing: false
         property bool listening: false
+        property bool startupEnabled: false
+        property bool startupPending: false
+        function setStartup(value) {
+            if (!refuseListening) {
+                startupEnabled = value
+                if (value) listening = true
+            }
+        }
         property bool refuseListening: false
         function setListening(value) { if (!refuseListening) listening = value }
         property bool audioPlaying: false
@@ -78,6 +86,9 @@ Item {
         function changeVideoBitrate(value, custom) { videoRequest = ["bitrate", value, custom] }
         function changeVideoFrameRate(value) { videoRequest = ["fps", value] }
         function changeVideoResolution(width, height) { videoRequest = ["resolution", width, height] }
+        function changeVirtualDisplay(width, height, milliHz, bits, hdr, privacy) {
+            videoRequest = ["virtual", width, height, milliHz, bits, hdr, privacy]
+        }
         property int disconnects: 0
         property int releases: 0
         property int resumes: 0
@@ -228,6 +239,27 @@ Item {
                 Qt.application.version = original
             }
         }
+        function test_startupOnConnectionPage() {
+            const control = findChild(main, "startupSwitch")
+            const listening = findChild(main, "listenSwitch")
+            verify(!!control)
+            bridge.listening = false
+            bridge.refuseListening = true
+            mouseClick(control)
+            tryCompare(control, "checked", false)
+            bridge.refuseListening = false
+            mouseClick(control)
+            tryCompare(control, "checked", true)
+            tryCompare(listening, "checked", true)
+            bridge.startupPending = true
+            tryCompare(listening, "enabled", false)
+            tryCompare(control, "enabled", false)
+            bridge.startupPending = false
+            mouseClick(control)
+            tryCompare(control, "checked", false)
+            compare(bridge.listening, true)
+            bridge.listening = false
+        }
         function test_rejectedListening() {
             const control = findChild(main, "listenSwitch")
             verify(!!control, "Object exists")
@@ -341,6 +373,69 @@ Item {
             bridge.statusChanged()
             tryCompare(remote, "visible", false)
             compare(spinner.running, false)
+        }
+        function test_virtualDisplayAndSignIn() {
+            connectAs(true)
+            const original = bridge.videoOptions
+            const center = findChild(remote, "controlCenterMenu")
+            const option = findChild(center, "virtualDisplaySettings")
+            const files = findChild(remote, "fileTransferButton")
+            const drop = findChild(remote, "remoteFileDrop")
+            verify(!!option && !!files && !!drop)
+            try {
+                bridge.videoOptions = Object.assign({}, original, {
+                    codecs: [{label: "H.264", value: 0, hardware: true, software: true}],
+                    canUseVirtualDisplay: true, width: 2026, height: 1140, refreshMilliHz: 73500
+                })
+                tryCompare(option, "enabled", true)
+                mouseClick(findChild(remote, "controlCenterButton"))
+                tryCompare(center, "opened", true)
+                mouseClick(option)
+                const loader = findChild(remote, "virtualDisplayLoader")
+                const dialog = loader.item
+                verify(!!dialog, "Open the virtual display dialog from the control center")
+                tryCompare(dialog, "opened", true)
+                mouseClick(findChild(dialog, "virtualPrivacy"))
+                mouseClick(findChild(dialog, "applyVirtualDisplay"))
+                tryCompare(remote, "controlCenterVisible", false)
+                compare(bridge.videoRequest, ["virtual", 2026, 1140, 73500, 8, false, true])
+
+                mouseClick(findChild(remote, "controlCenterButton"))
+                tryCompare(center, "opened", true)
+                mouseClick(option)
+                const loginDialog = loader.item
+                tryCompare(loginDialog, "opened", true)
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {signInDesktop: true})
+                compare(loader.item, loginDialog)
+                compare(loginDialog.opened, true)
+                compare(option.enabled, true)
+                bridge.videoRequest = []
+                mouseClick(findChild(loginDialog, "applyVirtualDisplay"))
+                compare(bridge.videoRequest, ["virtual", 2026, 1140, 73500, 8, false, false])
+                tryCompare(remote, "controlCenterVisible", false)
+                mouseClick(findChild(remote, "controlCenterButton"))
+                tryCompare(center, "opened", true)
+                mouseClick(option)
+                tryCompare(loader.item, "opened", true)
+                loader.item.close()
+                tryCompare(remote, "controlCenterVisible", false)
+                compare(center.settingsAvailable, true)
+                compare(findChild(remote, "bitrateButton").enabled, true)
+                compare(files.enabled, false)
+                const label = findChild(remote, "desktopLoadingText")
+                bridge.desktopLoadingStage = "negotiate"
+                compare(label.text, qsTr("正在协商画面格式…"))
+                bridge.desktopItem.implicitWidth = 1920
+                bridge.desktopItem.implicitHeight = 1080
+                tryCompare(bridge.inputArea, "enabled", true)
+                compare(drop.enabled, false)
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {signInDesktop: false})
+                tryCompare(files, "enabled", true)
+                tryCompare(drop, "enabled", true)
+            } finally {
+                bridge.videoOptions = original
+                bridge.videoRequest = []
+            }
         }
         function test_modalDesktopDrop() {
             connectAs(true)

@@ -51,7 +51,7 @@ void Session::setAudioSharing(bool allow)
     auto& s = *impl;
     if (allow && (!s.view.listenEnabled || !s.soundDevices)) return;
     if (std::exchange(s.view.audioSharing, allow) == allow) return;
-    if (s.view.state != SessionState::hosting || !s.view.audioSupported) return;
+    if (s.view.state != SessionState::hosting || !s.view.audioSupported || s.view.signInDesktop) return;
     if (!allow) s.stopAudio(false);
     s.sendControl({{"type", "audioPermission"}, {"allowed", allow}});
 }
@@ -118,7 +118,7 @@ void session_detail::Context::updateAudio(Clock::time_point now)
         try {
             audioKey = secureRandom(mediaKeyBytes);
             if (audioKey.isEmpty()) throw std::runtime_error("Audio key generation failed");
-            sound.emplace(transport->localAddress().toString().toStdString());
+            sound.emplace(localAddress().toString().toStdString());
             audioDeadline = now + 3s;
             sendControl({{"type", "audioStart"}, {"id", int(++audioSequence)}, {"port", sound->port()},
                          {"profile", profileName(view.audioQuality)}, {"preferred", profileName(view.audioPreference)},
@@ -192,8 +192,8 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
         const auto reject = [&](const char* reason) {
             sendControl({{"type", "audioUnavailable"}, {"id", id}, {"reason", reason}});
         };
-        if (view.state != SessionState::hosting || !view.listenEnabled || !view.audioSharing
-            || !store.value(peerGroup() + desktopPermission).toBool() || videoPaused || !congestionControl) {
+        if (view.state != SessionState::hosting || view.signInDesktop || !view.listenEnabled || !view.audioSharing
+            || (!inStream() && !store.value(peerGroup() + desktopPermission).toBool()) || videoPaused || !congestionControl) {
             reject("permission");
             return;
         }
@@ -211,7 +211,7 @@ void session_detail::Context::audioControl(const QString& type, const QJsonObjec
             const auto hostKey = secureRandom(mediaKeyBytes);
             if (hostKey.isEmpty()) throw std::runtime_error("Audio key generation failed");
             secret.append(hostKey);
-            sound.emplace(transport->localAddress().toString().toStdString());
+            sound.emplace(localAddress().toString().toStdString());
             hostAudioTarget = *preferred;
             view.audioQuality = *quality;
             auto reserve = audio::wireRate(sound->ipv6(), view.audioQuality);

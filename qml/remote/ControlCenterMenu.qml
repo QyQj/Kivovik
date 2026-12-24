@@ -8,6 +8,7 @@ ControlMenu {
     required property Window targetWindow
     readonly property var options: bridge.videoOptions
     readonly property bool settingsAvailable: bridge.controlling && options.codecs.length > 0
+    signal virtualDisplayRequested()
     title: qsTr("控制中心")
     inputBridge: bridge
     property bool showSettingsStatus: false
@@ -82,9 +83,16 @@ ControlMenu {
             title: qsTr("视频传输")
             options: [{label: qsTr("加密 UDP"), value: true}, {label: qsTr("明文 UDP"), value: false}]
             selectedValue: root.options.videoEncrypted
-            available: !root.bridge.videoSettingsPending && root.options.canSelectVideoEncryption
+            available: root.settingsAvailable && !root.bridge.videoSettingsPending && root.options.canSelectVideoEncryption
             onChosen: option => root.bridge.changeVideoEncryption(option.value)
         }
+    }
+    MenuItem {
+        objectName: "virtualDisplaySettings"
+        text: !root.options.virtualDisplay ? qsTr("虚拟屏与隐私…")
+              : root.options.privacy ? qsTr("虚拟屏 · 隐私模式…") : qsTr("虚拟屏 · 已启用…")
+        enabled: root.settingsAvailable && !root.bridge.videoSettingsPending
+        onTriggered: root.virtualDisplayRequested()
     }
     MenuSeparator {}
     MenuItem {

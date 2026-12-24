@@ -551,6 +551,15 @@ void checkInputLanes()
     const auto idle = std::chrono::steady_clock::now() + 3300ms;
     while (std::chrono::steady_clock::now() < idle) { pump(); std::this_thread::sleep_for(2ms); }
     require(packets == before, "No input heartbeat or reconnect traffic while idle");
+    host.discardDesktopInput(3);
+    delivered.clear();
+    require(controller.send({InputKind::buttonDown, 2, 0, 2})
+            && controller.send({InputKind::keyDown, 30, 0, 2})
+            && controller.send({InputKind::buttonUp, 2, 0, 3})
+            && controller.send({InputKind::keyUp, 30, 0, 3}), "Send delayed input across a desktop change");
+    until([&] { return delivered.size() >= 2; });
+    require(delivered.size() == 2 && std::ranges::contains(delivered, InputKind::buttonUp)
+            && std::ranges::contains(delivered, InputKind::keyUp), "Keep both input lanes but drop old desktop events");
     host.close();
     keys.front() ^= 1;
     const auto nextPort = host.open("127.0.0.1", "127.0.0.1", keys, true);

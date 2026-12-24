@@ -286,7 +286,9 @@ void checkFileTransfer()
     upload.limitMbps = 2;
     const auto beforeUpload = std::chrono::steady_clock::now();
     require(controller.startFiles(upload), "Start transfer before target collision");
-    waitFor(controller, host, [&] { return host.fileProgress().done > 0; }, "Receive the first chunk");
+    // Until fileOpen arrives the host may still report bytes from the preceding transfer.
+    const auto receivingUpload = [&] { return controller.fileProgress().done > 0 && host.fileProgress().done > 0; };
+    waitFor(controller, host, receivingUpload, "Receive the first chunk");
     require(controller.fileProgress().busy() && host.fileProgress().done < std::uint64_t(data.size()),
             "Expose the first chunk before the entire file is buffered");
     controller.pauseFiles(true);
@@ -315,7 +317,7 @@ void checkFileTransfer()
     create("local/changed.bin", "old");
     upload.names.push_back(path("local/changed.bin"));
     require(controller.startFiles(upload), "Queue two sources");
-    waitFor(controller, host, [&] { return host.fileProgress().done > 0; }, "Wait for a complete source manifest");
+    waitFor(controller, host, receivingUpload, "Wait for a complete source manifest");
     QFile changed(root.filePath("local/changed.bin"));
     require(changed.open(QIODevice::Append) && changed.write("new") == 3, "Change the second source");
     changed.close();

@@ -33,14 +33,27 @@ set_property(TARGET kivovik_display PROPERTY CXX_SCAN_FOR_MODULES ON)
 target_link_libraries(kivovik_display PUBLIC kivovik_core Qt6::Quick PRIVATE d3d11)
 target_link_libraries(Kivovik PRIVATE kivovik_display)
 
+add_library(kivovik_clipboard STATIC)
+target_sources(kivovik_clipboard
+    PUBLIC FILE_SET CXX_MODULES FILES
+        clipboard_sync.ixx
+        files/clipboard_files.ixx
+    PRIVATE FILE_SET clipboard_partitions TYPE CXX_MODULES FILES
+        files/file_paste.cpp
+    PRIVATE
+        clipboard_sync.cpp
+)
+set_target_properties(kivovik_clipboard PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+target_link_libraries(kivovik_clipboard PUBLIC kivovik_core Qt6::Gui)
+target_link_libraries(Kivovik PRIVATE kivovik_clipboard)
+target_link_libraries(KivovikWorker PRIVATE kivovik_clipboard)
+
 target_sources(Kivovik
     PRIVATE FILE_SET CXX_MODULES FILES
         app.ixx
-        clipboard_sync.ixx
-        files/file_paste.cpp
+        files/shell_drop.ixx
         files/file_pane_data.ixx
         files/file_window_device.ixx
-        files/shell_drop.ixx
         input/remote_input.ixx
         input/keyboard_capture.cpp
         window/remote_title_bar.ixx
@@ -48,11 +61,10 @@ target_sources(Kivovik
     PRIVATE
         main.cpp
         app_bridge.cpp
-        clipboard_sync.cpp
+        files/shell_drop.cpp
         system_tray.cpp
         files/file_panel.cpp
         files/file_window_device.cpp
-        files/shell_drop.cpp
         input/remote_input.cpp
         window/remote_title_bar.cpp
 )

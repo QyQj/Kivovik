@@ -20,7 +20,8 @@ struct SessionService::Impl {
     std::wstring name;
     std::string id;
 
-    Impl(std::wstring profile, Playback::Submit submit, FrameSource source, VideoCapabilities sourceCapabilities)
+    Impl(std::wstring profile, Playback::Submit submit, FrameSource source, VideoCapabilities sourceCapabilities,
+         AuthorizationPolicy policy = AuthorizationPolicy::automatic)
         : captureWorker(new CaptureWorker(std::move(source), std::move(sourceCapabilities))),
           loop(new SessionLoop(*captureWorker))
     {
@@ -32,7 +33,7 @@ struct SessionService::Impl {
         sessionThread.start();
         try {
             wait([&] {
-                loop->start(std::move(profile), std::move(submit));
+                loop->start(std::move(profile), std::move(submit), policy);
                 inputSession = &*loop->session;
                 name = loop->session->computerName();
                 id = loop->session->deviceId();
@@ -78,6 +79,9 @@ SessionService::SessionService(std::wstring profile, Playback::Submit submit, Fr
                                VideoCapabilities sourceCapabilities)
     : impl(std::make_unique<Impl>(std::move(profile), std::move(submit), std::move(source),
                                   std::move(sourceCapabilities))) {}
+
+SessionService::SessionService(AuthorizationPolicy policy, std::wstring ticket)
+    : impl(std::make_unique<Impl>(std::move(ticket), Playback::Submit{}, FrameSource{}, VideoCapabilities{}, policy)) {}
 
 SessionService::~SessionService() = default;
 const std::wstring& SessionService::computerName() const { return impl->name; }

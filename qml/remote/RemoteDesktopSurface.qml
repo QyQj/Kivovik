@@ -84,7 +84,8 @@ Rectangle {
         objectName: "remoteFileDrop"
         anchors.fill: inputArea
         bridge: surface.bridge
-        enabled: surface.dropAvailable && surface.hasFrame && !surface.bridge.files.busy
+        enabled: surface.dropAvailable && surface.hasFrame && !surface.bridge.videoOptions.signInDesktop
+                 && !surface.bridge.files.busy
     }
 
     MouseArea {

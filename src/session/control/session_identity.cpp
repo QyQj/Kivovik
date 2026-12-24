@@ -44,7 +44,7 @@ QByteArray secureRandom(qsizetype length)
 }
 
 namespace {
-QByteArray cryptLocal(QByteArray input, bool protect)
+QByteArray cryptLocal(QByteArray input, bool protect, bool machine = false)
 {
     DATA_BLOB source{static_cast<DWORD>(input.size()), reinterpret_cast<BYTE*>(input.data())};
     DATA_BLOB result{};
@@ -57,7 +57,7 @@ QByteArray cryptLocal(QByteArray input, bool protect)
     });
     const bool success = protect
         ? CryptProtectData(&source, L"Kivovik device private key", nullptr, nullptr, nullptr,
-                           CRYPTPROTECT_UI_FORBIDDEN, &result) != 0
+                           CRYPTPROTECT_UI_FORBIDDEN | (machine ? CRYPTPROTECT_LOCAL_MACHINE : 0), &result) != 0
         : CryptUnprotectData(&source, nullptr, nullptr, nullptr, nullptr,
                              CRYPTPROTECT_UI_FORBIDDEN, &result) != 0;
     return success ? QByteArray(reinterpret_cast<const char*>(result.pbData), result.cbData) : QByteArray{};
@@ -131,7 +131,17 @@ Identity generateIdentity()
 }
 }
 
-Identity loadIdentity(QSettings& store)
+bool saveBootIdentity(QSettings& store, const Identity& identity)
+{
+    const auto protectedKey = cryptLocal(identity.key.toDer(), true, true);
+    if (protectedKey.isEmpty()) return false;
+    store.setValue("identity/certificate", identity.certificate.toDer());
+    store.setValue("identity/key", protectedKey);
+    store.sync();
+    return store.status() == QSettings::NoError;
+}
+
+Identity loadIdentity(QSettings& store, bool requireExisting = false)
 {
     if (store.contains("identity/key")) {
         auto decrypted = cryptLocal(store.value("identity/key").toByteArray(), false);
@@ -143,6 +153,7 @@ Identity loadIdentity(QSettings& store)
         return identity;
     }
 
+    if (requireExisting) throw std::runtime_error("开机访问未配置设备身份。");
     auto identity = generateIdentity();
     if (identity.certificate.isNull() || identity.key.isNull())
         throw std::runtime_error("Qt could not load the generated device identity.");

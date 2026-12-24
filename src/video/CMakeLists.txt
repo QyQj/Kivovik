@@ -35,6 +35,7 @@ target_include_directories(kivovik_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES
         video.ixx
+        display/virtual_device.ixx
         codec/decoder_backend.ixx
         codec/encoder_backend.ixx
         congestion/ejycc.ixx
@@ -56,6 +57,8 @@ target_sources(kivovik_core
         capture/pipeline_recovery.cpp
         capture/primary_display.cpp
         capture/wgc_pipeline_source.cpp
+        display/display_topology.cpp
+        display/virtual_output.cpp
 
         codec/encoding_session.cpp
         codec/native/paired_encoder.cpp
@@ -101,6 +104,7 @@ target_sources(kivovik_core
     PRIVATE
         capture/capture_pipeline.cpp
         capture/video.cpp
+        display/virtual_device.cpp
 
         codec/codec_decoder.cpp
         codec/codec_hardware_encoder.cpp

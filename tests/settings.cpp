@@ -130,20 +130,26 @@ void checkSettings()
             && previous.value("input/gameMouseSpeedPercent").toInt() == 125, "Respect new settings and preserve the old file");
 
     QSettings legacy(QSettings::IniFormat, QSettings::UserScope, "EjyRDP", "upgrade");
-    legacy.setValue("peers/peer/name", "Desktop");
-    legacy.setValue("peers/peer/allowDesktopControl", true);
+    const auto peer = Session(L"upgrade-peer").deviceId();
+    const auto group = "peers/" + QString::fromStdString(peer) + "/";
+    legacy.setValue(group + "name", "Desktop");
+    legacy.setValue(group + "allowDesktopControl", true);
     legacy.sync();
     std::string id;
     {
         Session upgraded(L"upgrade");
         id = upgraded.deviceId();
         const auto peers = upgraded.trustedDevices();
-        require(peers.size() == 1 && peers.front().allowsControl, "Retain a paired desktop on upgrade");
-        upgraded.revoke("peer");
+        require(peers.size() == 1 && peers.front().id == peer && peers.front().allowsControl,
+                "Retain a paired desktop on upgrade");
+        upgraded.revoke(peer);
     }
     Session reopened(L"upgrade");
-    require(reopened.deviceId() == id && !legacy.value("peers/peer/allowDesktopControl", true).toBool(),
-            "Retain device identity and revoke access in the shared profile");
+    require(reopened.deviceId() == id, "Retain the local identity after upgrading a shared profile");
+    const auto devices = reopened.trustedDevices();
+    require(devices.size() == 1 && devices.front().id == peer && !devices.front().allowsControl
+            && !legacy.value(group + "allowDesktopControl", true).toBool(),
+            "Revoke access in both the original and reopened profile");
 
     QSettings current(QSettings::IniFormat, QSettings::UserScope, "Kivovik", "fresh");
     require(openDeviceProfile("fresh").fileName() == current.fileName(), "Create new profiles under Kivovik");

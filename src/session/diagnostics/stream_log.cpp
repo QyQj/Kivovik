@@ -8,6 +8,7 @@ module;
 #include <QJsonObject>
 #include <QLoggingCategory>
 #include <QScopeGuard>
+#include <QStandardPaths>
 #include <QThreadPool>
 
 export module kivovik.session:stream_log;
@@ -16,6 +17,9 @@ import std;
 namespace kivovik {
 export QString streamLogFolder()
 {
+    const auto app = QCoreApplication::applicationName();
+    if (app == QStringLiteral("KivovikStream") || app == QStringLiteral("KivovikService"))
+        return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + QStringLiteral("/logs");
     const auto root = QCoreApplication::applicationDirPath() + QStringLiteral("/logs");
     return QCoreApplication::applicationName() == QStringLiteral("Kivovik.VideoTest")
         ? root + QStringLiteral("/video-test") : root;

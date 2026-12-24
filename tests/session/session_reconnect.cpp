@@ -199,5 +199,33 @@ void checkSessionReconnect()
     controller.update();
     require(controller.status().state == SessionState::idle && controller.status().recovery == RecoveryStage::none,
             "Cancellation clears the plan and ignores stale retry actions");
+
+    for (const bool confirmed : {false, true}) {
+        {
+            Session interrupted(L"reconnect-host");
+            const auto privatePort = freePort();
+            require(interrupted.setListening(true, privatePort, ListenScope::loopback), "Listen for a private session");
+            controller.connect({"127.0.0.1", privatePort}, interrupted.deviceId());
+            waitFor(controller, interrupted, [&] { return interrupted.needsDesktopFrame(); }, "Open a paired session");
+            interrupted.publishVideoCapabilities({.display = {640, 360}, .canUseVirtualDisplay = true});
+            waitFor(controller, interrupted, [&] { return controller.status().videoCapabilities.has_value(); },
+                    "Offer a virtual display before socket loss");
+            auto privateScreen = settings;
+            privateScreen.virtualDisplay = VirtualDisplayMode{60000, 8, false, true};
+            controller.requestVideoSettings(privateScreen);
+            waitFor(controller, interrupted, [&] { return interrupted.requestedVideoSettings() == privateScreen; },
+                    "Start enabling privacy");
+            if (confirmed) {
+                interrupted.resolveVideoSettings(true);
+                waitFor(controller, interrupted, [&] { return controller.status().videoSettings == privateScreen; },
+                        "Confirm privacy before socket loss");
+            }
+        }
+        waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; },
+                "Do not redial the physical desktop when a private session drops");
+        require(controller.status().recovery == RecoveryStage::none && !controller.status().reconnectAttempts
+                && controller.status().message.find(L"隐私") != std::wstring::npos,
+                "Report the interruption for both pending and confirmed privacy");
+    }
 }
 }

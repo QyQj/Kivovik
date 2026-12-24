@@ -1,5 +1,8 @@
 module;
+#include <QHostAddress>
 #include <QJsonObject>
+#include <QIODevice>
+#include <QSslCertificate>
 #include <QSettings>
 #include <QSslSocket>
 #include <QUuid>
@@ -8,6 +11,12 @@ module kivovik.session:state;
 
 import kivovik.session;
 import kivovik.congestion;
+import kivovik.session_display;
+import kivovik.host_ipc;
+import kivovik.desktop_exchange;
+import kivovik.sign_in;
+import :host_panel;
+import :stream_process;
 import kivovik.transport;
 import kivovik.stream_transport;
 import kivovik.audio_transport;
@@ -30,7 +39,7 @@ inline constexpr auto keepAliveInterval = std::chrono::seconds(1);
 inline constexpr auto controlTimeout = std::chrono::seconds(5);
 inline constexpr int streamSessionVersion = 21;
 inline constexpr qsizetype mediaKeyBytes = 32;
-enum class Phase { hello, reveal, approval, authorization, offer, input };
+enum class Phase { hello, reveal, approval, authorization, offer, input, delegated };
 
 namespace session_detail {
 struct Context : QObject {
@@ -64,8 +73,54 @@ struct Context : QObject {
     std::size_t clipboardSent = 0;
     std::optional<ClipboardContent> receivingClipboard;
     std::size_t clipboardExpected = 0;
+    bool ignoreClipboardItem = false;
     std::optional<ClipboardContent> receivedClipboard;
-    QSslSocket* transport = nullptr;
+    QIODevice* transport{};
+    QSslSocket* tls{};
+    std::unique_ptr<StreamProcess> stream;
+    std::unique_ptr<HostPanel> panel;
+    Clock::time_point nextPanelCheck{}, nextPermissionCheck{};
+    std::shared_ptr<host::ConnectionLink> link;
+    std::shared_ptr<sign_in::SessionDisplay> sessionDisplay;
+    sign_in::DesktopClient* desktopClient{};
+    std::uint32_t generation{};
+    std::shared_ptr<host::DesktopExchange> exchange;
+    bool pendingDesktopRead{};
+    QByteArray desktopFile;
+    void updateDesktop();
+    bool sendToWorker(const QByteArray& bytes);
+    bool forwardFile(const QString& type, const QJsonObject& message);
+    bool forwardClipboard(const QByteArray& record);
+    bool writeControl(const QByteArray& bytes);
+    void readWorker();
+    std::optional<PointerState> desktopPointer() const;
+    std::wstring ticket;
+    bool peerSystemAudio = false;
+    QHostAddress forwardedLocal, forwardedPeer;
+    QSslCertificate forwardedCertificate;
+    QHostAddress localAddress() const { return forwardedLocal.isNull() ? tls->localAddress() : forwardedLocal; }
+    QHostAddress peerAddress() const { return forwardedPeer.isNull() ? tls->peerAddress() : forwardedPeer; }
+    QSslCertificate peerCertificate() const
+    {
+        return forwardedCertificate.isNull() ? tls->peerCertificate() : forwardedCertificate;
+    }
+    bool secureControl() const { return inDesktop() || (tls ? tls->isEncrypted() : bool(transport)); }
+    qint64 pendingControl() const;
+    bool onService() const { return authorizationPolicy == AuthorizationPolicy::listener; }
+    bool inStream() const { return authorizationPolicy == AuthorizationPolicy::stream; }
+    bool inDesktop() const { return authorizationPolicy == AuthorizationPolicy::desktop; }
+    bool uiAttached() const { return panel && !onService(); }
+    bool showingHost() const { return uiAttached() && !transport && !reconnect && panel->status.state != SessionState::idle; }
+    void configureTls(QSslSocket* socket);
+    void launchStream();
+    void updatePanel(Clock::time_point now);
+    void updateHost();
+    void updateStream();
+    void beginHosting(bool signIn);
+    void resetSource();
+    void attachPanel();
+    QJsonObject describePeer() const;
+    bool readPeer(const QJsonObject& info);
     std::optional<UdpTimingLog> udpTimings;
     std::optional<stream::UdpGsoSender> videoSender;
     std::optional<stream::UdpReceiver> videoReceiver;
@@ -99,6 +154,10 @@ struct Context : QObject {
     std::atomic<bool> hostInputCaptured{};
     std::atomic<MouseMode> hostInputMode{MouseMode::desktop};
     std::atomic<std::uint32_t> hostInputGeneration{};
+    std::uint32_t firstInputGeneration{};
+    bool keepDesktopInput{}, sourcePending{}, inputPaused{};
+    void resumeDesktopInput();
+    void pauseControllerInput(bool pause);
     std::mutex inputSendMutex;
     std::set<std::int32_t> sentKeysDown, sentButtonsDown;
     Clock::time_point lastKeyboardInput{}, lastMouseInput{};
@@ -106,6 +165,11 @@ struct Context : QObject {
     std::atomic<std::uint32_t> inputGeneration{};
     std::uint64_t inputEpoch = 0;
     AuthorizationPolicy authorizationPolicy;
+    bool managesBoot = false;
+    bool loopback = false;
+    bool startupEnabled() const;
+    bool pairedControl() const;
+    bool syncBootDevices(bool provision);
     SessionStatus view;
     Phase phase = Phase::hello;
     bool incoming = false;
@@ -116,6 +180,7 @@ struct Context : QObject {
     Endpoint target;
     std::optional<ReconnectPlan> reconnect;
     bool peerCanReconnect = false;
+    bool peerHasPairing = false;
     std::string stoppedTrace;
     std::string expectedDevice;
     QByteArray remoteFingerprint;
@@ -131,6 +196,9 @@ struct Context : QObject {
     bool peerSystemArrow = false;
     bool cursorTurn = false; // Fixed for the lifetime of the current input worker.
     bool desktopStarted = false;
+    bool peerDesktopUpdates = false;
+    bool peerDesktopModes = false;
+    std::function<bool()> signInRequired;
     bool timerPeriodActive = false;
     std::optional<VideoSettings> initialVideo;
     std::optional<std::uint32_t> automaticCodecDecoders;
@@ -144,6 +212,7 @@ struct Context : QObject {
     std::optional<std::wstring> chromaPresentation;
     bool revertingChroma = false;
     bool peerLocalCursor = false;
+    bool explicitVideoRequest = false;
     bool recheckDecoder = false;
     bool hostUsingUnconfirmedNative = false;
     Clock::time_point videoSampleStart{};
@@ -226,6 +295,10 @@ struct Context : QObject {
     bool readCursor();
 
     void startActiveSession();
+    void pauseDesktopSharing();
+    void updateDesktopMessage();
+    void updateSignIn();
+    void publishSignIn();
     void startDesktop();
     bool handleVideoControl(const QString& type, const QJsonObject& message);
     static void setHostTimerResolution(bool hosting);

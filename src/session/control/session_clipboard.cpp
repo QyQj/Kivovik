@@ -33,7 +33,7 @@ bool validClipboardSize(ClipboardFormat format, std::size_t bytes)
 bool Session::sendClipboard(std::uint64_t session, ClipboardContent content)
 {
     auto& s = *impl;
-    if (!session || session != s.view.clipboardSession || s.view.recovery != RecoveryStage::none
+    if (!session || session != s.view.clipboardSession || s.view.signInDesktop || s.view.recovery != RecoveryStage::none
         || s.view.clipboardRevision >= revisionLimit - 2
         || (content.format == ClipboardFormat::files && !s.view.directFiles)) return false;
     if (content.format == ClipboardFormat::files) {
@@ -66,19 +66,19 @@ bool Session::sendClipboard(std::uint64_t session, ClipboardContent content)
 std::optional<ClipboardContent> Session::takeClipboard()
 {
     auto content = std::exchange(impl->receivedClipboard, {});
-    if (impl->view.recovery != RecoveryStage::none) return {};
+    if (impl->view.signInDesktop || impl->view.recovery != RecoveryStage::none) return {};
     return content;
 }
 
 void session_detail::Context::writeClipboard()
 {
-    if (view.recovery != RecoveryStage::none) {
+    if (view.signInDesktop || view.recovery != RecoveryStage::none) {
         sendingClipboard.reset();
         return;
     }
     // Bound both cleartext and encrypted queues so control messages can interleave.
     for (qsizetype budget = writeWindow; budget > 0 && sendingClipboard; budget -= maxMessageBytes) {
-        if (transport->bytesToWrite() + transport->encryptedBytesToWrite() >= writeWindow) return;
+        if (pendingControl() >= writeWindow) return;
         const auto& item = *sendingClipboard;
         const auto count = std::min(blockBytes, item.bytes.size() - clipboardSent);
         QByteArray packet(headerBytes + count, Qt::Uninitialized);
@@ -90,7 +90,7 @@ void session_detail::Context::writeClipboard()
         std::memcpy(packet.data() + headerBytes, item.bytes.data() + clipboardSent, count);
         clipboardSent += count;
         if (clipboardSent == item.bytes.size()) sendingClipboard.reset();
-        if (transport->write(packet) != packet.size()) {
+        if (!writeControl(packet)) {
             transportLost(L"剪贴板数据发送失败。");
             return;
         }
@@ -100,7 +100,7 @@ void session_detail::Context::writeClipboard()
 
 bool session_detail::Context::readClipboard()
 {
-    if (!view.clipboardSession || phase != Phase::input || !transport->isEncrypted()) {
+    if (!view.clipboardSession || phase != Phase::input || !secureControl()) {
         finish(L"当前会话未启用剪贴板同步。");
         return false;
     }
@@ -110,7 +110,7 @@ bool session_detail::Context::readClipboard()
     const auto revision = qFromBigEndian<quint64>(header.constData() + 2);
     const auto total = qFromBigEndian<quint32>(header.constData() + 10);
     const auto offset = qFromBigEndian<quint32>(header.constData() + 14);
-    if ((format == ClipboardFormat::files && !view.directFiles)
+    if ((format == ClipboardFormat::files && !view.directFiles && !view.signInDesktop)
         || !validClipboardSize(format, total) || offset >= total || revision < 2 || revision >= revisionLimit
         || (revision & 1) != incoming
         || (offset && (!receivingClipboard || receivingClipboard->format != format
@@ -123,8 +123,14 @@ bool session_detail::Context::readClipboard()
     if (transport->bytesAvailable() < headerBytes + qsizetype(count)) return false;
     if (!offset) {
         // A new copy supersedes a partially received image on this ordered stream.
+        ignoreClipboardItem = view.signInDesktop;
         receivingClipboard.emplace(format, std::string{}, revision);
         clipboardExpected = total;
+    }
+    if (inStream() && !ignoreClipboardItem && !view.signInDesktop) {
+        if (!sendToWorker(transport->peek(headerBytes + count))) {
+            ignoreClipboardItem = true;
+        }
     }
     transport->skip(headerBytes);
     auto& bytes = receivingClipboard->bytes;
@@ -134,7 +140,13 @@ bool session_detail::Context::readClipboard()
         return false;
     }
     if (bytes.size() == total) {
-        if (revision > view.clipboardRevision && view.recovery == RecoveryStage::none) {
+        if (inStream()) {
+            if (!ignoreClipboardItem && !view.signInDesktop) view.clipboardRevision = std::max<std::uint64_t>(view.clipboardRevision, revision);
+            receivingClipboard.reset();
+            return true;
+        }
+        if (!ignoreClipboardItem && !view.signInDesktop && revision > view.clipboardRevision
+            && view.recovery == RecoveryStage::none) {
             if (format == ClipboardFormat::files) {
                 const auto json = QJsonDocument::fromJson(QByteArray::fromRawData(bytes.data(), bytes.size()));
                 const auto names = json.array();

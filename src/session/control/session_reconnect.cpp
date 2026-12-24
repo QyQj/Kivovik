@@ -16,7 +16,7 @@ using session_detail::ReconnectPlan;
 void session_detail::Context::endByUser(std::wstring message)
 {
     if (incoming && !view.traceId.empty()) stoppedTrace = view.traceId;
-    if (transport && transport->isEncrypted())
+    if (transport && secureControl())
         sendControl({{"type", "deny"}, {"ended", true}});
     finish(std::move(message), true);
 }
@@ -33,6 +33,14 @@ void session_detail::Context::startRecovery()
 
 void session_detail::Context::transportLost(std::wstring message)
 {
+    // A fresh connection would show the physical desktop before privacy could be confirmed.
+    const auto privateOutput = [](const VideoSettings& video) {
+        return video.virtualDisplay && video.virtualDisplay->privacy;
+    };
+    if (!incoming && (privateOutput(view.videoSettings) || (requestedVideo && privateOutput(*requestedVideo)))) {
+        finish(L"隐私连接中断，已停止自动重连。请重新连接并启用隐私模式。");
+        return;
+    }
     if (incoming || (!reconnect && view.state != SessionState::controlling)
         || (view.state == SessionState::controlling && !peerCanReconnect)) {
         finish(std::move(message));

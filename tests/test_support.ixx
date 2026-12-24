@@ -45,6 +45,7 @@ void checkSessionLifecycle();
 void checkSessionReconnect();
 void checkInputRejection();
 void checkDefaultAuthorization();
+void checkLockedDesktop();
 void checkChromaSession();
 void checkDesktopStartup(bool stalledHardware, std::optional<VideoSettings> refreshSettings = {});
 void checkBackgroundHost();

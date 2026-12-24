@@ -16,7 +16,7 @@ ApplicationWindow {
     property bool sessionShown: false
     property bool detailsOpen: false
     readonly property bool recovering: bridge.recoveryStage.length > 0
-    readonly property bool controlCenterVisible: controlCenter.chainVisible || sessionActions.menuOpen
+    readonly property bool controlCenterVisible: controlCenter.chainVisible || sessionActions.menuOpen || virtualDialog.active
 
     readonly property bool fullScreen: visibility === Window.FullScreen
     property bool released: false
@@ -40,6 +40,7 @@ ApplicationWindow {
     }
 
     function openFiles() {
+        if (bridge.videoOptions.signInDesktop) return
         bridge.release()
         bridge.files.openWindow(filesWindow)
     }
@@ -106,6 +107,24 @@ ApplicationWindow {
         objectName: "controlCenterMenu"
         bridge: remoteWindow.bridge
         targetWindow: remoteWindow
+        onVirtualDisplayRequested: virtualDialog.active = true
+    }
+
+    Loader {
+        id: virtualDialog
+        objectName: "virtualDisplayLoader"
+        active: false
+        sourceComponent: VirtualDisplayDialog {
+            parent: remoteWindow.contentItem
+            bridge: remoteWindow.bridge
+            onClosed: virtualDialog.active = false
+        }
+        onLoaded: item.open()
+    }
+
+    readonly property bool loginDesktop: !!bridge.videoOptions.signInDesktop
+    onLoginDesktopChanged: {
+        if (loginDesktop && filesWindow.visible) filesWindow.close()
     }
 
     Connections {
@@ -124,6 +143,7 @@ ApplicationWindow {
             const recovering = remoteWindow.bridge.recoveryStage.length > 0
             if (recovering || !remoteWindow.bridge.controlling) {
                 remoteWindow.detailsOpen = false
+                virtualDialog.active = false
                 controlCenter.dismiss()
                 sessionActions.dismiss()
             }

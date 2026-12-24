@@ -101,6 +101,24 @@ void checkDefaultAuthorization()
     const auto revoked = host.trustedDevices();
     require(revoked.size() == 1 && !revoked.front().allowsControl && revoked.front().name == L"previous name",
             "A denied peer cannot overwrite the saved name or permission");
+
+    for (const bool forgetOnHost : {true, false}) {
+        if (forgetOnHost) host.forget(controller.deviceId());
+        else controller.forget(host.deviceId());
+        controller.connect({"127.0.0.1", port}, host.deviceId());
+        waitFor(controller, host, [&] {
+            return controller.status().state == SessionState::pairing && host.status().state == SessionState::pairing;
+        }, "Both endpoints display the code when only one side forgot the pairing");
+        require(!host.status().pairingCode.empty() && host.status().pairingCode == controller.status().pairingCode,
+                "Compare the same code before restoring a one-sided pairing");
+        host.confirmPairing(true);
+        controller.confirmPairing(true);
+        waitFor(controller, host, [&] {
+            return controller.status().state == SessionState::controlling && host.status().state == SessionState::hosting;
+        }, "Restore a one-sided pairing with both approvals");
+        controller.disconnect();
+        waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "End the re-paired session");
+    }
 }
 
 void checkChromaSession()
@@ -120,6 +138,7 @@ void checkChromaSession()
     capabilities.canUseDxgi = true;
     capabilities.canUseH264Roi = true;
     capabilities.canUseHevcRoi = true;
+    capabilities.canUseVirtualDisplay = true;
     host.publishVideoCapabilities(capabilities);
     waitFor(controller, host, [&] {
         const auto caps = controller.status().videoCapabilities;
@@ -310,6 +329,24 @@ void checkChromaSession()
             controller.confirmVideoChroma(settings.codec, true);
             waitFor(controller, host, [&] { return controller.status().videoSettings == settings; },
                     "Present HEVC on the replacement display");
+
+            auto privateScreen = settings;
+            privateScreen.display = {2560, 1440};
+            privateScreen.virtualDisplay = VirtualDisplayMode{120000, 10, true, true};
+            request(privateScreen);
+            waitFor(controller, host, [&] { return controller.status().videoSettings == privateScreen; },
+                    "Enable privacy on the paired HEVC stream");
+            controller.setDecoderCapabilities(allVideoCodecs, {});
+            waitFor(controller, host, [&] { return host.requestedVideoSettings().has_value(); },
+                    "Renegotiate after losing 4:4:4 decoding");
+            const auto fallback = *host.requestedVideoSettings();
+            require(!fallback.chroma444 && fallback.display == privateScreen.display
+                    && fallback.virtualDisplay == privateScreen.virtualDisplay,
+                    "Decoder changes must not turn off privacy or change the virtual display");
+            host.resolveVideoSettings(true);
+            controller.confirmVideoChroma(fallback.codec, false);
+            waitFor(controller, host, [&] { return controller.status().videoSettings == fallback; },
+                    "Present the new format on the same private screen");
         }
     }
     reconnect(true, true);

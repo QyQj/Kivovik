@@ -1,0 +1,154 @@
+module;
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+
+module kivovik.tests;
+
+import std;
+import kivovik.session;
+
+namespace kivovik::tests {
+void checkLockedDesktop()
+{
+    bool locked = true;
+    Session host(L"locked-host", {}, AuthorizationPolicy::explicitApproval);
+    Session controller(L"locked-controller");
+    const auto port = freePort();
+    host.setSignInInput({}, [&] { return locked; });
+    require(host.setListening(true, port, ListenScope::loopback), "Listen on loopback for desktop transitions");
+    host.setAudioSharing(false);
+    controller.connect({"127.0.0.1", port}, host.deviceId());
+    waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; },
+            "Reject a new device before pairing on a locked desktop");
+    require(host.trustedDevices().empty() && !host.needsDesktopFrame(), "Lock cannot grant desktop access");
+
+    locked = false;
+    connectAndAuthorize(controller, host, port, true);
+    waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Start the authorized desktop");
+    host.publishVideoCapabilities({.display = {1920, 1080}, .canUseVirtualDisplay = true});
+    waitFor(controller, host, [&] { return controller.status().videoCapabilities.has_value(); }, "Receive display modes");
+    capture(controller, host);
+    controller.requestVideoEncryption(false);
+    waitFor(controller, host, [&] { return !controller.status().videoEncrypted && !host.status().videoEncrypted; },
+            "The unlocked desktop may select plain video");
+    QTemporaryDir scratch(QDir::current().filePath("kivovik-lock-files-XXXXXX"));
+    require(scratch.isValid() && QDir(scratch.path()).mkdir("receive"), "Create a private transfer directory");
+    QFile upload(scratch.filePath("before-lock.bin"));
+    const QByteArray content(256 * 1024, 'A');
+    require(upload.open(QIODevice::NewOnly | QIODevice::WriteOnly) && upload.write(content) == content.size(),
+            "Prepare an upload before locking");
+    upload.close();
+    const QDir receive(scratch.filePath("receive"));
+    require(controller.startFiles({FileOperation::upload, receive.absolutePath().toStdWString(), {},
+                                   {upload.fileName().toStdWString()}, 1}), "Start an authorized upload");
+    waitFor(controller, host, [&] { return host.fileProgress().done > 0; }, "Receive part of the upload");
+    locked = true;
+    waitFor(controller, host, [&] {
+        return controller.status().signInDesktop && controller.status().capture == CaptureState::released;
+    }, "Publish the lock state and release input from the previous desktop");
+    waitFor(controller, host, [&] { return !controller.fileProgress().busy() && !host.fileProgress().busy(); },
+            "Cancel the transfer on both sides when locking");
+    require(controller.fileProgress().state == FileState::cancelled && host.fileProgress().state == FileState::cancelled
+            && receive.entryList(QDir::Files | QDir::Hidden).empty(), "Leave no partial file on the login desktop");
+    require(controller.status().videoEncrypted && host.status().videoEncrypted,
+            "Locking switches the sender back to encryption before any login frame");
+    require(!controller.status().directFiles && !host.status().directFiles
+            && controller.status().message.find(L"同步剪贴板") == std::wstring::npos
+            && host.status().message.find(L"传输文件") == std::wstring::npos, "Only report available sign-in features");
+    controller.requestVideoEncryption(false);
+    require(!controller.status().videoSettingsPending, "Never transmit the login screen in plaintext");
+    host.reportSignInError("No console");
+    waitFor(controller, host, [&] { return controller.status().signInError == L"No console"; }, "Report login failure");
+    require(!controller.startFiles({}) && !controller.sendClipboard(controller.status().clipboardSession,
+            {ClipboardFormat::text, "locked"}) && !host.sendClipboard(host.status().clipboardSession,
+            {ClipboardFormat::text, "locked"}), "Suspend file and clipboard traffic on both endpoints");
+    controller.requestVideoSettings({.display = {2026, 1140}, .virtualDisplay = VirtualDisplayMode{}});
+    waitFor(controller, host, [&] {
+        return host.requestedVideoSettings() && host.requestedVideoSettings()->virtualDisplay;
+    }, "Allow a virtual display request on the login desktop");
+    host.resolveVideoSettings(false, "No local console");
+    waitFor(controller, host, [&] { return !controller.status().videoSettingsPending; },
+            "Reject unsupported monitor changes without closing the stream");
+    require(!controller.status().videoSettings.virtualDisplay
+            && controller.status().videoSettingsMessage.find(L"No local console") != std::wstring::npos,
+            "Do not claim a virtual output after Windows rejected the layout");
+    controller.disconnect();
+    waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "End the locked session");
+
+    controller.setDecoderCapabilities(allVideoCodecs);
+    controller.connect({"127.0.0.1", port}, host.deviceId(), {.codec = VideoCodec::hevc, .frameRate = 45});
+    waitFor(controller, host, [&] { return host.needsDesktopFrame() && controller.status().signInDesktop; },
+            "A previously authorized device can reconnect while locked");
+    const auto trace = controller.status().traceId;
+    host.publishVideoCapabilities({.display = {1920, 1080}, .softwareCodecs = allVideoCodecs,
+                                   .canRenderLocalCursor = false, .canSelectVideoEncryption = false,
+                                   .canUseVirtualDisplay = true, .signInOnly = true});
+    waitFor(controller, host, [&] {
+        const auto& caps = controller.status().videoCapabilities;
+        return caps && caps->signInOnly && caps->canSelectFrameRate && controller.status().videoSettingsPending;
+    }, "Use normal video negotiation on the Windows login screen");
+    require(host.requestedVideoSettings() && host.requestedVideoSettings()->frameRate == 45
+            && host.requestedVideoSettings()->codec == VideoCodec::hevc, "Apply codec and frame rate before sign-in");
+    host.resolveVideoSettings(true);
+    waitFor(controller, host, [&] { return controller.status().videoSettings.frameRate == 45; },
+            "Confirm video settings while locked");
+    const VideoSettings privateScreen{.bitrate = 8'000'000, .display = {2026, 1140}, .codec = VideoCodec::av1,
+                                      .frameRate = 72, .virtualDisplay = VirtualDisplayMode{73'500, 10, true, true}};
+    controller.requestVideoSettings(privateScreen);
+    waitFor(controller, host, [&] { return host.requestedVideoSettings().has_value(); },
+            "Change the frame rate without leaving the login screen");
+    host.resolveVideoSettings(true);
+    waitFor(controller, host, [&] { return controller.status().videoSettings == privateScreen; },
+            "Confirm the negotiated codec and privacy output on the login desktop");
+    host.reportSignInError("Waiting");
+    waitFor(controller, host, [&] { return !controller.status().signInError.empty(); }, "Track a new login attempt");
+    locked = false;
+    waitFor(controller, host, [&] {
+        return !controller.status().signInDesktop && controller.status().signInError.empty();
+    }, "Clear sign-in errors after unlocking");
+    host.publishVideoCapabilities({.display = privateScreen.display, .softwareCodecs = allVideoCodecs,
+                                   .canUseVirtualDisplay = true});
+    waitFor(controller, host, [&] {
+        const auto& caps = controller.status().videoCapabilities;
+        return caps && !caps->signInOnly && caps->canUseVirtualDisplay && caps->canSelectVideoEncryption;
+    }, "Refresh physical display capabilities on the same session");
+    require(controller.status().traceId == trace && !host.requestedVideoSettings()
+        && !controller.status().videoSettingsPending && controller.status().videoSettings == privateScreen
+        && host.status().videoSettings == privateScreen, "Retain the existing privacy output and codec across sign-in");
+    locked = true;
+    waitFor(controller, host, [&] { return controller.status().signInDesktop; }, "Lock the same session a second time");
+    host.publishVideoCapabilities({.display = privateScreen.display, .softwareCodecs = allVideoCodecs,
+                                   .canRenderLocalCursor = false, .canSelectVideoEncryption = false,
+                                   .canUseVirtualDisplay = true, .signInOnly = true});
+    waitFor(controller, host, [&] { return controller.status().videoCapabilities->signInOnly; },
+            "Refresh the available modes on every lock");
+    require(!controller.status().videoCapabilities->canSelectVideoEncryption
+            && controller.status().videoSettings == privateScreen && !host.requestedVideoSettings(),
+            "Preserve AV1 and privacy while the login desktop forces encryption");
+    locked = false;
+    waitFor(controller, host, [&] { return !controller.status().signInDesktop; }, "Unlock the same session a second time");
+    host.publishVideoCapabilities({.display = privateScreen.display, .resolutions = {{2048, 1120}},
+                                   .softwareCodecs = allVideoCodecs, .canUseVirtualDisplay = true});
+    waitFor(controller, host, [&] {
+        const auto& caps = *controller.status().videoCapabilities;
+        return !caps.signInOnly && std::ranges::contains(caps.resolutions, DisplayResolution{2048, 1120});
+    }, "Refresh changed display modes on every unlock");
+    require(controller.status().traceId == trace && !controller.status().videoSettingsPending
+            && controller.status().videoSettings == privateScreen, "Refreshing modes must not recreate the virtual screen");
+    require(controller.status().directFiles && host.status().directFiles,
+            "Restore file sharing when the user desktop resumes");
+    require(controller.sendClipboard(controller.status().clipboardSession, {ClipboardFormat::text, "ready"}),
+            "Resume clipboard synchronization");
+    waitFor(controller, host, [&] {
+        const auto item = host.takeClipboard();
+        return item && item->bytes == "ready";
+    }, "Only deliver clipboard data sent after unlock");
+    host.revoke(controller.deviceId());
+    waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; }, "Revoke permission");
+    locked = true;
+    controller.connect({"127.0.0.1", port}, host.deviceId());
+    waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; },
+            "A revoked pairing cannot control the Windows login desktop");
+}
+}

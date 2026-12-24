@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(Kivovik VERSION 0.5.72 LANGUAGES C CXX)
+project(Kivovik VERSION 0.6.0 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_GENERATOR MATCHES "^Ninja")
     message(FATAL_ERROR "Kivovik requires Windows, MSVC and Ninja.")
@@ -103,7 +103,7 @@ target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES src/settings.ixx
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
-target_link_libraries(kivovik_core PRIVATE Qt6::Network VPL kcp advapi32 avrt bcrypt crypt32 d3d11 dnsapi dxgi gdi32 ncrypt ole32 oleaut32 runtimeobject shell32 user32 winmm ws2_32)
+target_link_libraries(kivovik_core PRIVATE Qt6::Network VPL kcp advapi32 avrt bcrypt crypt32 d3d11 dnsapi dxgi gdi32 cfgmgr32 swdevice ncrypt ole32 oleaut32 runtimeobject shell32 user32 winmm ws2_32)
 
 set(KIVOVIK_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/Kivovik.ico")
 configure_file(src/app/version.rc.in Kivovik.rc @ONLY)
@@ -122,6 +122,7 @@ target_link_libraries(Kivovik PRIVATE kivovik_core Qt6::Quick Qt6::QuickControls
 add_subdirectory(src/discovery)
 add_subdirectory(src/transport)
 add_subdirectory(src/input)
+add_subdirectory(src/sign_in)
 add_subdirectory(src/file_transfer)
 add_subdirectory(src/session)
 add_subdirectory(src/audio)
@@ -161,6 +162,7 @@ qt_add_qml_module(Kivovik
         qml/remote/BitrateMenu.qml
         qml/remote/FrameRateMenu.qml
         qml/remote/ResolutionMenu.qml
+        qml/remote/VirtualDisplayDialog.qml
         qml/remote/MenuSectionLabel.qml
         qml/remote/NumericSettingMenu.qml
         qml/remote/QualityMenu.qml

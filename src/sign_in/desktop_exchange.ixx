@@ -1,0 +1,130 @@
+export module kivovik.desktop_exchange;
+
+import std;
+import kivovik.host_ipc;
+import kivovik.input;
+import kivovik.video;
+import kivovik.audio;
+
+export namespace kivovik::host {
+enum class Operation : std::uint32_t { capabilities, capture, output, suspend };
+enum class Signal : std::uint32_t { capture, reply, output, input, applied, audio, count };
+
+// Only fixed-size value types cross processes. GPU objects and encoder
+// references never leave the worker that created them.
+struct Request {
+    Operation operation{};
+    DisplayResolution display{};
+    std::uint32_t bitrate{}, targetBitrate{};
+    int frameRate{}, captureRate{}, minQp{};
+    std::uint32_t codec{}, preference{}, captureBackend{};
+    std::uint32_t chroma{}, nativeHevc{}, roi{}, refresh{}, retryHardware{}, regional{}, localCursor{};
+    VideoRecovery recovery{};
+    double pendingMs{};
+    congestion::RateDecision budget{};
+};
+
+struct Reply {
+    std::uint32_t accepted{}, payloadSize{}, slot{};
+    DisplayResolution size{};
+    std::uint32_t hardware{}, software{}, paired{}, dxgi{}, h264Roi{}, hevcRoi{}, nativeHevc{}, virtualDisplay{};
+    std::uint32_t codec{}, keyFrame{}, streamStart{}, chroma{}, encodeTimeUs{}, localCursor{};
+    int frameRate{};
+    DisplayResolution source{};
+    std::uint32_t lowestTier{}, usedMainReference{}, ltrRecovery{}, hasBudget{};
+    int markedLtrSlot{-1};
+    std::uint64_t ltrToken{};
+    congestion::RateDecision budget{};
+    bool picked{}, hasStats{}, newImage{}, hasTiming{};
+    CapturePickup pickup{};
+    CapturePipelineStats stats{};
+    PipelineFrameTiming timing{};
+    std::array<char, 256> error{};
+};
+
+inline constexpr std::uint32_t maxModes = 128;
+inline constexpr std::uint32_t maxRecord = 4096;
+
+struct DesktopRecord {
+    std::uint32_t size{};
+    std::array<char, maxRecord> data;
+};
+
+// Each queue has exactly one producer and one consumer. Release a slot only
+// after copying it, so a slow reader cannot see a partially overwritten record.
+template<class T, unsigned Count>
+struct Ring {
+    static_assert(std::has_single_bit(Count) && std::is_trivially_copyable_v<T>);
+    std::atomic_uint32_t write{}, read{};
+    std::array<T, Count> slots;
+
+    unsigned pending() const { return write.load() - read.load(); }
+    bool push(const T& value)
+    {
+        const auto i = write.load(std::memory_order_relaxed);
+        if (i - read.load(std::memory_order_acquire) >= Count) return false;
+        slots[i % Count] = value;
+        write.store(i + 1, std::memory_order_release);
+        return true;
+    }
+    bool pop(T& value)
+    {
+        const auto i = read.load(std::memory_order_relaxed);
+        if (i == write.load(std::memory_order_acquire)) return false;
+        value = slots[i % Count];
+        read.store(i + 1, std::memory_order_release);
+        return true;
+    }
+};
+
+struct CursorReport {
+    int width{}, height{}, hotX{}, hotY{};
+    bool systemArrow{};
+    std::array<std::uint32_t, maxCursorDimension * maxCursorDimension> pixels;
+};
+
+struct DesktopData {
+    std::atomic<ProcessId> worker{};
+    ProcessId stream{};
+    std::uint32_t session{};
+    bool user{};
+    std::atomic_bool closing{}, ready{}, presented{};
+    std::atomic_uint64_t tick{};
+    std::atomic_uint32_t requestId{}, responseId{};
+    SessionEncoders encoders{};
+    Request request;
+    Reply reply;
+    std::array<DisplayResolution, maxModes> modes;
+    std::atomic_uint32_t produced{}, consumed{};
+    std::array<std::array<std::byte, maxDesktopFrameBytes>, 2> video;
+    std::atomic_uint32_t inputId{}, appliedId{};
+    InputEvent input{};
+    bool accepted{};
+    std::atomic_bool survey{}, cursorEnabled{}, systemArrow{};
+    std::atomic_uint32_t cursorId{};
+    std::atomic_bool pointerVisible{};
+    std::atomic_int32_t pointerX{}, pointerY{};
+    CursorReport cursor;
+    std::atomic_bool recording{}, audioFailed{};
+    Ring<audio::Frame, 32> audio;
+    Ring<DesktopRecord, 128> toUser, toStream;
+};
+
+static_assert(std::is_trivially_copyable_v<Request> && std::is_trivially_copyable_v<Reply>);
+
+class DesktopExchange {
+public:
+    DesktopExchange(std::wstring_view name, bool create, bool user);
+    ~DesktopExchange();
+    DesktopData& state() const { return *static_cast<DesktopData*>(region_.data()); }
+    void* event(Signal signal) const;
+    void signal(Signal signal) const;
+    bool wait(Signal signal, unsigned timeoutMs) const;
+    void close();
+    static std::shared_ptr<DesktopExchange> join(std::wstring_view name, bool user);
+private:
+    SharedRegion region_;
+    struct Events;
+    std::unique_ptr<Events> events_;
+};
+}
