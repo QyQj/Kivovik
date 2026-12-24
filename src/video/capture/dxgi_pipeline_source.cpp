@@ -71,13 +71,13 @@ public:
             const auto start = Clock::now();
             if (releaseFence_) gpu_.wait(releaseFence_);
             const auto ready = Clock::now();
+            frameHeld_ = false;
             winrt::check_hresult(duplication_->ReleaseFrame());
             interval_.releaseWait += ready - start;
             releasedAt_ = Clock::now();
             interval_.release += releasedAt_ - ready;
             releaseFence_ = 0;
             borrowed_ = false;
-            frameHeld_ = false;
         }
         DXGI_OUTDUPL_FRAME_INFO info{};
         winrt::com_ptr<IDXGIResource> resource;
@@ -154,6 +154,13 @@ public:
         copyFrom = std::exchange(source.texture, desktop_);
         timing.input = native ? DxgiInput::unsupported : DxgiInput::copy;
         return createBgraView(gpu_, *desktop_.get());
+    }
+
+    void excludeCursor()
+    {
+        includeCursor_ = false;
+        pointerVisible_ = false;
+        pointer_ = {};
     }
 
     void releaseAfter(std::uint64_t fence) { releaseFence_ = fence; }

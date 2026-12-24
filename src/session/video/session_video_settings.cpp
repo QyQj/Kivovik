@@ -27,7 +27,7 @@ constexpr auto extendedPairedCodecs = codecBit(VideoCodec::hevc) | codecBit(Vide
 
 bool needsChromaConfirmation(const VideoSettings& current, const VideoSettings& requested)
 {
-    return current.chroma444 != requested.chroma444 || current.nativeHevc444 != requested.nativeHevc444
+    return current.chroma444 != requested.chroma444 || current.native444 != requested.native444
         || (requested.chroma444 && current.codec != requested.codec);
 }
 
@@ -56,10 +56,14 @@ std::optional<VideoSettings> readVideoSettings(const QJsonObject& message)
     const auto localCursor = message.value("localCursor");
     const auto roi = message.value("roiEnabled");
     const auto chroma444 = message.value("chroma444");
-    const auto native = message.value("nativeHevc444");
+    const auto nativeHevc = message.value("nativeHevc444");
+    const auto nativeAv1 = message.value("nativeAv1High");
+    if ((!nativeHevc.isUndefined() && !nativeHevc.isBool()) || (!nativeAv1.isUndefined() && !nativeAv1.isBool())
+        || (nativeHevc.toBool() && codec != std::to_underlying(VideoCodec::hevc))
+        || (nativeAv1.toBool() && codec != std::to_underlying(VideoCodec::av1))) return {};
     const int capture = message.contains("capture") ? message.value("capture").toInt(-1) : std::to_underlying(CaptureBackend::wgc);
     if (display && roi.isBool() && (!message.contains("localCursor") || localCursor.isBool())
-        && (chroma444.isUndefined() || chroma444.isBool()) && (native.isUndefined() || native.isBool())
+        && (chroma444.isUndefined() || chroma444.isBool())
         && bitrate >= minVideoBitrate && bitrate <= maxVideoBitrate
         && codec >= 0 && codec <= std::to_underlying(VideoCodec::av1)
         && mode >= 0 && mode <= std::to_underlying(EncoderPreference::software)
@@ -67,7 +71,7 @@ std::optional<VideoSettings> readVideoSettings(const QJsonObject& message)
         VideoSettings settings{static_cast<std::uint32_t>(bitrate), *display,
                                      static_cast<VideoCodec>(codec), static_cast<EncoderPreference>(mode),
                                      localCursor.toBool(), frameRate, chroma444.toBool(),
-                                     static_cast<CaptureBackend>(capture), roi.toBool(), native.toBool()};
+                                     static_cast<CaptureBackend>(capture), roi.toBool(), nativeHevc.toBool() || nativeAv1.toBool()};
         if (message.contains("virtualDisplay")) {
             const auto value = message.value("virtualDisplay").toObject();
             if (!value.value("hdr").isBool() || !value.value("privacy").isBool()) return {};
@@ -87,7 +91,8 @@ QJsonObject videoSettingsJson(const VideoSettings& settings)
             {"mode", std::to_underlying(settings.preference)}, {"frameRate", settings.frameRate},
             {"localCursor", settings.localCursor}, {"chroma444", settings.chroma444},
             {"capture", std::to_underlying(settings.capture)},
-            {"roiEnabled", settings.roiEnabled}, {"nativeHevc444", settings.nativeHevc444}};
+            {"roiEnabled", settings.roiEnabled}, {"nativeHevc444", settings.native444 && settings.codec == VideoCodec::hevc},
+            {"nativeAv1High", settings.native444 && settings.codec == VideoCodec::av1}};
     if (settings.virtualDisplay) {
         const auto mode = *settings.virtualDisplay;
         result.insert("virtualDisplay", QJsonObject{{"refreshMilliHz", mode.refreshMilliHz},
@@ -149,13 +154,14 @@ void session_detail::Context::finishVideoSettings(bool applied, std::wstring rea
     if (!applied && !reason.empty()) view.videoSettingsMessage += L" " + std::move(reason);
 }
 
-bool session_detail::Context::retryPairedHevc()
+bool session_detail::Context::retryPaired444()
 {
-    if (!requestedVideo || !requestedVideo->nativeHevc444 || !view.videoCapabilities
-        || !(view.videoCapabilities->paired444Codecs & codecBit(VideoCodec::hevc))) return false;
-    view.videoCapabilities->nativeHevc444 = false;
+    if (!requestedVideo || !requestedVideo->native444 || !view.videoCapabilities) return false;
+    const auto bit = codecBit(requestedVideo->codec);
+    if (!(view.videoCapabilities->paired444Codecs & bit)) return false;
+    view.videoCapabilities->native444Codecs &= ~bit;
     hostUsingUnconfirmedNative = chromaConfirmationDeadline != Clock::time_point{};
-    requestedVideo->nativeHevc444 = false;
+    requestedVideo->native444 = false;
     chromaPresentation.reset();
     chromaConfirmationDeadline = {};
     auto retry = videoSettingsJson(*requestedVideo);
@@ -169,7 +175,7 @@ void session_detail::Context::completeChromaSwitch()
     if (!chromaPresentation || chromaConfirmationDeadline == Clock::time_point{}) return;
     const bool applied = chromaPresentation->empty();
     if (!applied) {
-        if (retryPairedHevc()) return;
+        if (retryPaired444()) return;
         auto rollback = videoSettingsJson(view.videoSettings);
         rollback.insert("type", "videoSettings");
         sendControl(std::move(rollback));
@@ -256,7 +262,9 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
             ? peerDecoder444 & (codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc)) : 0u;
         if (message.value("decodeRegionalAv1").toBool())
             peerRegional444Codecs |= peerDecoder444 & codecBit(VideoCodec::av1);
-        peerNativeHevc444 = message.value("decodeHevc444Hardware").toBool() && (peerDecoderFormats & codecBit(VideoCodec::hevc));
+        peerNative444Codecs = peerDecoderFormats
+            & ((message.value("decodeHevc444Hardware").toBool() ? codecBit(VideoCodec::hevc) : 0u)
+                | (message.value("decodeAv1High").toBool() ? codecBit(VideoCodec::av1) : 0u));
         const auto preferences = message.contains("preferencesHevcRoi") ? "preferencesHevcRoi"
             : message.contains("preferences444") ? "preferences444" : "preferences";
         if (message.contains(preferences)) {
@@ -299,10 +307,11 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
                                 chroma & hardware & hardwareDecoders.paired444Codecs,
                                 message.value("dxgi").toBool(),
                                 message.value("amfRoi").toBool(), hardwareDecoders.codecs,
-                                message.value("hevc444Hardware").toBool() && hardwareDecoders.nativeHevc444
-                                    && (hardware & codecBit(VideoCodec::hevc)),
+                                hardwareDecoders.native444Codecs & hardware
+                                    & ((message.value("hevc444Hardware").toBool() ? codecBit(VideoCodec::hevc) : 0u)
+                                        | (message.value("av1High").toBool() ? codecBit(VideoCodec::av1) : 0u)),
                                 message.value("amfHevcRoi").toBool(), message.value("virtualDisplay").toBool(),
-                                message.value("signInOnly").toBool()};
+                                message.value("signInOnly").toBool(), message.value("wgc").toBool(true)};
         for (const auto& value : modes) {
             const auto mode = readResolution(value);
             if (!mode || *mode == DisplayResolution{}) return false;
@@ -348,10 +357,10 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
         const bool applied = message.value("applied").toBool();
         // Cursor packets follow the host's TLS result, not the later presentation confirmation.
         if (applied) peerLocalCursor = requestedVideo->localCursor;
-        if (!applied && retryPairedHevc()) return true;
+        if (!applied && retryPaired444()) return true;
         if (!applied && hostUsingUnconfirmedNative) {
             // The host is still sending the native stream that the controller could not display.
-            chromaPresentation = L"HEVC 双子帧切换失败。";
+            chromaPresentation = L"4:4:4 双子帧切换失败。";
             chromaConfirmationDeadline = Clock::now();
             completeChromaSwitch();
         } else if (applied && needsChromaConfirmation(view.videoSettings, *requestedVideo)) {
@@ -432,7 +441,8 @@ void session_detail::Context::startDesktop()
     start.insert("keepDesktopInput", true);
     start.insert("decodeRegional444", true);
     start.insert("decodeRegionalAv1", bool(hardwareDecoders.paired444Codecs & codecBit(VideoCodec::av1)));
-    start.insert("decodeHevc444Hardware", hardwareDecoders.nativeHevc444);
+    start.insert("decodeHevc444Hardware", bool(hardwareDecoders.native444Codecs & codecBit(VideoCodec::hevc)));
+    start.insert("decodeAv1High", bool(hardwareDecoders.native444Codecs & codecBit(VideoCodec::av1)));
     // Older hosts reject HEVC ROI and non-AVC 4:4:4. Let them ignore these preferences until the offer.
     if (initialVideo) {
         const auto field = initialVideo->roiEnabled && initialVideo->codec == VideoCodec::hevc
@@ -454,7 +464,7 @@ void Session::setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapab
     impl->decoderFormats = (formats & allVideoCodecs) | codecBit(VideoCodec::h264);
     hardware.codecs &= impl->decoderFormats;
     hardware.paired444Codecs &= impl->decoderFormats;
-    hardware.nativeHevc444 = hardware.nativeHevc444 && (impl->decoderFormats & codecBit(VideoCodec::hevc));
+    hardware.native444Codecs &= impl->decoderFormats & native444Formats;
     impl->displayDecoders = hardware;
     if (impl->view.state != SessionState::controlling) return;
     if (!impl->desktopStarted) {
@@ -464,7 +474,7 @@ void Session::setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapab
     // A recreated scene graph can lose support mid-stream. Downgrade within the existing offer.
     auto& caps = impl->view.videoCapabilities;
     if (!caps) return;
-    caps->nativeHevc444 &= hardware.nativeHevc444;
+    caps->native444Codecs &= hardware.native444Codecs;
     caps->paired444Codecs &= hardware.paired444Codecs;
     caps->hardwareDecoders = hardware.codecs;
     if (impl->view.videoSettingsPending) {
@@ -495,8 +505,7 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
     capabilities.signInOnly &= impl->peerDesktopUpdates;
     capabilities.hardwareCodecs &= impl->peerDecoderFormats;
     capabilities.paired444Codecs &= impl->peerDecoder444 & capabilities.hardwareCodecs;
-    capabilities.nativeHevc444 = capabilities.nativeHevc444 && impl->peerNativeHevc444
-        && (capabilities.hardwareCodecs & codecBit(VideoCodec::hevc));
+    capabilities.native444Codecs &= impl->peerNative444Codecs & capabilities.hardwareCodecs;
     capabilities.softwareCodecs &= impl->peerDecoderFormats;
     if (capabilities.resolutions.size() > maxDisplayResolutions)
         capabilities.resolutions.resize(maxDisplayResolutions);
@@ -510,13 +519,20 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
                        {"renderLocalCursor", capabilities.canRenderLocalCursor}, {"plainVideo", capabilities.canSelectVideoEncryption},
                        {"chroma444", bool(capabilities.paired444Codecs & codecBit(VideoCodec::h264))},
                        {"paired444", static_cast<int>(capabilities.paired444Codecs & extendedPairedCodecs)},
-                       {"hevc444Hardware", capabilities.nativeHevc444},
-                       {"dxgi", capabilities.canUseDxgi}, {"virtualDisplay", capabilities.canUseVirtualDisplay},
+                       {"hevc444Hardware", bool(capabilities.native444Codecs & codecBit(VideoCodec::hevc))},
+                       {"av1High", bool(capabilities.native444Codecs & codecBit(VideoCodec::av1))},
+                       {"dxgi", capabilities.canUseDxgi}, {"wgc", capabilities.canUseWgc},
+                       {"virtualDisplay", capabilities.canUseVirtualDisplay},
                        {"amfRoi", capabilities.supportsAmfRoi(VideoCodec::h264)},
                        {"amfHevcRoi", capabilities.supportsAmfRoi(VideoCodec::hevc)}};
     // A device switch can change capture modes or the available GPU. A manual request which is
     // already in flight still owns its result. Never overwrite it with the original preference.
-    const bool restorePreference = resumed && impl->view.videoCapabilities->signInOnly && !capabilities.signInOnly;
+    if (resumed && impl->requestedVideo && !supportedVideoSettings(capabilities, *impl->requestedVideo))
+        resolveVideoSettings(false, "Windows 桌面已切换。");
+    const bool trayArrived = resumed && impl->initialVideo && impl->initialVideo->capture == CaptureBackend::wgc
+        && !impl->view.videoCapabilities->canUseWgc && capabilities.canUseWgc;
+    const bool restorePreference = resumed && !capabilities.signInOnly
+        && (impl->view.videoCapabilities->signInOnly || trayArrived);
     if (impl->initialVideo && !impl->requestedVideo
         && (!resumed || restorePreference || !supportedVideoSettings(capabilities, impl->view.videoSettings))) {
         if (impl->automaticCodecDecoders) {
@@ -573,13 +589,13 @@ std::optional<VideoSettings> Session::requestedVideoSettings() const
 }
 
 
-void Session::confirmVideoChroma(VideoCodec codec, bool chroma444, bool nativeHevc444, std::wstring error)
+void Session::confirmVideoChroma(VideoCodec codec, bool chroma444, bool native444, std::wstring error)
 {
     auto& session = *impl;
     if (session.view.state != SessionState::controlling || !session.requestedVideo
         || !needsChromaConfirmation(session.view.videoSettings, *session.requestedVideo)
         || session.requestedVideo->codec != codec || session.requestedVideo->chroma444 != chroma444
-        || session.requestedVideo->nativeHevc444 != nativeHevc444) return;
+        || session.requestedVideo->native444 != native444) return;
     session.chromaPresentation = std::move(error);
     session.completeChromaSwitch();
 }

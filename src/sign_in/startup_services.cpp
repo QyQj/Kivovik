@@ -29,6 +29,8 @@ std::wstring sidString(PSID sid)
     return raw;
 }
 
+}
+
 std::wstring currentOwner()
 {
     HANDLE token{};
@@ -40,6 +42,7 @@ std::wstring currentOwner()
     return sidString(reinterpret_cast<TOKEN_USER*>(user)->User.Sid);
 }
 
+namespace {
 Service install(SC_HANDLE manager, const std::wstring& directory, bool boot)
 {
     const auto name = boot ? host::serviceName : host::brokerName;
@@ -88,6 +91,8 @@ void installProfile(PSID sid, const std::wstring& owner, bool local)
 {
     // Machine DPAPI requires a separate protected ACL. Only the dedicated listener may read it.
     std::wstring acl = L"D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
+    // Only flags and the original settings path are visible to the owner. Do not inherit into identity or peers.
+    acl += std::format(L"(A;;0x0001;;;{})", owner);
     if (sid) acl += std::format(L"(A;CI;KR;;;{})", sidString(sid));
     PSECURITY_DESCRIPTOR security{};
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &security, nullptr))
@@ -183,6 +188,7 @@ void configureHost(bool enable, bool loopback)
 bool startHost()
 {
     if (!sign_in::bootOwner() || !sign_in::bootEnabled()) return false;
+    if (host::serviceProcess()) return true;
     const Service manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT), CloseServiceHandle);
     if (!manager) return false;
     const Service service(OpenServiceW(manager.get(), host::serviceName, SERVICE_START), CloseServiceHandle);

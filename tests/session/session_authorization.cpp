@@ -125,7 +125,7 @@ void checkChromaSession()
 {
     Session controller(L"chroma-controller");
     Session host(L"chroma-host", {}, AuthorizationPolicy::explicitApproval);
-    controller.setDecoderCapabilities(allVideoCodecs, {.paired444Codecs = allVideoCodecs, .nativeHevc444 = true});
+    controller.setDecoderCapabilities(allVideoCodecs, {.paired444Codecs = allVideoCodecs, .native444Codecs = native444Formats});
     const auto port = freePort();
     require(host.setListening(true, port, ListenScope::loopback), "Start an AVC444v2 test host");
     host.setAudioSharing(false);
@@ -134,7 +134,7 @@ void checkChromaSession()
     VideoCapabilities capabilities{{514, 290}};
     capabilities.hardwareCodecs = allVideoCodecs;
     capabilities.paired444Codecs = allVideoCodecs;
-    capabilities.nativeHevc444 = true;
+    capabilities.native444Codecs = native444Formats;
     capabilities.canUseDxgi = true;
     capabilities.canUseH264Roi = true;
     capabilities.canUseHevcRoi = true;
@@ -142,9 +142,9 @@ void checkChromaSession()
     host.publishVideoCapabilities(capabilities);
     waitFor(controller, host, [&] {
         const auto caps = controller.status().videoCapabilities;
-        return caps && caps->paired444Codecs == allVideoCodecs && caps->nativeHevc444 && caps->canUseDxgi
+        return caps && caps->paired444Codecs == allVideoCodecs && caps->native444Codecs == native444Formats && caps->canUseDxgi
             && caps->canUseH264Roi && caps->canUseHevcRoi;
-    }, "Advertise paired 4:4:4 and native HEVC independently");
+    }, "Advertise paired 4:4:4 and both native codecs independently");
     const auto receive = [&] {
         std::optional<EncodedVideoFrame> frame;
         waitFor(controller, host, [&] { frame = controller.takeDesktopFrame(); return frame.has_value(); },
@@ -157,7 +157,14 @@ void checkChromaSession()
         host.resolveVideoSettings(true);
     };
 
-    const auto original = controller.status().videoSettings;
+    require(host.requestedVideoSettings() && host.requestedVideoSettings()->capture == CaptureBackend::dxgi,
+            "Negotiate DXGI first when both capture backends are available");
+    host.resolveVideoSettings(true);
+    waitFor(controller, host, [&] { return !controller.status().videoSettingsPending; }, "Settle startup capture");
+    auto original = controller.status().videoSettings;
+    original.capture = CaptureBackend::wgc;
+    request(original);
+    waitFor(controller, host, [&] { return controller.status().videoSettings == original; }, "Initialize WGC explicitly");
     auto roi = original;
     roi.preference = EncoderPreference::hardware;
     roi.roiEnabled = true;
@@ -254,26 +261,22 @@ void checkChromaSession()
     for (auto codec : {VideoCodec::hevc, VideoCodec::av1}) {
         const auto previous = settings.codec;
         settings.codec = codec;
-        if (codec == VideoCodec::hevc) {
-            settings.nativeHevc444 = true;
-            request(settings);
-            auto native = SoftwareVideoEncoder(256, 144, settings).encode(std::vector<std::uint32_t>(256 * 144, 0xff3070d0));
-            require(native && native->keyFrame && native->nativeHevc444, "Prepare a native HEVC 4:4:4 key frame");
-            native->streamStart = true;
-            native->encoder = VideoEncoder::hardware;
-            host.sendDesktopFrame(*native);
-            const auto single = receive();
-            require(single.codec == codec && single.chroma444 && single.nativeHevc444 && single.bytes == native->bytes
-                    && !single.chromaSubframes(), "Preserve native HEVC as one access unit");
-            controller.confirmVideoChroma(codec, true, true, L"Hardware failed");
-            settings.nativeHevc444 = false;
-            waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; },
-                    "Retry paired HEVC on native presentation failure");
-            host.resolveVideoSettings(true);
-            controller.confirmVideoChroma(codec, true, true);
-        } else {
-            request(settings);
-        }
+        settings.native444 = true;
+        request(settings);
+        auto native = SoftwareVideoEncoder(256, 144, settings).encode(std::vector<std::uint32_t>(256 * 144, 0xff3070d0));
+        require(native && native->keyFrame && native->native444, "Prepare a native 4:4:4 key frame");
+        native->streamStart = true;
+        native->encoder = VideoEncoder::hardware;
+        host.sendDesktopFrame(*native);
+        const auto single = receive();
+        require(single.codec == codec && single.chroma444 && single.native444 && single.bytes == native->bytes
+                && !single.chromaSubframes(), "Preserve native 4:4:4 as one access unit");
+        controller.confirmVideoChroma(codec, true, true, L"Hardware failed");
+        settings.native444 = false;
+        waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; },
+                "Retry paired 4:4:4 on native presentation failure");
+        host.resolveVideoSettings(true);
+        controller.confirmVideoChroma(codec, true, true);
         pair.codec = codec;
         host.sendDesktopFrame(pair);
         const auto decodedPair = receive();
@@ -283,6 +286,9 @@ void checkChromaSession()
         require(controller.status().videoSettingsPending, "A stale presentation cannot confirm the new codec");
         controller.confirmVideoChroma(codec, true);
         waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Confirm paired 4:4:4");
+        const auto remaining = codec == VideoCodec::hevc ? codecBit(VideoCodec::av1) : 0u;
+        require(controller.status().videoCapabilities->native444Codecs == remaining,
+                "A failed native presentation disables only its codec");
         checkUpdates(codec);
     }
     request(original);
@@ -291,80 +297,83 @@ void checkChromaSession()
     controller.confirmVideoChroma(original.codec, false);
     waitFor(controller, host, [&] { return controller.status().videoSettings == original; }, "Confirm the return to 4:2:0");
 
-    settings.codec = VideoCodec::hevc;
-    const auto reconnect = [&](bool nativeEncoder, bool nativeDecoder) {
-        controller.disconnect();
-        waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "End the prior session");
-        controller.setDecoderCapabilities(allVideoCodecs, {.nativeHevc444 = !nativeDecoder});
-        controller.awaitDisplayDevice();
-        controller.connect({"127.0.0.1", port}, host.deviceId(), settings, false);
-        waitFor(controller, host, [&] { return controller.status().state == SessionState::controlling; },
-                "Establish control before the display adapter is known");
-        require(!host.needsInitialCapabilities(), "Do not negotiate the old display adapter");
-        controller.setDecoderCapabilities(allVideoCodecs,
-            {.paired444Codecs = codecBit(VideoCodec::hevc), .nativeHevc444 = nativeDecoder});
-        waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Reconnect with saved HEVC 4:4:4");
-        capabilities.nativeHevc444 = nativeEncoder;
-        host.publishVideoCapabilities(capabilities);
-        waitFor(controller, host, [&] { return controller.status().videoCapabilities.has_value(); }, "Negotiate HEVC support");
-        const auto& caps = *controller.status().videoCapabilities;
-        require(caps.nativeHevc444 == (nativeEncoder && nativeDecoder)
-                && caps.paired444Codecs == codecBit(VideoCodec::hevc), "Intersect the two chroma paths separately");
-        auto expected = settings;
-        expected.nativeHevc444 = nativeEncoder && nativeDecoder;
-        require(host.requestedVideoSettings() == expected, "Select native HEVC only for two capable endpoints");
-        return expected;
-    };
-    for (const auto& [encode, decode] : {std::pair{true, false}, {false, true}, {true, true}}) {
-        const auto expected = reconnect(encode, decode);
-        host.resolveVideoSettings(true);
-        if (expected.nativeHevc444)
-            controller.setDecoderCapabilities(allVideoCodecs, {.paired444Codecs = codecBit(VideoCodec::hevc)});
-        controller.confirmVideoChroma(settings.codec, true, expected.nativeHevc444);
-        waitFor(controller, host, [&] { return controller.status().videoSettings == expected; }, "Confirm the startup path");
-        if (expected.nativeHevc444) {
-            waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; },
-                    "Switch to paired HEVC when a replacement display loses native decoding");
+    for (auto codec : {VideoCodec::hevc, VideoCodec::av1}) {
+        const auto bit = codecBit(codec);
+        settings.codec = codec;
+        const auto reconnect = [&](bool nativeEncoder, bool nativeDecoder) {
+            controller.disconnect();
+            waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "End the prior session");
+            controller.setDecoderCapabilities(allVideoCodecs, {.native444Codecs = nativeDecoder ? 0u : bit});
+            controller.awaitDisplayDevice();
+            controller.connect({"127.0.0.1", port}, host.deviceId(), settings, false);
+            waitFor(controller, host, [&] { return controller.status().state == SessionState::controlling; },
+                    "Establish control before the display adapter is known");
+            require(!host.needsInitialCapabilities(), "Do not negotiate the old display adapter");
+            controller.setDecoderCapabilities(allVideoCodecs,
+                {.paired444Codecs = bit, .native444Codecs = nativeDecoder ? bit : 0u});
+            waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Reconnect with a saved 4:4:4 preference");
+            capabilities.native444Codecs = nativeEncoder ? bit : 0u;
+            host.publishVideoCapabilities(capabilities);
+            waitFor(controller, host, [&] { return controller.status().videoCapabilities.has_value(); }, "Negotiate codec support");
+            const auto& caps = *controller.status().videoCapabilities;
+            require(caps.native444Codecs == (nativeEncoder && nativeDecoder ? bit : 0u)
+                    && caps.paired444Codecs == bit, "Intersect the two chroma paths separately");
+            auto expected = settings;
+            expected.native444 = nativeEncoder && nativeDecoder;
+            require(host.requestedVideoSettings() == expected, "Select native 4:4:4 only for two capable endpoints");
+            return expected;
+        };
+        for (const auto& [encode, decode] : {std::pair{false, false}, {true, false}, {false, true}, {true, true}}) {
+            const auto expected = reconnect(encode, decode);
             host.resolveVideoSettings(true);
-            controller.confirmVideoChroma(settings.codec, true);
-            waitFor(controller, host, [&] { return controller.status().videoSettings == settings; },
-                    "Present HEVC on the replacement display");
+            if (expected.native444)
+                controller.setDecoderCapabilities(allVideoCodecs, {.paired444Codecs = bit});
+            controller.confirmVideoChroma(settings.codec, true, expected.native444);
+            waitFor(controller, host, [&] { return controller.status().videoSettings == expected; }, "Confirm the startup path");
+            if (expected.native444) {
+                waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; },
+                        "Switch to paired pictures when a replacement display loses native decoding");
+                host.resolveVideoSettings(true);
+                controller.confirmVideoChroma(settings.codec, true);
+                waitFor(controller, host, [&] { return controller.status().videoSettings == settings; },
+                        "Present the stream on the replacement display");
 
-            auto privateScreen = settings;
-            privateScreen.display = {2560, 1440};
-            privateScreen.virtualDisplay = VirtualDisplayMode{120000, 10, true, true};
-            request(privateScreen);
-            waitFor(controller, host, [&] { return controller.status().videoSettings == privateScreen; },
-                    "Enable privacy on the paired HEVC stream");
-            controller.setDecoderCapabilities(allVideoCodecs, {});
-            waitFor(controller, host, [&] { return host.requestedVideoSettings().has_value(); },
-                    "Renegotiate after losing 4:4:4 decoding");
-            const auto fallback = *host.requestedVideoSettings();
-            require(!fallback.chroma444 && fallback.display == privateScreen.display
-                    && fallback.virtualDisplay == privateScreen.virtualDisplay,
-                    "Decoder changes must not turn off privacy or change the virtual display");
-            host.resolveVideoSettings(true);
-            controller.confirmVideoChroma(fallback.codec, false);
-            waitFor(controller, host, [&] { return controller.status().videoSettings == fallback; },
-                    "Present the new format on the same private screen");
+                auto privateScreen = settings;
+                privateScreen.display = {2560, 1440};
+                privateScreen.virtualDisplay = VirtualDisplayMode{120000, 10, true, true};
+                request(privateScreen);
+                waitFor(controller, host, [&] { return controller.status().videoSettings == privateScreen; },
+                        "Enable privacy on the paired stream");
+                controller.setDecoderCapabilities(allVideoCodecs, {});
+                waitFor(controller, host, [&] { return host.requestedVideoSettings().has_value(); },
+                        "Renegotiate after losing 4:4:4 decoding");
+                const auto fallback = *host.requestedVideoSettings();
+                require(!fallback.chroma444 && fallback.display == privateScreen.display
+                        && fallback.virtualDisplay == privateScreen.virtualDisplay,
+                        "Decoder changes must not turn off privacy or change the virtual display");
+                host.resolveVideoSettings(true);
+                controller.confirmVideoChroma(fallback.codec, false);
+                waitFor(controller, host, [&] { return controller.status().videoSettings == fallback; },
+                        "Present the new format on the same private screen");
+            }
         }
-    }
-    reconnect(true, true);
-    host.resolveVideoSettings(false, "Cannot encode the requested size");
-    waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; }, "Retry after native encoder rejection");
-    host.resolveVideoSettings(true);
-    controller.confirmVideoChroma(settings.codec, true);
-    waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Confirm the paired retry");
+        reconnect(true, true);
+        host.resolveVideoSettings(false, "Cannot encode the requested size");
+        waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; }, "Retry after native encoder rejection");
+        host.resolveVideoSettings(true);
+        controller.confirmVideoChroma(settings.codec, true);
+        waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Confirm the paired retry");
 
-    reconnect(true, true);
-    host.resolveVideoSettings(true);
-    controller.confirmVideoChroma(settings.codec, true, true, L"Cannot present the native frame");
-    waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; }, "Offer a paired retry");
-    host.resolveVideoSettings(false);
-    waitFor(controller, host, [&] { return host.requestedVideoSettings() == original; }, "Restore the pre-switch stream");
-    host.resolveVideoSettings(true);
-    waitFor(controller, host, [&] { return !controller.status().videoSettingsPending; }, "Finish the failed switch");
-    require(controller.status().videoSettings == original && !controller.status().videoSettingsMessage.empty(),
-            "Keep both sides on the original format when neither 4:4:4 path works");
+        reconnect(true, true);
+        host.resolveVideoSettings(true);
+        controller.confirmVideoChroma(settings.codec, true, true, L"Cannot present the native frame");
+        waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; }, "Offer a paired retry");
+        host.resolveVideoSettings(false);
+        waitFor(controller, host, [&] { return host.requestedVideoSettings() == original; }, "Restore the pre-switch stream");
+        host.resolveVideoSettings(true);
+        waitFor(controller, host, [&] { return !controller.status().videoSettingsPending; }, "Finish the failed switch");
+        require(controller.status().videoSettings == original && !controller.status().videoSettingsMessage.empty(),
+                "Keep both sides on the original format when neither 4:4:4 path works");
+    }
 }
 }

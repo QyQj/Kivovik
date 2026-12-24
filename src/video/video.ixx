@@ -36,6 +36,8 @@ constexpr std::uint32_t codecBit(VideoCodec codec)
 
 inline constexpr std::uint32_t allVideoCodecs = codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc) | codecBit(VideoCodec::av1);
 
+inline constexpr auto native444Formats = codecBit(VideoCodec::hevc) | codecBit(VideoCodec::av1);
+
 struct DisplayResolution {
     int width = 0;
     int height = 0;
@@ -52,6 +54,16 @@ struct VirtualDisplayMode {
     bool operator==(const VirtualDisplayMode&) const = default;
 };
 
+namespace display {
+void saveLayout(std::span<std::byte> snapshot);
+void activateOutput(std::span<const std::byte> snapshot, const std::wstring& instance,
+                    DisplayResolution size, VirtualDisplayMode mode);
+bool outputActive(std::span<const std::byte> snapshot, const std::wstring& instance,
+                  DisplayResolution size, VirtualDisplayMode mode);
+void restoreLayout(std::span<const std::byte> snapshot);
+bool verifyLayout(std::span<const std::byte> snapshot);
+}
+
 struct VideoCapabilities {
     DisplayResolution display;
     std::vector<DisplayResolution> resolutions;
@@ -65,10 +77,18 @@ struct VideoCapabilities {
     bool canUseDxgi = false;
     bool canUseH264Roi = false;
     std::uint32_t hardwareDecoders = 0;
-    bool nativeHevc444 = false;
+    std::uint32_t native444Codecs = 0;
     bool canUseHevcRoi = false;
     bool canUseVirtualDisplay = false;
     bool signInOnly = false;
+    bool canUseWgc = true;
+
+    constexpr CaptureBackend selectCapture(CaptureBackend requested) const
+    {
+        // With no GPU source the WGC wire value carries the software GDI path.
+        if (!canUseDxgi) return CaptureBackend::wgc;
+        return canUseWgc ? requested : CaptureBackend::dxgi;
+    }
 
     constexpr bool supportsAmfRoi(VideoCodec codec) const
     {
@@ -78,7 +98,7 @@ struct VideoCapabilities {
 
     constexpr std::uint32_t chroma444Codecs() const
     {
-        return paired444Codecs | (nativeHevc444 ? codecBit(VideoCodec::hevc) : 0u);
+        return paired444Codecs | native444Codecs;
     }
 
     bool operator==(const VideoCapabilities&) const = default;
@@ -93,16 +113,16 @@ struct VideoSettings {
     int frameRate = defaultDesktopFrameRate;
     bool chroma444 = false;
 
-    CaptureBackend capture = CaptureBackend::wgc;
+    CaptureBackend capture = CaptureBackend::dxgi;
     bool roiEnabled = false;
 
-    bool nativeHevc444 = false;
+    bool native444 = false;
 
     std::optional<VirtualDisplayMode> virtualDisplay;
 
     constexpr void selectChromaPath(const VideoCapabilities& caps)
     {
-        nativeHevc444 = chroma444 && codec == VideoCodec::hevc && caps.nativeHevc444;
+        native444 = chroma444 && (caps.native444Codecs & codecBit(codec));
     }
     bool operator==(const VideoSettings&) const = default;
 };
@@ -110,7 +130,7 @@ struct VideoSettings {
 constexpr bool encoderFormatChanged(VideoSettings current, VideoSettings next)
 {
     return current.frameRate != next.frameRate || current.codec != next.codec || current.chroma444 != next.chroma444
-        || current.nativeHevc444 != next.nativeHevc444;
+        || current.native444 != next.native444;
 }
 
 constexpr bool encoderParametersChanged(VideoSettings current, VideoSettings next)
@@ -151,12 +171,12 @@ constexpr bool validVideoSettings(VideoSettings settings, unsigned minimumBitrat
         && (!settings.roiEnabled || ((settings.codec == VideoCodec::h264 || settings.codec == VideoCodec::hevc)
             && settings.preference == EncoderPreference::hardware && !settings.chroma444))
         && (!settings.chroma444 || settings.preference == EncoderPreference::hardware)
-        && (!settings.nativeHevc444 || (settings.chroma444 && settings.codec == VideoCodec::hevc));
+        && (!settings.native444 || (settings.chroma444 && (native444Formats & codecBit(settings.codec))));
 }
 
 inline bool supportedVideoSettings(const VideoCapabilities& capabilities, VideoSettings settings)
 {
-    if (!validVideoSettings(settings) || (settings.capture == CaptureBackend::dxgi && !capabilities.canUseDxgi)
+    if (!validVideoSettings(settings) || settings.capture != capabilities.selectCapture(settings.capture)
         || (settings.roiEnabled && !capabilities.supportsAmfRoi(settings.codec))
         || (!capabilities.canSelectFrameRate && settings.frameRate != defaultDesktopFrameRate)
         || (!capabilities.canRenderLocalCursor && settings.localCursor)) return false;
@@ -171,7 +191,7 @@ inline bool supportedVideoSettings(const VideoCapabilities& capabilities, VideoS
                 && std::ranges::find(capabilities.resolutions, settings.display) == capabilities.resolutions.end())))
         return false;
     const auto bit = codecBit(settings.codec);
-    if (settings.chroma444 && !(settings.nativeHevc444 ? capabilities.nativeHevc444 : (capabilities.paired444Codecs & bit)))
+    if (settings.chroma444 && !((settings.native444 ? capabilities.native444Codecs : capabilities.paired444Codecs) & bit))
         return false;
     return (settings.preference != EncoderPreference::software && (capabilities.hardwareCodecs & bit))
         || (settings.preference != EncoderPreference::hardware && (capabilities.softwareCodecs & bit));
@@ -191,7 +211,7 @@ inline VideoSettings selectVideoPreferences(VideoSettings settings, const VideoC
 {
     if (!caps.canSelectFrameRate) settings.frameRate = defaultDesktopFrameRate;
     settings.localCursor &= caps.canRenderLocalCursor;
-    if (!caps.canUseDxgi) settings.capture = CaptureBackend::wgc;
+    settings.capture = caps.selectCapture(settings.capture);
     // Only an explicit request during an authorized session may change the display topology.
     if (settings.virtualDisplay ? !keepVirtualDisplay
                                 : (settings.display != caps.display && !std::ranges::contains(caps.resolutions, settings.display))) {
@@ -310,6 +330,14 @@ struct VideoRecovery {
     bool operator==(const VideoRecovery&) const = default;
 };
 
+// An image has a nonzero presentation time. Zero identifies duplication open/error events.
+struct DxgiObservation {
+    std::chrono::steady_clock::time_point acquired;
+    std::int64_t presentUs{};
+    unsigned accumulated{};
+    std::int32_t result{};
+};
+
 struct VideoCaptureRate {
     unsigned bitrate = 0;
     int frameRate = 0;
@@ -321,6 +349,8 @@ struct VideoCaptureRate {
     bool outputOnly = false;
     bool retryHardware = false;
     bool regionalChroma = false;
+    std::function<void(DxgiObservation)> observeDxgi;
+    std::function<bool()> authorizeDxgi;
 };
 
 struct AmfH264FrameStats {
@@ -363,10 +393,10 @@ struct EncodedVideoFrame {
     int sourceWidth = 0, sourceHeight = 0;
     bool drsAtLowestTier = false;
 
-    bool nativeHevc444 = false;
+    bool native444 = false;
     bool usedMainReference = false;
     std::span<const std::byte> chromaTileMaps() const;
-    bool pairedChroma() const { return chroma444 && !nativeHevc444; }
+    bool pairedChroma() const { return chroma444 && !native444; }
     std::span<const std::byte> bytesWithoutFiller() const;
     std::optional<std::array<std::span<const std::byte>, 2>> chromaSubframes() const;
 };
@@ -413,9 +443,9 @@ std::uint32_t availableVideoDecoders();
 struct HardwareDecoderCapabilities {
     std::uint32_t codecs = 0;
     std::uint32_t paired444Codecs = 0;
-    bool nativeHevc444 = false;
+    std::uint32_t native444Codecs = 0;
 };
-EncodedVideoFrame hevc444DecoderSample(bool keyFrame);
+EncodedVideoFrame native444DecoderSample(VideoCodec codec, bool keyFrame);
 HardwareDecoderCapabilities availableHardwareVideoDecoders();
 HardwareDecoderCapabilities availableHardwareVideoDecoders(void* d3d11DisplayDevice);
 
@@ -448,12 +478,13 @@ struct CapturePipelineStats {
     bool drsAtLowestTier = false;
 };
 
-// Only reuse encoder results for the same DXGI adapter within one connection.
+// Reuse encoder results only for the same DXGI adapter.
 // Each worker still checks capture access and output capabilities on its desktop.
 struct SessionEncoders {
     std::uint64_t adapter{};
     std::uint32_t codecs{};
-    bool nativeHevc444{}, h264Roi{}, hevcRoi{};
+    std::uint32_t native444Codecs{};
+    bool h264Roi{}, hevcRoi{};
 };
 
 class DesktopVideo {
@@ -461,8 +492,10 @@ public:
     DesktopVideo();
     ~DesktopVideo();
     static std::jthread prepareEncoders(const std::wstring& cacheDirectory);
+    static SessionEncoders preparedEncoders();
     static int probeHardware(std::string_view stage);
-    VideoCapabilities capabilities(std::string& error, SessionEncoders* known = nullptr);
+    VideoCapabilities capabilities(std::string& error, SessionEncoders* known = nullptr,
+                                   std::optional<CaptureBackend> backend = {});
     bool capturedNewImage() const;
     bool virtualDisplayIntact() const;
     void suspendCapture();
@@ -502,6 +535,9 @@ struct CapturePipelineOptions {
     bool enableAutoDrs = false;
     // Called by the encoder thread after publishing a frame.
     std::function<void()> outputReady;
+    std::function<void(DxgiObservation)> observeDxgi;
+    // Invoked on the DXGI thread when opening duplication and validating acquired images.
+    std::function<bool()> authorizeDxgi;
     // Capture thread only. Draw into the borrowed ID3D11Texture2D before returning.
     std::function<void(void* bgraTexture, std::uint64_t sequence)> drawOffscreen;
 };
@@ -542,6 +578,7 @@ public:
     void submitGpuFrame(DisplayResolution size, std::uint64_t sequence);
     void setEncodedSize(DisplayResolution size);
     void setFrameRate(int frameRate);
+    bool restoreLocalCursor();
     void setRefinementPending(bool pending);
     void setPendingMs(double pendingMs);
     void setEncoderRate(std::uint32_t targetBitrateBps, std::uint8_t minQp);

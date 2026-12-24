@@ -163,7 +163,7 @@ private:
                 return;
             } else {
                 message = QStringLiteral("当前版本 %1，发现新版本 %2。是否在浏览器中打开 GitHub 发布页下载？"
-                                         "\n\n安装前请先断开连接并从托盘退出 Kivovik。").arg(current, tag);
+                                         "\n\n升级会自动退出已安装的 Kivovik 并暂停服务，请先断开远程连接。").arg(current, tag);
             }
             if (MessageBoxW(icon.hWnd, message.toStdWString().c_str(), L"Kivovik · 检查更新",
                             MB_YESNO | MB_ICONQUESTION) == IDYES

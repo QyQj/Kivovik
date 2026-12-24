@@ -5,8 +5,7 @@ import kivovik.host_ipc;
 import kivovik.video;
 
 export namespace kivovik::sign_in {
-// The stream requests a mode. Only the session broker starts the independent
-// display owner. Replacing a capture worker does not release this request.
+// The service Worker holds the device across desktop Worker replacements.
 class SessionDisplay {
 public:
     explicit SessionDisplay(std::shared_ptr<host::ConnectionLink> link);
@@ -21,6 +20,4 @@ private:
     std::shared_ptr<host::ConnectionLink> link_;
     std::atomic_bool cancelled_{};
 };
-
-int holdSessionDisplay(std::wstring ticket);
 }

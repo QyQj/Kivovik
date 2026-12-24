@@ -61,6 +61,39 @@ public:
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
 
+    // Only flat Windows records cross the process boundary. Never share vector pointers.
+    void save(std::span<std::byte> buffer) const
+    {
+        const auto pathBytes = std::as_bytes(std::span(paths));
+        const auto modeBytes = std::as_bytes(std::span(modes));
+        const UINT32 counts[]{UINT32(paths.size()), UINT32(modes.size())};
+        if (paths.empty() || modes.empty() || sizeof(counts) + pathBytes.size() + modeBytes.size() > buffer.size())
+            throw std::runtime_error("无法完整保存原显示器布局。");
+        auto out = std::ranges::copy(std::as_bytes(std::span(counts)), buffer.begin()).out;
+        out = std::ranges::copy(pathBytes, out).out;
+        std::ranges::copy(modeBytes, out);
+    }
+
+    static DisplayTopology load(std::span<const std::byte> buffer)
+    {
+        UINT32 counts[2]{};
+        if (buffer.size() < sizeof(counts)) throw std::runtime_error("缺少原显示器布局。");
+        std::memcpy(counts, buffer.data(), sizeof(counts));
+        buffer = buffer.subspan(sizeof(counts));
+        DisplayTopology result;
+        const auto read = [&](auto& records, std::size_t count) {
+            if (!count || count > buffer.size() / sizeof(records.front()))
+                throw std::runtime_error("原显示器布局不完整。");
+            records.resize(count);
+            const auto bytes = std::as_writable_bytes(std::span(records));
+            std::memcpy(bytes.data(), buffer.data(), bytes.size());
+            buffer = buffer.subspan(bytes.size());
+        };
+        read(result.paths, counts[0]);
+        read(result.modes, counts[1]);
+        return result;
+    }
+
     static DisplayTopology query(UINT32 flags = QDC_ONLY_ACTIVE_PATHS)
     {
         DisplayTopology config;

@@ -1,4 +1,5 @@
 module;
+#include <QFileInfo>
 #include <QString>
 #include <QStringList>
 
@@ -30,6 +31,11 @@ void hostExchange(FileStream& stream, FileRequest request)
     if (request.operation == FileOperation::upload) {
         receiveFiles(stream, Directory(request.target == FileTarget::directory
             ? path : QString::fromStdWString(request.remoteDirectory)), {});
+    } else if (!request.dragId.empty()) {
+        // Keep large multi-selections off the control socket. Paths stay on the host.
+        stream.put(request.names.size());
+        for (const auto& path : request.names) stream.text(QFileInfo(QString::fromStdWString(path)).fileName());
+        sendFiles(stream, request, nullptr);
     } else if (request.clipboardRevision) {
         sendFiles(stream, request, nullptr);
     } else if (request.operation == FileOperation::download) {
@@ -74,6 +80,21 @@ void clientExchange(FileStream& stream, const FileRequest& request)
         sendFiles(stream, request, nullptr);
     } else if (request.operation == FileOperation::download) {
         Directory destination(QString::fromStdWString(request.localDirectory));
+        if (!request.dragId.empty()) {
+            const auto count = stream.number(maxEntries);
+            check(count && count == request.dragCount, "拖动项数量已改变。");
+            std::vector<std::wstring> selected;
+            std::size_t chars = 0;
+            for (quint64 i = 0; i < count; ++i) {
+                const auto name = stream.text();
+                validateName(name);
+                check((chars += name.size()) <= 8 * 1024 * 1024, "选择的文件过多。");
+                selected.push_back(name.toStdWString());
+            }
+            check(selected.front() == request.names.front(), "拖动项已改变。");
+            receiveFiles(stream, destination, selected);
+            return;
+        }
         if (!request.clipboardRevision) {
             stream.put(request.names.size());
             for (const auto& input : request.names) {

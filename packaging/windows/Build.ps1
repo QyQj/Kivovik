@@ -23,7 +23,7 @@ if ($version -notmatch '^\d+\.\d+\.\d+$' -or
 }
 $stage = Join-Path $Output ("stage-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path "$stage\licenses","$stage\docs" | Out-Null
-foreach ($name in 'Kivovik','KivovikService','KivovikStream','KivovikWorker','KivovikDisplay') {
+foreach ($name in 'Kivovik','KivovikService','KivovikStream','KivovikWorker') {
     Copy-Item "$Build\$name.exe" $stage
 }
 foreach ($lib in 'avcodec-62','avutil-60','swscale-9','swresample-6') {
@@ -50,8 +50,14 @@ foreach ($file in 'qml\QtQuick\Controls\FluentWinUI3\qmldir','tls\qschannelbacke
 }
 $Driver = (Resolve-Path $Driver).Path
 if (!(Select-String -Path "$Driver\MttVDD.inf" -SimpleMatch '26.12.3.103')) { throw 'Use MttVDD 26.12.3 x64.' }
+Copy-Item "$PSScriptRoot\Maintenance.ps1","$PSScriptRoot\Firewall.ps1","$PSScriptRoot\VirtualDisplay.ps1" $stage
+Copy-Item "$Driver\LICENSE.txt" "$stage\licenses\MttVDD.txt"
 Get-ChildItem -LiteralPath $stage -File -Recurse |
-    ForEach-Object { $_.FullName.Substring($stage.Length + 1) } |
+    ForEach-Object {
+        $relative = $_.FullName.Substring($stage.Length + 1)
+        $content = (Get-FileHash -LiteralPath $_.FullName -Algorithm MD5).Hash
+        "$relative|$content"
+    } |
     Set-Content -LiteralPath "$stage-RuntimeFiles.txt" -Encoding UTF8
 $argsForCompiler = @("/DDriver=$Driver","/DStage=$stage","/DVersion=$version","/DOutput=$Output")
 if ($Chinese) { $argsForCompiler += "/DChinese=$((Resolve-Path $Chinese).Path)" }

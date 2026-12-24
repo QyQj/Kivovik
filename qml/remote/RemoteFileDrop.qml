@@ -10,31 +10,95 @@ DropArea {
     property int dropX: -1
     property int dropY: -1
 
-    function prepare(names, x, y) {
+    readonly property bool live: bridge.fileDragAvailable && !bridge.gameMouse
+    property string previewPath: ""
+    property int previewCount: 0
+    property bool moved: false
+
+    function position(x, y) {
+        dropX = Math.max(0, Math.min(65535, Math.round(x * 65535 / Math.max(1, width - 1))))
+        dropY = Math.max(0, Math.min(65535, Math.round(y * 65535 / Math.max(1, height - 1))))
+    }
+
+    function showPreview(names, x, y) {
+        if (!live || !visible || !enabled || !names.length || names.some(path => !path)) return false
+        previewPath = names[0]
+        previewCount = names.length
+        position(x, y)
+        sendPreview()
+        return true
+    }
+
+    function sendPreview() {
+        if (!previewCount) return
+        files.previewDrag(previewPath, previewCount, dropX, dropY)
+        moved = false
+    }
+
+    function stopPreview() {
+        if (!previewCount) return
+        previewCount = 0
+        previewPath = ""
+        moved = false
+        files.previewDrag("", 0, -1, -1)
+    }
+
+    function prepare(names, x, y, direct = false) {
         if (!enabled || !visible || confirming || !names.length || names.some(path => !path)
             || x < 0 || x >= width || y < 0 || y >= height)
             return false
-        paths = names
-        dropX = Math.min(65535, Math.round(x * 65535 / Math.max(1, width - 1)))
-        dropY = Math.min(65535, Math.round(y * 65535 / Math.max(1, height - 1)))
+        position(x, y)
         bridge.release()
+        if (direct && live) {
+            files.dropFiles(names, dropX, dropY)
+            return true
+        }
+        paths = names
         area.Window.window.requestActivate()
         confirm.open()
         return true
     }
 
-    onEnabledChanged: if (!enabled && confirming) confirm.close()
-    onVisibleChanged: if (!visible && confirming) confirm.close()
+    function reset() {
+        stopPreview()
+        if (confirming) confirm.close()
+    }
+
+    onEnabledChanged: if (!enabled) reset()
+    onVisibleChanged: if (!visible) reset()
+    onLiveChanged: if (!live) stopPreview()
     onEntered: drag => {
         drag.accepted = !confirming && drag.hasUrls && !!(drag.supportedActions & Qt.CopyAction)
+                && (!live || showPreview(Array.from(drag.urls, url => files.localName(url)), drag.x, drag.y))
         if (drag.accepted) drag.accept(Qt.CopyAction)
     }
+    onPositionChanged: drag => {
+        drag.accept(Qt.CopyAction)
+        if (previewCount) {
+            position(drag.x, drag.y)
+            moved = true
+        }
+    }
+    onExited: stopPreview()
     onDropped: drop => {
+        const direct = previewCount > 0
+        stopPreview()
         if (drop.hasUrls && (drop.supportedActions & Qt.CopyAction)
-                && prepare(Array.from(drop.urls, url => files.localName(url)), drop.x, drop.y))
+                && prepare(Array.from(drop.urls, url => files.localName(url)), drop.x, drop.y, direct))
             drop.accept(Qt.CopyAction)
         else
             drop.accepted = false
+    }
+    Timer {
+        interval: 16
+        running: area.previewCount > 0 && area.moved
+        onTriggered: area.sendPreview()
+    }
+    Timer {
+        interval: 600
+        repeat: true
+        running: area.previewCount > 0
+        onTriggered: area.sendPreview()
     }
     Connections {
         target: area.files
@@ -42,7 +106,7 @@ DropArea {
     }
     Rectangle {
         anchors.fill: parent
-        visible: area.containsDrag
+        visible: area.containsDrag && !area.live
         color: Qt.alpha(indicator.palette.highlight, 0.10)
         border.width: 2
         border.color: indicator.palette.highlight

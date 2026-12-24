@@ -33,6 +33,7 @@ Item {
         property var videoOptions: ({})
         function release() { releases++ }
         function changeVideoResolution(width, height) { requests = [["resolution", width, height]] }
+        function changeCaptureBackend(value) { requests = [["capture", value]] }
         function changeVideoChroma(value) { requests = [["chroma", value]]; videoSettingsPending = true }
         function changeVideoCodec(value) { requests = [["codec", value]]; videoSettingsPending = true }
         function changeVideoEncoder(value) { requests = [["encoder", value]]; videoSettingsPending = true }
@@ -68,7 +69,7 @@ Item {
             testBridge.videoOptions = {
                 codecs: [{label: "H.264", value: 0, hardware: true, software: true}], codec: 0,
                 preference: 0, resolutions: [{label: "1920 × 1080", value: "native", width: 1920, height: 1080}],
-                display: "native", capture: 0, canUseDxgi: true,
+                display: "native", capture: 0, canUseDxgi: true, canUseWgc: true,
                 bitrateMbps: 12, frameRate: 60, minFrameRate: 15, maxFrameRate: 144, canSelectFrameRate: true,
                 chroma444: false, canSelectChroma444: true, roiEnabled: false,
                 canUseAmfRoi: true, videoEncrypted: true,
@@ -291,6 +292,33 @@ Item {
             compare(shortcuts.itemAt(1).checked, true)
             clickOutside(menu)
             compare(testBridge.releases, 1)
+        }
+        function test_independentCapture_data() {
+            return [{tag: "DXGI", dxgi: true, wgc: false}, {tag: "WGC", dxgi: false, wgc: true},
+                    {tag: "both", dxgi: true, wgc: true}, {tag: "GDI", dxgi: false, wgc: false}]
+        }
+        function test_independentCapture(data) {
+            testBridge.videoOptions = Object.assign({}, testBridge.videoOptions, {
+                canUseDxgi: data.dxgi, canUseWgc: data.wgc, capture: data.wgc || !data.dxgi ? 0 : 1
+            })
+            const menu = openMenu()
+            const capture = menu.menuAt(2)
+            verify(!!capture, "Capture menu exists")
+            mouseClick(menu.itemAt(2))
+            tryCompare(capture, "opened", true)
+            if (!data.dxgi && !data.wgc) {
+                compare(capture.count, 1)
+                compare(capture.itemAt(0).text, qsTr("GDI 软件采集"))
+                compare(capture.itemAt(0).enabled, false)
+            } else {
+                compare(capture.itemAt(0).enabled, data.wgc)
+                compare(capture.itemAt(1).enabled, data.dxgi)
+                if (data.dxgi && data.wgc) {
+                    mouseClick(capture.itemAt(1))
+                    compare(testBridge.requests, [["capture", 1]])
+                }
+            }
+            menu.dismiss()
         }
         function test_controlCenterContents() {
             const menu = openMenu()

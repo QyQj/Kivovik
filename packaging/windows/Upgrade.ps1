@@ -46,9 +46,9 @@ function Move-LegacyInstall($Services, $Folder) {
     }
 
     # Only remove files shipped by the package. Leave any user-created files in place.
-    $files = @(Get-Content -LiteralPath "$PSScriptRoot\RuntimeFiles.txt" -Encoding UTF8)
-    $files += 'Update.ps1','Maintenance.ps1','VirtualDisplay.ps1','licenses\MttVDD.txt',
-              'unins000.exe','unins000.dat','unins000.msg'
+    $files = @(Get-Content -LiteralPath "$PSScriptRoot\RuntimeFiles.txt" -Encoding UTF8 |
+        ForEach-Object { $_.Split('|')[0] })
+    $files += 'KivovikDisplay.exe','Update.ps1','unins000.exe','unins000.dat','unins000.msg'
     foreach ($file in $files) {
         if ($file -eq 'Kivovik.exe') { continue }
         $path = Join-Path $legacyDir $file

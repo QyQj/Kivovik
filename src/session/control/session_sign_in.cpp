@@ -10,6 +10,7 @@ namespace kivovik {
 void session_detail::Context::updateDesktopMessage()
 {
     view.directFiles = !view.signInDesktop && peerDirectFiles;
+    view.fileDragAvailable = view.directFiles && peerFileDrag;
     if (view.signInDesktop) {
         view.message = incoming ? L"正在共享 Windows 登录画面，对端可控制键鼠。" : L"已连接。";
         return;
@@ -31,6 +32,7 @@ void session_detail::Context::pauseDesktopSharing()
     receivedClipboard.reset();
     sendingClipboard.reset();
     clipboardSources.clear();
+    clearFileDrag();
     // Keep consuming an already started item to preserve the ordered stream, even across an unlock.
     ignoreClipboardItem = true;
     if (transfer.busy()) {

@@ -1,5 +1,7 @@
 module;
 #include <windows.h>
+#include <timeapi.h>
+#include <QScopeGuard>
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QTimer>
@@ -15,25 +17,13 @@ import kivovik.input;
 import kivovik.video;
 import kivovik.audio;
 import kivovik.worker_video;
-import kivovik.session;
-import kivovik.clipboard_sync;
+import kivovik.desktop_layout;
+import kivovik.input_desktop;
 
 namespace kivovik::sign_in {
 namespace {
 using namespace kivovik::host;
 using namespace std::chrono_literals;
-
-bool inputDesktop(bool user)
-{
-    const auto desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-    if (!desktop) return false;
-    wchar_t name[64]{};
-    DWORD bytes{};
-    const bool result = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &bytes)
-        && _wcsicmp(name, user ? L"Default" : L"Winlogon") == 0;
-    CloseDesktop(desktop);
-    return result;
-}
 
 bool systemAccount()
 {
@@ -47,20 +37,12 @@ bool systemAccount()
     return ok;
 }
 
-bool currentDesktop(const DesktopData& data)
-{
-    const auto tick = data.tick.load();
-    if (data.closing || data.session != currentSession() || !tick || GetTickCount64() - tick > 4000) return false;
-    const auto state = stateOf(data.session);
-    if (data.user) return state == SessionState::unlocked && inputDesktop(true);
-    return (state == SessionState::locked || state == SessionState::welcome)
-        && bootTarget() == data.session && inputDesktop(false);
-}
-
 void playInput(std::stop_token stop, DesktopExchange& exchange)
 {
     auto& data = exchange.state();
+    InputDesktop desktop(data);
     Playback playback;
+    auto previous = DesktopTarget::none;
     while (!stop.stop_requested() && !data.closing) {
         if (!exchange.wait(Signal::input, 40)) continue;
         const auto id = data.inputId.load();
@@ -68,7 +50,22 @@ void playInput(std::stop_token stop, DesktopExchange& exchange)
         auto event = data.input;
         const bool turn = event.kind == InputKind::cursorDelta;
         if (turn) event.kind = InputKind::relativeMove;
-        data.accepted = data.presented && inputDesktop(data.user) && playback.apply(event, turn && data.user);
+        const auto target = desktop.inputTarget();
+        const bool switching = !data.presented || (data.user
+            ? target != DesktopTarget::user || data.target != DesktopTarget::user
+            : !signInInputReady(target, data.inputTarget, data.target, data.visibleTarget));
+        // Ignore stale packets without revoking the controller's input grant.
+        if (!switching && target != previous) {
+            playback.releaseAll();
+            previous = target;
+        }
+        SetLastError(ERROR_SUCCESS);
+        data.accepted = switching || playback.apply(event, turn && data.user);
+        if (!data.accepted) {
+            const auto error = GetLastError();
+            if (!desktop.stillActive() || data.closing || !data.presented) data.accepted = true;
+            else data.playbackError = error ? error : ERROR_GEN_FAILURE;
+        }
         data.appliedId = id;
         exchange.signal(Signal::applied);
     }
@@ -109,19 +106,120 @@ void captureAudio(std::stop_token stop, DesktopExchange& exchange)
         exchange.signal(Signal::audio);
     }
 }
+
+void updateFeedback(DesktopExchange& exchange, std::uintptr_t& previous, std::optional<std::jthread>& audioThread)
+{
+    auto& data = exchange.state();
+    samplePointer(data, previous);
+    if (data.recording && !audioThread && !data.audioFailed)
+        audioThread.emplace([&exchange](std::stop_token stop) { captureAudio(stop, exchange); });
+    if (!data.recording || data.audioFailed) audioThread.reset();
+}
+
+int serveSignIn(DesktopExchange& exchange, DesktopLayout& layout)
+{
+    auto& data = exchange.state();
+    InputDesktop desktop(data, &layout);
+    const auto until = GetTickCount64() + 1500;
+    while (desktop.publish() == DesktopTarget::none) {
+        if (layout.stopping() || data.closing || GetTickCount64() >= until)
+            return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION;
+        Sleep(8);
+    }
+    WorkerVideo screen(exchange, CaptureBackend::dxgi, [&data] {
+        // New capture threads start on the process desktop, even when the
+        // dispatcher has already bound itself to the other sign-in desktop.
+        thread_local InputDesktop source(data);
+        const auto active = source.current();
+        return active != DesktopTarget::none && active == data.target
+            && (active == DesktopTarget::user) == data.user.load();
+    });
+    // Never queue a frame from an unverified desktop. LockApp can lose focus
+    // just before Winlogon becomes active. Keep the exchange and capabilities.
+    const auto resume = [&] {
+        if (!desktop.canRetry()) return false;
+        if (!screen.pipelined() && !screen.process({Operation::pause}).accepted) return false;
+        const auto deadline = GetTickCount64() + 300;
+        while (!layout.stopping() && desktop.canRetry() && GetTickCount64() < deadline) {
+            Sleep(4);
+            if (desktop.publish() != DesktopTarget::none) return true;
+        }
+        return false;
+    };
+    layout.update();
+    std::optional<std::jthread> audioThread;
+    auto previous = std::numeric_limits<std::uintptr_t>::max();
+    auto nextFeedback = GetTickCount64();
+    data.ready = true;
+    while (!layout.stopping() && !data.closing) {
+        const bool requested = exchange.wait(Signal::capture, 12);
+        auto before = desktop.publish();
+        if (before == DesktopTarget::none) {
+            if (!resume()) break;
+            before = data.target.load();
+        }
+        if (layout.stopping()) break;
+        layout.update();
+        if (before == DesktopTarget::user && data.user && GetTickCount64() >= nextFeedback) {
+            nextFeedback = GetTickCount64() + 16;
+            updateFeedback(exchange, previous, audioThread);
+        }
+        if (!requested) continue;
+        const auto id = data.requestId.load();
+        if (id == data.responseId) continue;
+        const auto op = data.request.operation;
+        const bool frame = op == Operation::capture || op == Operation::output;
+        // The stream confirms the broker's owner check by changing data.user.
+        // Until then only the encrypted login role is allowed to produce video.
+        const bool waitingForOwner = before == DesktopTarget::user && !data.user;
+        auto reply = op == Operation::checkDesktop
+            ? Reply{.accepted = data.user && layout.canCapture() ? 1u : 0u}
+            : frame && waitingForOwner ? Reply{.accepted = 1}
+            : frame && !layout.canCapture() ? Reply{} : screen.process(data.request);
+        const auto after = desktop.publish();
+        if (layout.stopping() || (frame && !layout.canCapture())) break;
+        if (after == DesktopTarget::none && !resume()) break;
+        const bool stale = data.target == DesktopTarget::user && (before != DesktopTarget::user
+            || (reply.hasTiming && reply.timing.acquired < desktop.userSince));
+        if (frame && (stale || (after == DesktopTarget::none && !screen.pipelined()))) {
+            // No response has been signalled yet. The consumer cannot own this slot.
+            if (reply.payloadSize) data.produced = reply.slot;
+            reply = {.accepted = 1};
+        }
+        // Both approved targets share the encrypted sign-in stream. Only a new
+        // image can enable input after a change. A repeated frame cannot.
+        if (frame && reply.payloadSize && before == after
+            && (reply.hasTiming ? !reply.timing.reused && reply.timing.accumulatedFrames : reply.newImage))
+            data.visibleTarget = after;
+        data.reply = reply;
+        data.responseId = id;
+        exchange.signal(Signal::reply);
+    }
+    exchange.close();
+    return ERROR_SUCCESS;
+}
+}
+
+export int restoreDesktop(std::wstring_view ticket)
+{
+    if (!systemAccount()) return ERROR_ACCESS_DENIED;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    DesktopLayout(ticket).finish();
+    return ERROR_SUCCESS;
 }
 
 export int runDesktopWorker(std::wstring name, bool user)
 {
-    if (user == systemAccount()) return ERROR_ACCESS_DENIED;
+    if (!systemAccount()) return ERROR_ACCESS_DENIED;
     const auto exchange = DesktopExchange::join(name, user);
     auto& data = exchange->state();
-    const auto until = GetTickCount64() + 1500;
-    while (!currentDesktop(data)) {
-        if (data.closing || GetTickCount64() >= until) return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION;
-        Sleep(30);
-    }
+    DesktopLayout layout(name.substr(0, 32));
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (user && bootTarget() != data.session) return ERROR_ACCESS_DENIED;
+    // The stream process's timer period does not cover this worker. Without
+    // its own request a 1 ms DXGI poll can take a full 15.6 ms system tick.
+    const bool precise = timeBeginPeriod(1) == TIMERR_NOERROR;
+    const auto restoreTimer = qScopeGuard([precise] { if (precise) timeEndPeriod(1); });
     int count = 1;
     char program[] = "KivovikWorker";
     char* arguments[]{program, nullptr};
@@ -129,38 +227,33 @@ export int runDesktopWorker(std::wstring name, bool user)
     if (user) app = std::make_unique<QGuiApplication>(count, arguments);
     else app = std::make_unique<QCoreApplication>(count, arguments);
     QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
-    std::optional<SessionRuntime> runtime;
-    std::optional<SessionService> desktop;
-    std::optional<ClipboardSync> clipboard;
-    if (user) {
-        runtime.emplace();
-        desktop.emplace(AuthorizationPolicy::desktop, name);
-        clipboard.emplace(*desktop, [](FileRequest) {});
-        desktop->onUpdate([&] {
-            QMetaObject::invokeMethod(app.get(), [&] {
-                if (!currentDesktop(data)) return;
-                auto snapshot = desktop->takeUpdate();
-                clipboard->setSession(snapshot.status);
-                if (snapshot.clipboard) clipboard->receive(std::move(*snapshot.clipboard));
-            }, Qt::QueuedConnection);
-        });
-    }
-
     std::jthread input([&](std::stop_token stop) { playInput(stop, *exchange); });
+    if (!user) {
+        // Keep Qt's hidden windows on the main thread so the dispatcher,
+        // input and DXGI threads can bind their own desktops.
+        std::packaged_task<int()> serve([&] { return serveSignIn(*exchange, layout); });
+        auto completed = serve.get_future();
+        std::jthread dispatch(std::move(serve));
+        dispatch.join();
+        const int result = completed.get();
+        exchange->close();
+        layout.finish();
+        return result;
+    }
+    InputDesktop desktop(data);
+    if (desktop.publish() != DesktopTarget::user) return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION;
+    layout.update();
     std::optional<std::jthread> audioThread;
     std::uintptr_t previous = std::numeric_limits<std::uintptr_t>::max();
     QTimer poll;
     QObject::connect(&poll, &QTimer::timeout, [&] {
-        if (!currentDesktop(data)) {
+        if (layout.stopping() || desktop.current() != DesktopTarget::user) {
             exchange->close();
             app->quit();
             return;
         }
-        if (!user) return;
-        samplePointer(data, previous);
-        if (data.recording && !audioThread && !data.audioFailed)
-            audioThread.emplace([&](std::stop_token stop) { captureAudio(stop, *exchange); });
-        if (!data.recording || data.audioFailed) audioThread.reset();
+        layout.update();
+        updateFeedback(*exchange, previous, audioThread);
     });
     poll.start(16ms);
 
@@ -168,25 +261,29 @@ export int runDesktopWorker(std::wstring name, bool user)
     QWinEventNotifier capture(exchange->event(Signal::capture));
     QObject::connect(&capture, &QWinEventNotifier::activated, [&] {
         const auto id = data.requestId.load();
-        if (!currentDesktop(data)) {
+        if (layout.stopping() || desktop.current() != DesktopTarget::user) {
             exchange->close();
             app->quit();
             return;
         }
         if (id == data.responseId) return;
-        const auto reply = screen.process(data.request);
-        if (!currentDesktop(data)) {
+        const bool frame = data.request.operation == Operation::capture || data.request.operation == Operation::output;
+        const auto reply = data.request.operation == Operation::checkDesktop
+            ? Reply{.accepted = layout.canCapture() ? 1u : 0u}
+            : frame && !layout.canCapture() ? Reply{} : screen.process(data.request);
+        if (layout.stopping() || desktop.current() != DesktopTarget::user) {
             exchange->close();
             app->quit();
             return;
         }
-        data.reply = reply;
+        data.reply = frame && !layout.canCapture() ? Reply{} : reply;
         data.responseId = id;
         exchange->signal(Signal::reply);
     });
     data.ready = true;
     const auto result = app->exec();
     exchange->close();
+    layout.finish();
     return result;
 }
 }

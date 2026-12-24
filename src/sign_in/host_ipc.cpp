@@ -27,14 +27,14 @@ std::wstring sidText(PSID sid)
     return value;
 }
 
-bool ownedByService(HANDLE mapping)
+bool expectedOwner(HANDLE mapping, bool systemOnly)
 {
     PSID owner{};
     PSECURITY_DESCRIPTOR security{};
     if (GetSecurityInfo(mapping, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner,
                         nullptr, nullptr, nullptr, &security) != ERROR_SUCCESS) return false;
     const auto release = qScopeGuard([&] { LocalFree(security); });
-    return sidText(owner) == serviceSid();
+    return systemOnly ? IsWellKnownSid(owner, WinLocalSystemSid) : sidText(owner) == serviceSid();
 }
 }
 
@@ -103,11 +103,9 @@ std::wstring ownerSid()
     return sidText(parsed);
 }
 
-std::wstring desktopAccess(bool user)
+std::wstring serviceAccess()
 {
-    auto acl = std::format(L"D:P(A;;GA;;;SY)(A;;GA;;;{})", serviceSid());
-    if (user) acl += std::format(L"(A;;GRGW;;;{})", ownerSid());
-    return acl;
+    return std::format(L"D:P(A;;GA;;;SY)(A;;GA;;;{})", serviceSid());
 }
 
 struct SharedRegion::Storage {
@@ -115,13 +113,16 @@ struct SharedRegion::Storage {
     std::unique_ptr<void, decltype(&UnmapViewOfFile)> memory{nullptr, UnmapViewOfFile};
 };
 
-SharedRegion::SharedRegion(std::wstring_view name, std::size_t bytes, bool create, bool user)
+SharedRegion::SharedRegion(std::wstring_view name, std::size_t bytes, bool create)
     : storage(std::make_unique<Storage>())
 {
     const std::wstring full = std::format(LR"(Global\Kivovik.{})", name);
+    const bool systemOnly = name.starts_with(L"Layout.");
     if (create) {
-        auto acl = desktopAccess(user);
-        if (name.starts_with(L"Panel.")) acl += L"(A;;GA;;;BA)";
+        auto acl = systemOnly ? std::wstring(L"O:SYD:P(A;;GA;;;SY)") : serviceAccess();
+        // The owner can manage the panel and exchange files, never submit desktop input.
+        if (name.starts_with(L"Panel.") || name.starts_with(L"User."))
+            acl += std::format(L"(A;;GRGW;;;{})", ownerSid());
         PSECURITY_DESCRIPTOR descriptor{};
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
             throw std::runtime_error("无法设置共享内存权限。");
@@ -134,7 +135,7 @@ SharedRegion::SharedRegion(std::wstring_view name, std::size_t bytes, bool creat
             throw std::runtime_error(std::format("创建会话共享内存失败 (Windows {})。", error));
     } else {
         storage->file.reset(OpenFileMappingW(FILE_MAP_WRITE | READ_CONTROL, FALSE, full.c_str()));
-        if (!storage->file || !ownedByService(storage->file.get()))
+        if (!storage->file || !expectedOwner(storage->file.get(), systemOnly))
             throw std::runtime_error("无法确认会话共享内存归属。");
     }
     storage->memory.reset(MapViewOfFile(storage->file.get(), FILE_MAP_WRITE, 0, 0, bytes));
@@ -143,6 +144,14 @@ SharedRegion::SharedRegion(std::wstring_view name, std::size_t bytes, bool creat
 
 SharedRegion::~SharedRegion() = default;
 void* SharedRegion::data() const { return storage->memory.get(); }
+
+std::wstring workerSection(std::wstring_view name, std::wstring_view channel)
+{
+    if (name.size() < 34 || name.size() > 43 || name[32] != L'.' || !validTicket(name.substr(0, 32))
+        || name.substr(33).find_first_not_of(L"0123456789") != std::wstring_view::npos)
+        throw std::runtime_error("无效的桌面会话标识。");
+    return std::format(L"{}.{}", channel, name);
+}
 
 std::wstring sessionName(std::wstring_view ticket)
 {
@@ -156,6 +165,7 @@ ConnectionLink::ConnectionLink(std::wstring ticket, bool create)
     if (create) {
         std::construct_at(static_cast<Connection*>(region_.data()));
         state().service = GetCurrentProcessId();
+        std::ranges::copy(newTicket(), state().trayTicket.begin());
     }
     if (!serviceRunning(state().service)) throw std::runtime_error("会话不属于正在运行的远程连接服务。");
 }

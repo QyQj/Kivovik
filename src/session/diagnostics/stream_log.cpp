@@ -13,12 +13,14 @@ module;
 
 export module kivovik.session:stream_log;
 import std;
+import kivovik.startup;
 
 namespace kivovik {
 export QString streamLogFolder()
 {
     const auto app = QCoreApplication::applicationName();
-    if (app == QStringLiteral("KivovikStream") || app == QStringLiteral("KivovikService"))
+    if (app == QStringLiteral("KivovikStream") || app == QStringLiteral("KivovikService")
+        || (app == QStringLiteral("Kivovik") && startup::installedRuntime()))
         return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + QStringLiteral("/logs");
     const auto root = QCoreApplication::applicationDirPath() + QStringLiteral("/logs");
     return QCoreApplication::applicationName() == QStringLiteral("Kivovik.VideoTest")

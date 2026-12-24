@@ -72,7 +72,7 @@ struct EncoderConfig {
     std::uint32_t adapterVendorId = 0;
     void* nativeD3d11Device = nullptr; // Borrowed during provider creation.
     bool pairedChroma = false;
-    bool nativeHevc444 = false;
+    bool native444 = false;
 
     bool regionalChroma = false;
 

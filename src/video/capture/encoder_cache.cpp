@@ -17,14 +17,16 @@ class EncoderCache {
     std::mutex mutex_;
     QString file_;
     QString activeKey_;
+    std::uint64_t adapter_{};
     unsigned activeFlags_ = 0;
     bool partial_ = false;
 
-    static constexpr unsigned native444 = 8, h264Roi = 16, hevcRoi = 32;
+    static constexpr unsigned nativeShift = 8, h264Roi = 16, hevcRoi = 32;
+    static constexpr unsigned native444 = native444Formats << nativeShift;
     static_assert(!(allVideoCodecs & (native444 | h264Roi | hevcRoi)));
 
     // The isolated encoder checks use the default D3D11 hardware adapter.
-    static QString adapterKey(HardwarePath& path)
+    static QString adapterKey(HardwarePath& path, std::uint64_t& adapterId)
     {
         winrt::com_ptr<IDXGIFactory1> factory;
         winrt::com_ptr<IDXGIAdapter1> adapter;
@@ -35,15 +37,16 @@ class EncoderCache {
             || FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
             || FAILED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version)) || !version.QuadPart)
             return {};
+        adapterId = std::bit_cast<std::uint64_t>(desc.AdapterLuid);
         path = hardwarePath(desc.VendorId);
-        return QStringLiteral("v2/" KIVOVIK_VERSION "/%1/%2/%3/%4/%5")
+        return QStringLiteral("v3/" KIVOVIK_VERSION "/%1/%2/%3/%4/%5")
             .arg(desc.VendorId).arg(desc.DeviceId).arg(desc.SubSysId).arg(desc.Revision).arg(version.QuadPart);
     }
 
     static void apply(VideoCapabilities& caps, unsigned flags)
     {
         caps.hardwareCodecs = flags & allVideoCodecs;
-        caps.nativeHevc444 = flags & native444;
+        caps.native444Codecs = (flags & native444) >> nativeShift;
         caps.canUseH264Roi = flags & h264Roi;
         caps.canUseHevcRoi = flags & hevcRoi;
     }
@@ -57,8 +60,9 @@ class EncoderCache {
         if (fields.size() != 2 || fields.front() != key.toUtf8()) return false;
         bool valid = false;
         const auto flags = fields.back().toUInt(&valid);
+        const auto nativeCodecs = (flags & native444) >> nativeShift;
         if (!valid || !(flags & allVideoCodecs) || (flags & ~(allVideoCodecs | native444 | h264Roi | hevcRoi))
-            || ((flags & native444) && (path != HardwarePath::nativeGpu || !(flags & codecBit(VideoCodec::hevc))))
+            || (nativeCodecs && (path != HardwarePath::nativeGpu || (nativeCodecs & ~flags)))
             || ((flags & h264Roi) && (path != HardwarePath::amf || !(flags & codecBit(VideoCodec::h264))))
             || ((flags & hevcRoi) && (path != HardwarePath::amf || !(flags & codecBit(VideoCodec::hevc)))))
             return false;
@@ -72,7 +76,7 @@ class EncoderCache {
     void store(const QString& key, const VideoCapabilities& caps, bool complete)
     {
         activeKey_ = key;
-        activeFlags_ = caps.hardwareCodecs | (caps.nativeHevc444 ? native444 : 0)
+        activeFlags_ = caps.hardwareCodecs | (caps.native444Codecs << nativeShift)
             | (caps.canUseH264Roi ? h264Roi : 0) | (caps.canUseHevcRoi ? hevcRoi : 0);
         // Let the first connection use the successful checks without repeating a timeout.
         partial_ = !complete;
@@ -101,7 +105,7 @@ public:
         // A connection arriving during warm-up shares the in-flight work.
         std::scoped_lock lock(mutex_);
         HardwarePath path{};
-        const auto key = file_.isEmpty() ? QString{} : adapterKey(path);
+        const auto key = file_.isEmpty() ? QString{} : adapterKey(path, adapter_);
         if (key.isEmpty() || (capturePath && *capturePath != path)) {
             if (capturePath) check(caps, *capturePath, stop);
             return;
@@ -112,8 +116,18 @@ public:
             return;
         }
         const bool complete = check(caps, path, stop);
-        if ((complete || !capturePath) && caps.hardwareCodecs && !stop.stop_requested() && adapterKey(path) == key)
+        if ((complete || !capturePath) && caps.hardwareCodecs && !stop.stop_requested() && adapterKey(path, adapter_) == key)
             store(key, caps, complete);
+    }
+
+    SessionEncoders prepared()
+    {
+        // A cold cache must never block the tray's service heartbeat.
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock || activeKey_.isEmpty() || partial_) return {};
+        VideoCapabilities caps;
+        apply(caps, activeFlags_);
+        return {adapter_, caps.hardwareCodecs, caps.native444Codecs, caps.canUseH264Roi, caps.canUseHevcRoi};
     }
 
     void invalidate()

@@ -85,14 +85,14 @@ public:
 
     EncoderBackendCaps caps() const noexcept override
     {
-        return {.inputMemory = config_.nativeHevc444 ? EncoderInputMemory::GpuD3d11Rgb : EncoderInputMemory::GpuD3d11Nv12,
+        return {.inputMemory = config_.native444 ? EncoderInputMemory::GpuD3d11Rgb : EncoderInputMemory::GpuD3d11Nv12,
             .supportsLiveBitrate = true, .reportsFrameQp = config_.codec != VideoCodec::av1};
     }
 
     std::optional<EncodeFrameResult> encode(const EncodeFrameInput& input, const EncodeFrameParams& params,
         std::span<std::byte> destination) override
     {
-        auto* texture = static_cast<ID3D11Texture2D*>(config_.nativeHevc444
+        auto* texture = static_cast<ID3D11Texture2D*>(config_.native444
             ? input.gpuD3d11RgbTexture : input.gpuD3d11Nv12Texture);
         if (!texture || destination.empty()) return {};
         const auto start = std::chrono::steady_clock::now();
@@ -150,11 +150,11 @@ private:
             avc.chromaFormatIDC = 1;
             signalBt709(avc.h264VUIParameters);
         } else if (config_.codec == VideoCodec::hevc) {
-            settings_.profileGUID = config_.nativeHevc444 ? NV_ENC_HEVC_PROFILE_FREXT_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+            settings_.profileGUID = config_.native444 ? NV_ENC_HEVC_PROFILE_FREXT_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
             auto& hevc = settings_.encodeCodecConfig.hevcConfig;
             hevc.idrPeriod = settings_.gopLength;
             hevc.repeatSPSPPS = 1;
-            hevc.chromaFormatIDC = config_.nativeHevc444 ? 3 : 1;
+            hevc.chromaFormatIDC = config_.native444 ? 3 : 1;
             signalBt709(hevc.hevcVUIParameters);
         } else {
             settings_.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
@@ -196,7 +196,7 @@ private:
         D3D11_TEXTURE2D_DESC desc{};
         texture.GetDesc(&desc);
         if (desc.Width != init_.encodeWidth || desc.Height != init_.encodeHeight
-            || (config_.nativeHevc444 ? desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+            || (config_.native444 ? desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
                                       : desc.Format != DXGI_FORMAT_NV12))
             throw std::runtime_error("NVENC texture format or size mismatch");
         NV_ENC_REGISTER_RESOURCE resource{NV_ENC_REGISTER_RESOURCE_VER};

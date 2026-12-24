@@ -32,7 +32,7 @@ public:
     ~InputLink();
 
     std::uint16_t open(std::string_view localIpv4, std::string_view peerIpv4, const InputMasterKey& keys, bool host);
-    void setPeerPort(std::uint16_t port, bool desktopPositions = false);
+    void setPeerPort(std::uint16_t port, bool desktopPositions = false, bool cursorTurnFences = false);
     // After open, the input worker delivers buffered and subsequent events to this handler.
     void setReceiveHandler(std::function<void(InputEvent)> receive);
     void discardDesktopInput(std::uint32_t firstGeneration);
@@ -70,6 +70,7 @@ public:
     void setSignInRoute(Route route) { signIn = std::move(route); }
     bool apply(InputEvent event, bool cursorTurn = false);
     bool releaseAll();
+    bool leftDown() const { return buttons.contains(std::to_underlying(MouseButton::left)); }
 
 private:
     Submit submit;

@@ -64,17 +64,10 @@ std::wstring explorerDirectory(HWND target, HWND expected)
     }
     return {};
 }
-}
 
-std::uintptr_t shellView(int x, int y)
+HWND visibleView(HWND window)
 {
-    HWND window = GetForegroundWindow();
-    if (x >= 0 && y >= 0) {
-        const POINT point{MulDiv(x, GetSystemMetrics(SM_CXSCREEN) - 1, 65535),
-                          MulDiv(y, GetSystemMetrics(SM_CYSCREEN) - 1, 65535)};
-        window = GetAncestor(WindowFromPoint(point), GA_ROOT);
-    }
-    if (!window || IsIconic(window)) return 0;
+    if (!window || IsIconic(window)) return nullptr;
     if (!desktop(window) && !isClass(window, L"CabinetWClass") && !isClass(window, L"ExploreWClass")) return 0;
     HWND visible = nullptr;
     EnumChildWindows(window, [](HWND child, LPARAM data) -> BOOL {
@@ -87,7 +80,23 @@ std::uintptr_t shellView(int x, int y)
         view = child;
         return TRUE;
     }, reinterpret_cast<LPARAM>(&visible));
-    return reinterpret_cast<std::uintptr_t>(visible);
+    return visible;
+}
+}
+
+std::uintptr_t shellViewAt(int screenX, int screenY)
+{
+    const auto hit = WindowFromPoint({screenX, screenY});
+    const auto view = visibleView(GetAncestor(hit, GA_ROOT));
+    if (!view || (hit != view && !IsChild(view, hit))) return 0;
+    return reinterpret_cast<std::uintptr_t>(view);
+}
+
+std::uintptr_t shellView(int x, int y)
+{
+    if (x < 0 || y < 0) return reinterpret_cast<std::uintptr_t>(visibleView(GetForegroundWindow()));
+    return shellViewAt(MulDiv(x, GetSystemMetrics(SM_CXSCREEN) - 1, 65535),
+                       MulDiv(y, GetSystemMetrics(SM_CYSCREEN) - 1, 65535));
 }
 
 std::wstring shellDirectory(std::uintptr_t view)

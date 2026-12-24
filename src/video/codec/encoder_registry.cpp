@@ -37,7 +37,7 @@ std::unique_ptr<VideoEncoderBackend> EncoderRegistry::create(const EncoderConfig
 {
     for (auto* provider : hardwareCandidates(config))
         if (auto encoder = provider->create(config)) return encoder;
-    if (config.preference == EncoderPreference::hardware || config.pairedChroma || config.nativeHevc444
+    if (config.preference == EncoderPreference::hardware || config.pairedChroma || config.native444
         || !software_->supports(config.codec)) return {};
     return software_->create(config);
 }

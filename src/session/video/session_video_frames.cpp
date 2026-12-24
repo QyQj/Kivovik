@@ -12,7 +12,9 @@ import std;
 namespace kivovik {
 namespace {
 using namespace std::chrono_literals;
-// Without the extension, wire codec 3 remains AVC444. With it, 1/2/3 mean native HEVC, paired AV1/HEVC.
+// Without the extension, wire codec 3 remains AVC444. With it, 0/1 are native AV1/HEVC
+// and 2/3 are paired AV1/HEVC. Older peers never negotiate extended codec 0.
+constexpr unsigned char nativeAv1WireCodec = 0;
 constexpr unsigned char extended444Flag = 0x80;
 constexpr unsigned char streamStartFlag = 0x40;
 constexpr unsigned char codecFlags = 0x0c;
@@ -36,11 +38,13 @@ std::optional<EncodedVideoFrame> session_detail::Context::receiveFrame(stream::T
     const auto flags = header.codecFlags;
     const auto wireCodec = (flags & codecFlags) >> 2;
     const bool extended = flags & extended444Flag;
-    const bool native = extended && wireCodec == std::to_underlying(VideoCodec::hevc);
+    const bool nativeAv1 = extended && wireCodec == nativeAv1WireCodec;
+    const bool native = nativeAv1 || (extended && wireCodec == std::to_underlying(VideoCodec::hevc));
     const bool chroma444 = extended || wireCodec == avc444WireCodec;
     const bool paired = chroma444 && !native;
-    const auto codec = wireCodec == avc444WireCodec ? (extended ? VideoCodec::hevc : VideoCodec::h264)
-                                                    : static_cast<VideoCodec>(wireCodec);
+    const auto codec = nativeAv1 ? VideoCodec::av1
+        : wireCodec == avc444WireCodec ? (extended ? VideoCodec::hevc : VideoCodec::h264)
+        : static_cast<VideoCodec>(wireCodec);
     const auto width = header.encodedWidth, height = header.encodedHeight;
     const auto sourceWidth = header.sourceWidth, sourceHeight = header.sourceHeight;
     const auto length = record.bytes.size();
@@ -48,9 +52,9 @@ std::optional<EncodedVideoFrame> session_detail::Context::receiveFrame(stream::T
         || codec > VideoCodec::av1 || !(decoderFormats & codecBit(codec))
         || ((flags & streamStartFlag) && !record.isIdr())
         || (record.isLtrRecovery() && (codec != VideoCodec::h264 || chroma444 || !(flags & hardwareFlag)))
-        || (extended && codec == VideoCodec::h264) || (chroma444 && !(flags & hardwareFlag))
+        || (chroma444 && !(flags & hardwareFlag))
         || (paired && !(hardwareDecoders.paired444Codecs & codecBit(codec)))
-        || (native && !hardwareDecoders.nativeHevc444)
+        || (native && !(hardwareDecoders.native444Codecs & codecBit(codec)))
         || (length ? (!validVideoSize(width, height) || !validVideoSize(sourceWidth, sourceHeight)
                 || width > sourceWidth || height > sourceHeight)
             : (width || height || sourceWidth || sourceHeight || flags || header.encodeTimeUs))) {
@@ -69,7 +73,7 @@ std::optional<EncodedVideoFrame> session_detail::Context::receiveFrame(stream::T
     frame.sourceWidth = sourceWidth;
     frame.sourceHeight = sourceHeight;
     frame.chroma444 = chroma444;
-    frame.nativeHevc444 = native;
+    frame.native444 = native;
     frame.ltrRecovery = record.isLtrRecovery();
     if (paired && !frame.chromaSubframes()) {
         waitingForKey = requireIdr = true;
@@ -133,11 +137,13 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
     const auto now = Clock::now();
     const auto fps = impl->view.videoSettings.frameRate;
     const auto timing = frame.timing.host.value_or(HostFrameTiming{});
+    const auto wireCodec = frame.native444 && frame.codec == VideoCodec::av1 ? nativeAv1WireCodec
+        : frame.pairedChroma() && frame.codec != VideoCodec::av1 ? avc444WireCodec : std::to_underlying(frame.codec);
     const auto flags = (frame.streamStart ? streamStartFlag : 0)
         | (frame.keyFrame ? stream::idrCodecFlag : 0)
         | (frame.ltrRecovery ? stream::ltrRecoveryCodecFlag : 0)
         | (frame.chroma444 && frame.codec != VideoCodec::h264 ? extended444Flag : 0)
-        | ((frame.pairedChroma() && frame.codec != VideoCodec::av1 ? avc444WireCodec : std::to_underlying(frame.codec)) << 2)
+        | (wireCodec << 2)
         | (frame.encoder == VideoEncoder::hardware ? hardwareFlag : 0)
         | (impl->view.videoSettings.localCursor && !impl->view.signInDesktop ? localCursorFlag : 0);
     const auto captureToEnqueue = frame.encodeTiming ? std::chrono::duration_cast<std::chrono::microseconds>(
@@ -270,7 +276,7 @@ VideoCaptureRate Session::prepareCaptureRate(VideoSettings settings)
     const auto decision = impl->congestionControl->decision();
     VideoCaptureRate rate{.bitrate = static_cast<unsigned>(decision.encoderBps), .frameRate = settings.frameRate,
         .pendingMs = impl->videoSender->pendingMs(), .budget = decision,
-        .regionalChroma = settings.chroma444 && !settings.nativeHevc444
+        .regionalChroma = settings.chroma444 && !settings.native444
             && (impl->peerRegional444Codecs & codecBit(settings.codec))};
     if (const auto loss = impl->recoveryRequest) {
         rate.recovery.emplace();

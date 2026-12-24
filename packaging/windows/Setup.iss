@@ -7,6 +7,7 @@ AppPublisherURL=https://github.com/QyQj/Kivovik
 AppUpdatesURL=https://github.com/QyQj/Kivovik/releases
 DefaultDirName={code:DefaultDirectory}
 DisableDirPage=no
+DirExistsWarning=no
 AllowNetworkDrive=no
 AllowUNCPath=no
 UsePreviousAppDir=no
@@ -26,6 +27,7 @@ MinVersion=10.0
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
+ShowLanguageDialog=auto
 CloseApplications=no
 SetupMutex=Global\KivovikSetup
 UninstallDisplayName=Kivovik
@@ -37,30 +39,34 @@ Name: "zh"; MessagesFile: "compiler:Default.isl,{#Chinese}"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
+Name: "firewall"; Description: "允许被控服务和串流通过 Windows 防火墙（所有网络，任意来源）"
 Name: "virtualdisplay"; Description: "启用虚拟屏（安装或复用 MttVDD 26.12.3，旧版升级另行确认）"; Flags: unchecked
+Name: "startmenuicon"; Description: "创建开始菜单快捷方式"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
+Name: "startup"; Description: "开机启动（登录 Windows 后启动 Kivovik）"; Flags: unchecked checkedonce
 
 [Registry]
 Root: HKLM64; Subkey: "Software\Kivovik"; ValueType: string; ValueName: "InstallDirectory"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 [InstallDelete]
+Type: files; Name: "{commonprograms}\Kivovik\Kivovik.lnk"; Tasks: not startmenuicon
+Type: files; Name: "{app}\KivovikUser.exe"
+Type: files; Name: "{app}\KivovikDisplay.exe"
 Type: files; Name: "{commonprograms}\Kivovik\Kivovik - 检查更新.lnk"
+Type: dirifempty; Name: "{commonprograms}\Kivovik"; Tasks: not startmenuicon
 
 [Files]
 Source: "Upgrade.ps1"; Flags: dontcopy
 Source: "VirtualDisplay.ps1"; Flags: dontcopy
 Source: "{#Stage}-RuntimeFiles.txt"; DestName: "RuntimeFiles.txt"; Flags: dontcopy
-Source: "VirtualDisplay.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Driver}\MttVDD.inf"; DestDir: "{tmp}\MttVDD"; Flags: deleteafterinstall
-Source: "{#Driver}\MttVDD.cat"; DestDir: "{tmp}\MttVDD"; Flags: deleteafterinstall
-Source: "{#Driver}\MttVDD.dll"; DestDir: "{tmp}\MttVDD"; Flags: deleteafterinstall
-Source: "{#Driver}\LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "MttVDD.txt"; Flags: ignoreversion
+Source: "{#Driver}\MttVDD.inf"; DestDir: "{tmp}\MttVDD"; Tasks: virtualdisplay; Flags: deleteafterinstall
+Source: "{#Driver}\MttVDD.cat"; DestDir: "{tmp}\MttVDD"; Tasks: virtualdisplay; Flags: deleteafterinstall
+Source: "{#Driver}\MttVDD.dll"; DestDir: "{tmp}\MttVDD"; Tasks: virtualdisplay; Flags: deleteafterinstall
 Source: "Maintenance.ps1"; Flags: dontcopy
-Source: "Maintenance.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Check: NeedsUpdate
 
 [Icons]
-Name: "{commonprograms}\Kivovik\Kivovik"; Filename: "{app}\Kivovik.exe"
+Name: "{commonprograms}\Kivovik\Kivovik"; Filename: "{app}\Kivovik.exe"; Tasks: startmenuicon
 Name: "{commondesktop}\Kivovik"; Filename: "{app}\Kivovik.exe"; Tasks: desktopicon
 
 [UninstallDelete]
@@ -71,15 +77,29 @@ Type: dirifempty; Name: "{app}"
 var
   RestartForCleanup: Boolean;
   HostRunning: Boolean;
+  StartupEnabled, ListenerEnabled, TasksInitialized, UpgradeMode: Boolean;
   LegacyInstall, DisplayConfigured, UpgradeDriver, KeepDriver: Boolean;
   EnableDisplay, ExternalConfig, UsePrivatePath, DisplayUnavailable: Boolean;
   PreviousDirectory, OldDriver, BackupDirectory: String;
+  InstallCaption, InstallTasksLabel: String;
+  UnchangedFiles: TStringList;
+
+#include "Upgrade.iss"
 
 function InitializeSetup: Boolean;
+var
+  Value: Cardinal;
 begin
-  if RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
+  ListenerEnabled := RegQueryDWordValue(HKLM64, 'SOFTWARE\KivovikService', 'Enabled', Value) and (Value = 1);
+  StartupEnabled := ListenerEnabled or
+    (RegQueryDWordValue(HKLM64, 'SOFTWARE\KivovikService', 'LogonEnabled', Value) and (Value = 1));
+  if not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
     'InstallLocation', PreviousDirectory) then
-    PreviousDirectory := RemoveBackslashUnlessRoot(PreviousDirectory);
+    RegQueryStringValue(HKLM64, 'SOFTWARE\Kivovik', 'InstallDirectory', PreviousDirectory);
+  if PreviousDirectory <> '' then
+    PreviousDirectory := RemoveBackslashUnlessRoot(PreviousDirectory)
+  else if FileExists(ExpandConstant('{commonpf64}\Kivovik.Startup\Kivovik.exe')) then
+    PreviousDirectory := ExpandConstant('{commonpf64}\Kivovik.Startup');
   Result := True;
 end;
 
@@ -101,6 +121,13 @@ begin
   Params := Params + ' -InstallDir "' + ExpandConstant('{app}') + '"';
   if PreviousDirectory <> '' then Params := Params + ' -Previous "' + PreviousDirectory + '"';
   if (Action = 'Prepare') or (Action = 'Migrate') then Params := Params + ' -PackageVersion "{#Version}"';
+  if (Action = 'Prepare') and EnableDisplay then Params := Params + ' -CheckDisplayDriver';
+  if (Action = 'Firewall') and WizardIsTaskSelected('firewall') then Params := Params + ' -AllowFirewall';
+  if Action = 'ClientAccess' then begin
+    if WizardIsTaskSelected('startup') and not StartupEnabled then Params := Params + ' -LogonChange logon'
+    else if StartupEnabled and not WizardSilent and not WizardIsTaskSelected('startup') then
+      Params := Params + ' -LogonChange stop-logon';
+  end;
   if KeepDriver then Params := Params + ' -KeepDriver';
   if Action = 'Driver' then begin
     Params := Params + ' -Source "' + ExpandConstant('{tmp}\MttVDD') + '"';
@@ -118,7 +145,6 @@ begin
     Log(Output.StdOut[I]);
     if Copy(Output.StdOut[I], 1, 12) = 'OlderDriver=' then OldDriver := Copy(Output.StdOut[I], 13, MaxInt);
     if Copy(Output.StdOut[I], 1, 7) = 'Backup=' then BackupDirectory := Copy(Output.StdOut[I], 8, MaxInt);
-    if Output.StdOut[I] = 'DisplayConfigured' then DisplayConfigured := True;
     if Output.StdOut[I] = 'ExternalConfig' then ExternalConfig := True;
     if Pos('DisplayUnavailable=', Output.StdOut[I]) = 1 then DisplayUnavailable := True;
     if Output.StdOut[I] = 'LegacyInstall' then LegacyInstall := True;
@@ -128,11 +154,15 @@ begin
   end;
   for I := 0 to GetArrayLength(Output.StdErr) - 1 do Log(Output.StdErr[I]);
   if not Result and (GetArrayLength(Output.StdErr) > 0) then begin
-    if Action = 'Driver' then
+    if Action = 'Firewall' then
+      SuppressibleMsgBox('主程序已安装，防火墙规则未能更新。请检查 Windows 防火墙策略。' + #13#10 + Output.StdErr[0], mbError, MB_OK, IDOK)
+    else if (Action = 'Driver') or (Action = 'MigrateDisplay') then
       SuppressibleMsgBox('主程序已安装，虚拟屏设置未完成。' + #13#10 + Output.StdErr[0], mbError, MB_OK, IDOK)
     else
       SuppressibleMsgBox(Output.StdErr[0], mbError, MB_OK, IDOK);
-  end else if not Result and (Action = 'Driver') then
+  end else if not Result and (Action = 'Firewall') then
+    SuppressibleMsgBox('主程序已安装，无法运行防火墙配置脚本。', mbError, MB_OK, IDOK)
+  else if not Result and ((Action = 'Driver') or (Action = 'MigrateDisplay')) then
     SuppressibleMsgBox('主程序已安装，无法运行虚拟屏安装脚本。', mbError, MB_OK, IDOK);
 end;
 
@@ -141,12 +171,12 @@ var
   OldVersion, NewVersion: Int64;
 begin
   OldDriver := '';
-  DisplayConfigured := False;
+  DisplayConfigured := RegKeyExists(HKLM64, 'SOFTWARE\Kivovik.Setup');
+  EnableDisplay := WizardIsTaskSelected('virtualdisplay') and not DisplayConfigured;
   UpgradeDriver := False;
   UsePrivatePath := False;
   ExternalConfig := False;
   DisplayUnavailable := False;
-  EnableDisplay := False;
   LegacyInstall := False;
   if GetPackedVersion(ExpandConstant('{app}\Kivovik.exe'), OldVersion) and
     StrToVersion('{#Version}.0', NewVersion) and (ComparePackedVersion(OldVersion, NewVersion) > 0) then
@@ -154,19 +184,22 @@ begin
     Result := 'A newer version of Kivovik is already installed.';
     Exit;
   end;
-  ExtractTemporaryFile('VirtualDisplay.ps1');
+  if EnableDisplay then ExtractTemporaryFile('VirtualDisplay.ps1');
   ExtractTemporaryFile('Upgrade.ps1');
   ExtractTemporaryFile('RuntimeFiles.txt');
   ExtractTemporaryFile('Maintenance.ps1');
+  RequestTrayExit;
   if not Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Prepare') then begin
-    Result := '请退出 Kivovik 并检查服务及目录权限后重试。';
+    Result := '安装准备失败，请检查程序、服务及目录权限后重试。';
     Exit;
   end;
+  FindUnchangedFiles;
+  if not EnableDisplay then Exit;
   if DisplayUnavailable then begin
+    EnableDisplay := False;
     SuppressibleMsgBox('无法检查已安装的 MttVDD 版本。本次仅安装主程序，保留现有驱动和配置。', mbInformation, MB_OK, IDOK);
     Exit;
   end;
-  EnableDisplay := DisplayConfigured or WizardIsTaskSelected('virtualdisplay');
   if OldDriver <> '' then begin
     if WizardSilent then
       UpgradeDriver := ExpandConstant('{param:UPGRADEVDD|0}') = '1'
@@ -177,7 +210,7 @@ begin
         'MttVDD 的全机配置路径将指向 Kivovik 独立目录。选择“否”不更改驱动和配置。',
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
     EnableDisplay := UpgradeDriver;
-  end else if EnableDisplay and ExternalConfig then begin
+  end else if ExternalConfig then begin
     if WizardSilent then
       UsePrivatePath := ExpandConstant('{param:PRIVATEVDD|0}') = '1'
     else
@@ -202,7 +235,13 @@ begin
   if CurStep = ssPostInstall then begin
     if LegacyInstall and not Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Migrate') then
       RaiseException('旧版安装迁移未完成，请检查服务与程序目录后重新运行安装包。');
-    if EnableDisplay then Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Driver');
+    if not Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'ClientAccess') then
+      RaiseException('无法更新主界面登录任务和配置读取权限，请重新运行安装包。');
+    Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Firewall');
+    if DisplayConfigured then
+      Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'MigrateDisplay')
+    else if EnableDisplay then
+      Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Driver');
     ResumeHost;
     if (BackupDirectory <> '') and not WizardSilent then
       MsgBox('旧驱动和配置已备份到 ' + BackupDirectory + '。卸载时将保留备份。', mbInformation, MB_OK);
@@ -212,6 +251,7 @@ end;
 procedure DeinitializeSetup;
 begin
   ResumeHost;
+  if UnchangedFiles <> nil then UnchangedFiles.Free;
 end;
 
 function UninstallNeedRestart: Boolean;

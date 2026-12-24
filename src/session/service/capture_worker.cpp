@@ -10,6 +10,7 @@ module kivovik.session:capture_worker;
 import kivovik.session;
 import :stream_log;
 import :desktop_source;
+import :tray_video;
 import kivovik.sign_in;
 import kivovik.session_display;
 import std;
@@ -39,6 +40,16 @@ public:
 
     bool capturesWindowsDesktop() const { return !source; }
     DesktopSource desktopSource;
+    std::optional<TrayVideo> trayVideo;
+
+    void attachTray(std::wstring channel)
+    {
+        try {
+            trayVideo.emplace(channel);
+        } catch (const std::exception& failure) {
+            qWarning("Cannot attach tray capture: %s", failure.what());
+        }
+    }
     std::optional<VideoCapabilities> resumedCapabilities;
     std::function<void()> displayLost;
     ControllerProgress controller;

@@ -21,6 +21,7 @@ enum class RecoveryStage { none, grace, waiting, reconnecting, restoring, expire
 enum class CaptureState { released, acquiring, captured, releasing };
 enum class AuthorizationPolicy { automatic, explicitApproval, listener, stream, desktop };
 enum class ListenScope { lan, loopback };
+void applyHostSettings(std::span<char*> arguments);
 
 // May enumerate a large directory. Call from a file worker, never from the session loop.
 FileListing listLocalFiles(const std::wstring& directory, bool openDesktop = false, bool includeLocations = false);
@@ -125,6 +126,8 @@ struct SessionStatus {
     unsigned audioWireKbps{};
     std::uint64_t audioSettled{}, audioMissing{}, audioRecovered{}, audioPlcMs{}, audioLate{}, audioUnderruns{};
     bool directFiles = false;
+    bool fileDragAvailable = false;
+    FileDrag fileDrag;
     std::uint64_t clipboardSession = 0;
     std::uint64_t clipboardRevision = 0;
     std::wstring peerName;
@@ -134,9 +137,11 @@ struct SessionStatus {
     MouseMode mode = MouseMode::desktop;
     bool cursorTurnAvailable = true;
     VideoReceiveState videoReceiveState = VideoReceiveState::inactive;
-    VideoSettings videoSettings;
+    // Before the first settings result both peers use the original wire defaults.
+    VideoSettings videoSettings{.capture = CaptureBackend::wgc};
     std::optional<VideoCapabilities> videoCapabilities;
     bool signInDesktop = false;
+    std::wstring trayChannel;
     std::wstring signInError;
     bool videoEncrypted = true;
     bool initialVideoNegotiated = false;
@@ -191,6 +196,10 @@ public:
 
     bool sendClipboard(std::uint64_t session, ClipboardContent content);
     std::optional<ClipboardContent> takeClipboard();
+    void previewFileDrag(std::uint64_t session, FileDrag preview);
+    std::string pullFileDrag(std::uint64_t session, int x, int y);
+    void offerFileDrag(std::string id, std::vector<std::wstring> paths);
+    void endFileDrag(const std::string& id);
     bool startFiles(FileRequest request);
     void pauseFiles(bool paused);
     void cancelFiles();
@@ -210,7 +219,7 @@ public:
     void requestVideoEncryption(bool enabled);
     std::optional<VideoSettings> requestedVideoSettings() const;
     void resolveVideoSettings(bool applied, std::string error = {});
-    void confirmVideoChroma(VideoCodec codec, bool chroma444, bool nativeHevc444 = false, std::wstring error = {});
+    void confirmVideoChroma(VideoCodec codec, bool chroma444, bool native444 = false, std::wstring error = {});
     void onDesktopFrame(std::function<void()> ready);
     void setVideoPaused(bool paused);
     bool takeVideoRefresh();
@@ -223,6 +232,7 @@ public:
     std::optional<EncodedVideoFrame> takeDesktopFrame();
 
     void reportPresentation(const PresentationTiming& timing, std::string_view event);
+    void recordSignInSwap(std::string_view traceId, std::uint32_t frame, std::chrono::steady_clock::time_point at);
     void recordCapturePickup(const CapturePickup& pickup, CaptureBackend backend);
     void sampleStream(std::string_view hostState, int captureAgeMs, int emptyCaptures, int sessionLoopGapMs,
                       int mouseMessageAgeMs, std::optional<CapturePipelineStats> pipelineStats = {});

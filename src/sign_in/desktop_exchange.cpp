@@ -9,38 +9,24 @@ import kivovik.host_ipc;
 import std;
 
 namespace kivovik::host {
-namespace {
-std::wstring sectionName(std::wstring_view name)
-{
-    if (name.size() < 34 || name.size() > 43 || name[32] != L'.' || !validTicket(name.substr(0, 32))
-        || name.substr(33).find_first_not_of(L"0123456789") != std::wstring_view::npos)
-        throw std::runtime_error("无效的桌面会话标识。");
-    return std::format(L"Desktop.{}", name);
-}
-}
-
 struct DesktopExchange::Events {
     std::array<HANDLE, std::to_underlying(Signal::count)> values{};
     ~Events() { for (const auto event : values) if (event) CloseHandle(event); }
 };
 
-DesktopExchange::DesktopExchange(std::wstring_view name, bool create, bool user)
-    : region_(sectionName(name), sizeof(DesktopData), create, user), events_(std::make_unique<Events>())
+DesktopExchange::DesktopExchange(std::wstring_view name, bool create, bool tray)
+    : region_(workerSection(name, tray ? L"User.Video" : L"Desktop"), sizeof(DesktopData), create), events_(std::make_unique<Events>())
 {
     PSECURITY_DESCRIPTOR descriptor{};
-    // Event generic read/write does not include SYNCHRONIZE. The user only
-    // needs to signal and wait on these events, never change their ACL.
-    std::wstring access;
-    if (create) {
-        access = desktopAccess(false);
-        if (user) access += std::format(L"(A;;0x00100002;;;{})", ownerSid());
-    }
+    auto access = create ? serviceAccess() : std::wstring{};
+    if (create && tray) access += std::format(L"(A;;0x00100002;;;{})", ownerSid());
     if (create && !ConvertStringSecurityDescriptorToSecurityDescriptorW(access.c_str(),
         SDDL_REVISION_1, &descriptor, nullptr)) throw std::runtime_error("无法设置桌面通知权限。");
     const auto release = qScopeGuard([&] { if (descriptor) LocalFree(descriptor); });
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
-    for (unsigned i = 0; i != events_->values.size(); ++i) {
-        const auto key = std::format(LR"(Global\Kivovik.Desktop.{}.{})", name, i);
+    const auto count = tray ? std::to_underlying(Signal::input) : std::to_underlying(Signal::count);
+    for (unsigned i = 0; i != count; ++i) {
+        const auto key = std::format(LR"(Global\Kivovik.{}.{}.{})", tray ? L"User.Video" : L"Desktop", name, i);
         auto& event = events_->values[i];
         event = create ? CreateEventW(&attributes, FALSE, FALSE, key.c_str())
                        : OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, key.c_str());
@@ -63,7 +49,7 @@ bool DesktopExchange::wait(Signal id, unsigned timeoutMs) const
 void DesktopExchange::close()
 {
     state().closing = true;
-    for (const auto handle : events_->values) SetEvent(handle);
+    for (const auto handle : events_->values) if (handle) SetEvent(handle);
 }
 
 std::shared_ptr<DesktopExchange> DesktopExchange::join(std::wstring_view name, bool user)
@@ -71,7 +57,7 @@ std::shared_ptr<DesktopExchange> DesktopExchange::join(std::wstring_view name, b
     const auto until = GetTickCount64() + 5000;
     for (;;) {
         try {
-            auto exchange = std::make_shared<DesktopExchange>(name, false, user);
+            auto exchange = std::make_shared<DesktopExchange>(name, false);
             auto& data = exchange->state();
             if (data.worker && data.worker == GetCurrentProcessId() && data.user == user && !data.closing)
                 return exchange;

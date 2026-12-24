@@ -53,18 +53,43 @@ void setColor(const DISPLAYCONFIG_PATH_TARGET_INFO& target, VirtualDisplayMode m
     throw std::runtime_error(std::format("虚拟屏实际输出为 {} {} 位，与请求不符。",
         color.first ? "HDR" : "SDR", color.second));
 }
+
+DisplayTopology restorableLayout()
+{
+    auto layout = DisplayTopology::query();
+    const auto status = layout.paths.empty() ? ERROR_NOT_FOUND : layout.set(SDC_VALIDATE);
+    if (status != ERROR_SUCCESS)
+        throw std::runtime_error(std::format("当前会话无法恢复显示器布局 (错误 {})，已取消切换。请使用本地控制台。", status));
+    return layout;
+}
+
+bool verifyOriginal(DisplayTopology& original) noexcept
+{
+    // Check the final topology independently of the device node and the result of SetDisplayConfig.
+    for (int retry = 0; retry < 10; ++retry) {
+        try {
+            if (DisplayTopology::query().sameLayout(original)) return true;
+        } catch (const std::exception& error) {
+            if (retry == 9) qWarning("Cannot check the restored desktop: %s", error.what());
+        }
+        if (retry == 2 || retry == 6) original.set(SDC_APPLY, true);
+        std::this_thread::sleep_for(100ms);
+    }
+    return false;
+}
 }
 
 class VirtualOutput {
 public:
     VirtualOutput(DisplayResolution size, VirtualDisplayMode mode)
-        : size_(size), mode_(mode), original_(DisplayTopology::query())
+        : size_(size), mode_(mode), original_(restorableLayout())
     {
-        const auto status = original_.paths.empty() ? ERROR_NOT_FOUND : original_.set(SDC_VALIDATE);
-        if (status != ERROR_SUCCESS)
-            throw std::runtime_error(std::format("当前会话无法恢复显示器布局 (错误 {})，已取消切换。请使用本地控制台。", status));
         device_.emplace(size, mode);
+        instance_ = device_->instanceId();
     }
+
+    VirtualOutput(DisplayResolution size, VirtualDisplayMode mode, DisplayTopology original, const std::wstring& instance)
+        : size_(size), mode_(mode), original_(std::move(original)), instance_(instance) {}
 
     ~VirtualOutput()
     {
@@ -75,7 +100,7 @@ public:
     {
         const auto until = std::chrono::steady_clock::now() + 5s;
         do {
-            const auto path = DisplayTopology::query(QDC_ALL_PATHS).findDevice(device_->instanceId());
+            const auto path = DisplayTopology::query(QDC_ALL_PATHS).findDevice(instance_);
             if (path) {
                 target_ = *path;
                 // Confirm the new output before disabling any existing one.
@@ -91,8 +116,9 @@ public:
     bool active() const
     {
         const auto current = DisplayTopology::query();
-        return current.matches(target_, size_, mode_) && current.findDevice(device_->instanceId())
-            && (mode_.privacy || current.preserves(original_)) && readColor(target_.targetInfo) == std::pair{mode_.hdr, mode_.bitsPerChannel};
+        const auto target = current.findDevice(instance_);
+        return target && current.matches(*target, size_, mode_) && (mode_.privacy || current.preserves(original_))
+            && readColor(target->targetInfo) == std::pair{mode_.hdr, mode_.bitsPerChannel};
     }
 
     bool restore() noexcept
@@ -101,23 +127,14 @@ public:
         if (changed_) original_.set(SDC_APPLY);
         const bool removed = device_->remove();
         device_.reset();
-        // Check the final topology independently of the device node and the result of SetDisplayConfig.
-        for (int retry = 0; retry < 10; ++retry) {
-            try {
-                if (DisplayTopology::query().sameLayout(original_)) return removed;
-            } catch (const std::exception& error) {
-                if (retry == 9) qWarning("Cannot check the restored desktop: %s", error.what());
-            }
-            if (retry == 2 || retry == 6) original_.set(SDC_APPLY, true);
-            std::this_thread::sleep_for(100ms);
-        }
-        return false;
+        return verifyOriginal(original_) && removed;
     }
 
 private:
     DisplayResolution size_;
     VirtualDisplayMode mode_;
     DisplayTopology original_;
+    std::wstring instance_;
     std::optional<VirtualDisplayDevice> device_;
     DISPLAYCONFIG_PATH_INFO target_{};
     bool changed_ = false;
@@ -139,4 +156,32 @@ private:
             throw std::runtime_error("切换色彩后，虚拟屏布局或刷新率发生变化。");
     }
 };
+
+void display::saveLayout(std::span<std::byte> snapshot)
+{
+    restorableLayout().save(snapshot);
+}
+
+void display::activateOutput(std::span<const std::byte> snapshot, const std::wstring& instance,
+                             DisplayResolution size, VirtualDisplayMode mode)
+{
+    VirtualOutput(size, mode, DisplayTopology::load(snapshot), instance).activate();
+}
+
+bool display::outputActive(std::span<const std::byte> snapshot, const std::wstring& instance,
+                           DisplayResolution size, VirtualDisplayMode mode)
+{
+    return VirtualOutput(size, mode, DisplayTopology::load(snapshot), instance).active();
+}
+
+void display::restoreLayout(std::span<const std::byte> snapshot)
+{
+    DisplayTopology::load(snapshot).set(SDC_APPLY);
+}
+
+bool display::verifyLayout(std::span<const std::byte> snapshot)
+{
+    auto original = DisplayTopology::load(snapshot);
+    return verifyOriginal(original);
+}
 }

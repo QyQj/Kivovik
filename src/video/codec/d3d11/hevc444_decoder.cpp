@@ -63,7 +63,7 @@ public:
             || bytes.empty() || bytes.size() > maxDesktopFrameBytes) return false;
         if (!meta.isKeyFrame && meta.frameId && meta_.frameId && meta.frameId - meta_.frameId > 1)
             throw KeyFrameRequired("Missing native HEVC reference frame");
-        if (meta.isKeyFrame && !hevcHasFullChroma(bytes)) throw std::runtime_error("Expected 8-bit HEVC 4:4:4");
+        if (meta.isKeyFrame && !hasFullChroma(meta.codec, bytes)) throw std::runtime_error("Expected 8-bit HEVC 4:4:4");
         const auto start = Clock::now();
         av_frame_unref(decoded_.get());
         avCheck(av_new_packet(packet_.get(), static_cast<int>(bytes.size())), "Allocate native HEVC packet");

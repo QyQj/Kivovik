@@ -7,7 +7,7 @@ import kivovik.video;
 import kivovik.audio;
 
 export namespace kivovik::host {
-enum class Operation : std::uint32_t { capabilities, capture, output, suspend };
+enum class Operation : std::uint32_t { capabilities, capture, output, suspend, pause, checkDesktop };
 enum class Signal : std::uint32_t { capture, reply, output, input, applied, audio, count };
 
 // Only fixed-size value types cross processes. GPU objects and encoder
@@ -18,7 +18,7 @@ struct Request {
     std::uint32_t bitrate{}, targetBitrate{};
     int frameRate{}, captureRate{}, minQp{};
     std::uint32_t codec{}, preference{}, captureBackend{};
-    std::uint32_t chroma{}, nativeHevc{}, roi{}, refresh{}, retryHardware{}, regional{}, localCursor{};
+    std::uint32_t chroma{}, native444{}, roi{}, refresh{}, retryHardware{}, regional{}, localCursor{};
     VideoRecovery recovery{};
     double pendingMs{};
     congestion::RateDecision budget{};
@@ -27,7 +27,7 @@ struct Request {
 struct Reply {
     std::uint32_t accepted{}, payloadSize{}, slot{};
     DisplayResolution size{};
-    std::uint32_t hardware{}, software{}, paired{}, dxgi{}, h264Roi{}, hevcRoi{}, nativeHevc{}, virtualDisplay{};
+    std::uint32_t hardware{}, software{}, paired{}, dxgi{}, wgc{}, h264Roi{}, hevcRoi{}, native444Codecs{}, virtualDisplay{};
     std::uint32_t codec{}, keyFrame{}, streamStart{}, chroma{}, encodeTimeUs{}, localCursor{};
     int frameRate{};
     DisplayResolution source{};
@@ -43,13 +43,6 @@ struct Reply {
 };
 
 inline constexpr std::uint32_t maxModes = 128;
-inline constexpr std::uint32_t maxRecord = 4096;
-
-struct DesktopRecord {
-    std::uint32_t size{};
-    std::array<char, maxRecord> data;
-};
-
 // Each queue has exactly one producer and one consumer. Release a slot only
 // after copying it, so a slow reader cannot see a partially overwritten record.
 template<class T, unsigned Count>
@@ -83,12 +76,38 @@ struct CursorReport {
     std::array<std::uint32_t, maxCursorDimension * maxCursorDimension> pixels;
 };
 
+enum class DesktopTarget : std::uint32_t { none, user, wallpaper, winlogon };
+constexpr bool signInInputReady(DesktopTarget active, DesktopTarget requested, DesktopTarget checked, DesktopTarget visible)
+{
+    return (active == DesktopTarget::wallpaper || active == DesktopTarget::winlogon)
+        && active == requested && active == checked && active == visible;
+}
+
+constexpr bool canResumeUserDesktop(Desktop role, DesktopTarget target, bool sameSession, bool closing)
+{
+    return role == Desktop::user && target == DesktopTarget::user && sameSession && !closing;
+}
+
+struct DesktopNotice {
+    std::chrono::steady_clock::time_point changed;
+    DesktopTarget target;
+    unsigned error{};
+};
+
 struct DesktopData {
     std::atomic<ProcessId> worker{};
     ProcessId stream{};
     std::uint32_t session{};
-    bool user{};
+    // Only the stream can promote a verified sign-in worker, never the reverse.
+    std::atomic_bool user{};
     std::atomic_bool closing{}, ready{}, presented{};
+    Reply trayOffer{};
+    Ring<DxgiObservation, 256> dxgi;
+    std::atomic_uint32_t skippedDxgi{};
+    // The dispatch thread publishes a desktop only after validating the active session.
+    std::atomic<DesktopTarget> target{};
+    std::atomic<DesktopTarget> visibleTarget{};
+    Ring<DesktopNotice, 16> desktops;
     std::atomic_uint64_t tick{};
     std::atomic_uint32_t requestId{}, responseId{};
     SessionEncoders encoders{};
@@ -98,8 +117,10 @@ struct DesktopData {
     std::atomic_uint32_t produced{}, consumed{};
     std::array<std::array<std::byte, maxDesktopFrameBytes>, 2> video;
     std::atomic_uint32_t inputId{}, appliedId{};
+    DesktopTarget inputTarget{};
     InputEvent input{};
     bool accepted{};
+    std::atomic_uint32_t playbackError{};
     std::atomic_bool survey{}, cursorEnabled{}, systemArrow{};
     std::atomic_uint32_t cursorId{};
     std::atomic_bool pointerVisible{};
@@ -107,14 +128,13 @@ struct DesktopData {
     CursorReport cursor;
     std::atomic_bool recording{}, audioFailed{};
     Ring<audio::Frame, 32> audio;
-    Ring<DesktopRecord, 128> toUser, toStream;
 };
 
 static_assert(std::is_trivially_copyable_v<Request> && std::is_trivially_copyable_v<Reply>);
 
 class DesktopExchange {
 public:
-    DesktopExchange(std::wstring_view name, bool create, bool user);
+    DesktopExchange(std::wstring_view name, bool create, bool tray = false);
     ~DesktopExchange();
     DesktopData& state() const { return *static_cast<DesktopData*>(region_.data()); }
     void* event(Signal signal) const;

@@ -11,6 +11,48 @@ import kivovik.session;
 namespace kivovik::tests {
 using namespace std::chrono_literals;
 
+static void checkNativeChromaReference(VideoCodec codec)
+{
+    auto sampleReader = makeSoftwareDecoder(codec);
+    for (const bool key : {true, false}) {
+        const auto sample = native444DecoderSample(codec, key);
+        require(sampleReader->decodePacket(sample.bytes, {.encodedWidth = sample.width, .encodedHeight = sample.height,
+                    .isKeyFrame = key, .codec = codec, .native444 = true})
+                && sampleReader->presentLatest(sample.width, sample.height).pixels,
+                "Decode both prebuilt native access units without creating an encoder");
+    }
+    constexpr int w = 256, h = 144;
+    std::vector<std::uint32_t> stripes(w * h);
+    for (int i = 0; i < w * h; ++i) stripes[i] = i % 2 ? 0xffdc1840u : 0xff2040dcu;
+    SoftwareVideoEncoder native(w, h, {.codec = codec, .preference = EncoderPreference::hardware,
+                                       .chroma444 = true, .native444 = true});
+    auto reader = makeSoftwareDecoder(codec);
+    FrameMeta meta{.encodedWidth = w, .encodedHeight = h, .isKeyFrame = true, .codec = codec, .native444 = true};
+    for (int i = 0; i < 3; ++i) {
+        const auto unit = native.encode(stripes, i == 2);
+        require(unit && unit->codec == codec && unit->chroma444 && !unit->chromaSubframes()
+                && unit->keyFrame == (i != 1), "Encode one full-color picture including an independent refresh");
+        if (i == 2) reader = makeSoftwareDecoder(codec);
+        meta.isKeyFrame = unit->keyFrame;
+        require(reader->decodePacket(unit->bytes, meta), "Decode native 4:4:4 with the reference decoder");
+        const auto image = reader->presentLatest(w, h);
+        require(image.pixels && image.width == w && image.height == h, "Decode a native 4:4:4 picture");
+        const auto pixel = &image.pixels[w * (h / 2) + w / 2];
+        require((pixel[0] & 255) > 160 && ((pixel[1] >> 16) & 255) > 160,
+                "Preserve alternating red and blue columns without chroma subsampling");
+        if (i == 2) {
+            auto sent = *unit;
+            sent.encoder = VideoEncoder::hardware;
+            bool rejected = false;
+            try { VideoDecoder{}.decode(sent); } catch (const std::runtime_error&) { rejected = true; }
+            require(rejected, "Do not substitute a CPU decoder for native 4:4:4");
+        }
+    }
+    auto wrong = SoftwareVideoEncoder(w, h, {.codec = codec}).encode(stripes);
+    require(wrong.has_value(), "Generate a subsampled reference");
+    require(!reader->decodePacket(wrong->bytes, meta), "Never report 4:2:0 output as native 4:4:4");
+}
+
 void checkNeutralText(bool softwareOnly)
 {
     constexpr int width = 514, height = 290;
@@ -48,47 +90,7 @@ void checkNeutralText(bool softwareOnly)
             require(unit && unit->keyFrame == (i == 0), "Only the first image may be a keyframe in a continuous stream");
         }
     }
-    {
-        constexpr auto codec = VideoCodec::hevc;
-        auto sampleReader = makeSoftwareDecoder(codec);
-        for (const bool key : {true, false}) {
-            const auto sample = hevc444DecoderSample(key);
-            require(sampleReader->decodePacket(sample.bytes, {.encodedWidth = sample.width, .encodedHeight = sample.height,
-                        .isKeyFrame = key, .codec = codec, .native444 = true})
-                    && sampleReader->presentLatest(sample.width, sample.height).pixels,
-                    "Decode both prebuilt RExt access units without creating an encoder");
-        }
-        constexpr int w = 256, h = 144;
-        std::vector<std::uint32_t> stripes(w * h);
-        for (int i = 0; i < w * h; ++i) stripes[i] = i % 2 ? 0xffdc1840u : 0xff2040dcu;
-        SoftwareVideoEncoder native(w, h, {.codec = codec, .preference = EncoderPreference::hardware,
-                                           .chroma444 = true, .nativeHevc444 = true});
-        auto reader = makeSoftwareDecoder(codec);
-        FrameMeta meta{.encodedWidth = w, .encodedHeight = h, .isKeyFrame = true, .codec = codec, .native444 = true};
-        for (int i = 0; i < 3; ++i) {
-            const auto unit = native.encode(stripes, i == 2);
-            require(unit && unit->codec == codec && unit->chroma444 && !unit->chromaSubframes()
-                    && unit->keyFrame == (i != 1), "Encode one full-color picture including an independent refresh");
-            if (i == 2) reader = makeSoftwareDecoder(codec);
-            meta.isKeyFrame = unit->keyFrame;
-            require(reader->decodePacket(unit->bytes, meta), "Decode native HEVC with the reference decoder");
-            const auto image = reader->presentLatest(w, h);
-            require(image.pixels && image.width == w && image.height == h, "Decode a native 4:4:4 picture");
-            const auto pixel = &image.pixels[w * (h / 2) + w / 2];
-            require((pixel[0] & 255) > 160 && ((pixel[1] >> 16) & 255) > 160,
-                    "Preserve alternating red and blue columns without chroma subsampling");
-            if (i == 2) {
-                auto sent = *unit;
-                sent.encoder = VideoEncoder::hardware;
-                bool rejected = false;
-                try { VideoDecoder{}.decode(sent); } catch (const std::runtime_error&) { rejected = true; }
-                require(rejected, "Do not substitute a CPU decoder for native HEVC 4:4:4");
-            }
-        }
-        auto wrong = SoftwareVideoEncoder(w, h, {.codec = codec}).encode(stripes);
-        require(wrong.has_value(), "Generate a subsampled reference");
-        require(!reader->decodePacket(wrong->bytes, meta), "Never report 4:2:0 output as native 4:4:4");
-    }
+    for (const auto codec : {VideoCodec::hevc, VideoCodec::av1}) checkNativeChromaReference(codec);
     if (softwareOnly) return;
     VideoDecoder decoder;
     const auto frame = decoder.decode(*packet);
@@ -154,7 +156,7 @@ static void checkHardwarePipeline(ID3D11Device& device, VideoCodec codec, bool p
 {
     constexpr DisplayResolution source{640, 360}, smaller{480, 270};
     CapturePipeline pipeline({.encoder = {.frameRate = paired ? 90 : 60, .bitrateBps = 6'000'000, .codec = codec,
-        .preference = EncoderPreference::hardware, .pairedChroma = paired, .nativeHevc444 = native},
+        .preference = EncoderPreference::hardware, .pairedChroma = paired, .native444 = native},
         .allowDynamicResolution = true, .enableAutoDrs = paired});
     VideoDecoder decoder(&device);
     std::int64_t frameId = 0;
@@ -170,7 +172,7 @@ static void checkHardwarePipeline(ID3D11Device& device, VideoCodec codec, bool p
         compressed.sourceWidth = source.width;
         compressed.sourceHeight = source.height;
         compressed.chroma444 = paired || native;
-        compressed.nativeHevc444 = native;
+        compressed.native444 = native;
         if (paired) {
             const auto views = compressed.chromaSubframes();
             require(views && !(*views)[0].empty() && !(*views)[1].empty() && compressed.chromaTileMaps().empty()
@@ -235,11 +237,15 @@ bool checkHardwareDesktop(bool chroma444, VideoCodec codec, bool switchToDxgi, b
     }
     std::string capabilityError;
     auto capabilities = desktop.capabilities(capabilityError);
-    if (!capabilityError.empty()) throw std::runtime_error(capabilityError);
+    if (!capabilities.canUseWgc && !capabilities.canUseDxgi) throw std::runtime_error(capabilityError);
+    settings.capture = capabilities.selectCapture(switchToDxgi ? CaptureBackend::wgc : settings.capture);
+    if (switchToDxgi && (!capabilities.canUseWgc || !capabilities.canUseDxgi))
+        throw std::runtime_error("The capture switch test needs WGC and DXGI: " + capabilityError);
     if (!(capabilities.hardwareCodecs & availableVideoDecoders() & codecBit(codec))) return false;
     if (chroma444) {
+        if (codec != VideoCodec::h264) checkNativeChromaReference(codec);
         const auto decoders = availableHardwareVideoDecoders();
-        capabilities.nativeHevc444 = capabilities.nativeHevc444 && decoders.nativeHevc444;
+        capabilities.native444Codecs &= decoders.native444Codecs;
         capabilities.paired444Codecs &= decoders.paired444Codecs;
         if (!(capabilities.chroma444Codecs() & codecBit(codec))) return false;
     }
@@ -255,7 +261,7 @@ bool checkHardwareDesktop(bool chroma444, VideoCodec codec, bool switchToDxgi, b
             checkHardwarePipeline(*device.Get(), codec, true, false);
             checkRegionalChroma(*device.Get(), codec);
         }
-        if (chroma444 && codec == VideoCodec::hevc && capabilities.nativeHevc444)
+        if (chroma444 && (capabilities.native444Codecs & codecBit(codec)))
             checkHardwarePipeline(*device.Get(), codec, false, true);
     }
     if (exerciseMotion) settings.localCursor = true;
@@ -277,7 +283,7 @@ bool checkHardwareDesktop(bool chroma444, VideoCodec codec, bool switchToDxgi, b
             if (!error.empty()) throw std::runtime_error(error);
             if (frame && !frame->bytes.empty()) {
                 require(frame->encoder == VideoEncoder::hardware, "Encode the desktop texture with hardware");
-                require(frame->chroma444 == settings.chroma444 && frame->nativeHevc444 == settings.nativeHevc444
+                require(frame->chroma444 == settings.chroma444 && frame->native444 == settings.native444
                         && frame->codec == codec, "Keep the requested codec and chroma mode");
                 if (managedGpu && settings.chroma444) {
                     require(frame->pipelineTiming && desktop.pipelineStats(), "Use CapturePipeline for hardware 4:4:4");

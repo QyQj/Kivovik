@@ -300,13 +300,18 @@ void checkDrsFrameHeader()
 int main(int argc, char** argv)
 {
     if (argc >= 2 && std::string_view(argv[1]) == "--probe-video-hardware") {
-        const std::string_view stage = argc == 3 ? argv[2] : "capture";
+        const std::string_view stage = argc == 3 ? argv[2] : "wgc";
         const auto stall = qgetenv("KIVOVIK_TEST_STALLED_HARDWARE");
         if (stall == "1" || (stall == "av1" && stage == "av1")) std::this_thread::sleep_for(15s);
         if (stall == "av1") {
             // Simulate a pending first image, two valid encoders and a hung optional backend.
-            if (stage == "capture") return 0x100 | 1 | 2 | 4 | 32;
+            if (stage == "wgc" || stage == "dxgi") return 0x100 | 2 | 4 | 32;
             return 0x100 | int(stage == "h264" || stage == "hevc");
+        }
+        if (stall == "wgc" || stall == "dxgi") {
+            if (stage == "wgc" || stage == "dxgi")
+                return stage == stall.constData() ? int(0x80070005u) : 0x100 | 2 | 4 | 32;
+            return 0x100 | int(stage == "h264" || stage == "hevc" || stage == "roi" || stage == "hevc-roi");
         }
         return DesktopVideo::probeHardware(stage);
     }
@@ -354,6 +359,31 @@ int main(int argc, char** argv)
             checkAudioSessions();
             checkAudioLoopback(true);
             return 0;
+        }
+        if (app.arguments().contains("--startup-desktop") && !app.arguments().contains("--stall-hardware")) {
+            checkLockedDesktop();
+            for (const auto failed : {"wgc", "dxgi"}) {
+                qputenv("KIVOVIK_TEST_STALLED_HARDWARE", failed);
+                std::string diagnostics;
+                const auto caps = DesktopVideo{}.capabilities(diagnostics);
+                std::string isolatedError;
+                const auto backend = std::string_view(failed) == "wgc" ? CaptureBackend::dxgi : CaptureBackend::wgc;
+                const auto isolated = DesktopVideo{}.capabilities(isolatedError, nullptr, backend);
+                require(isolatedError.empty() && isolated.canUseWgc == caps.canUseWgc
+                        && isolated.canUseDxgi == caps.canUseDxgi && isolated.hardwareCodecs == caps.hardwareCodecs,
+                        "The service and tray each test only their own capture API");
+                qunsetenv("KIVOVIK_TEST_STALLED_HARDWARE");
+                const bool dxgi = std::string_view(failed) == "wgc";
+                const auto blocked = dxgi ? CaptureBackend::wgc : CaptureBackend::dxgi;
+                const VideoSettings requested{.preference = EncoderPreference::hardware, .capture = blocked, .roiEnabled = true};
+                const auto selected = selectVideoPreferences(requested, caps);
+                require(caps.canUseDxgi == dxgi && caps.canUseWgc != dxgi && selected.capture != blocked
+                        && selected.roiEnabled && supportedVideoSettings(caps, selected) && !supportedVideoSettings(caps, requested)
+                        && caps.supportsAmfRoi(VideoCodec::h264) && caps.supportsAmfRoi(VideoCodec::hevc)
+                        && caps.paired444Codecs == (codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc))
+                        && diagnostics.contains(failed) && diagnostics.contains("0x80070005"),
+                        "One failed capture backend must preserve the other, AMD ROI, paired 4:4:4 and diagnostics");
+            }
         }
         std::jthread encoders;
         if (app.arguments().contains("--startup-desktop") && !app.arguments().contains("--stall-hardware"))
@@ -440,6 +470,7 @@ int main(int argc, char** argv)
         checkAudioSessions();
         checkSessionReconnect();
         checkClipboard();
+        checkFileDrag();
         checkFileTransfer();
         checkV2CodecBackends();
         checkNeutralText(softwareOnly);

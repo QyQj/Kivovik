@@ -62,7 +62,7 @@ private:
     QString videoStats;
     VideoCodec displayedCodec = VideoCodec::h264;
     bool displayedChroma444 = false;
-    bool displayedNativeHevc444 = false;
+    bool displayedNative444 = false;
     VideoEncoder displayedEncoder = VideoEncoder::software;
     QThread videoThread;
     VideoWorker* videoWorker;
@@ -95,6 +95,7 @@ private:
         quint64 epoch;
         std::optional<std::tuple<VideoCodec, bool, bool>> confirmChroma;
         std::shared_ptr<AudioSync> audioSync;
+        std::string signInTrace;
     };
     struct QueuedPresent {
         DecodedVideoFrame image;
@@ -104,7 +105,7 @@ private:
         bool streamStart;
         bool localCursor;
         bool chroma444;
-        bool nativeHevc444;
+        bool native444;
         std::uint32_t encodeTimeUs;
         int fps;
         VideoClock::time_point readyAt;
@@ -138,7 +139,7 @@ private:
     void startDecode();
     void commitPresentation(QueuedPresent next, VideoClock::time_point now);
     void presentDesktop(DecodedVideoFrame image, VideoCodec codec, VideoEncoder encoder,
-                        bool streamStart, bool localCursor, bool chroma444, bool nativeHevc444, std::uint32_t encodeTimeUs);
+                        bool streamStart, bool localCursor, bool chroma444, bool native444, std::uint32_t encodeTimeUs);
     void publishCodecLoad(bool reset = false)
     {
         const auto sample = std::exchange(intervalLoad, {});
@@ -248,6 +249,13 @@ void DesktopPresentation::Impl::observeWindow(QQuickWindow* window, bool allowRe
             swapped = std::exchange(syncingSwap, {});
         }
         if (!swapped) return;
+        if (!swapped->signInTrace.empty()) {
+            const auto at = VideoClock::now();
+            QMetaObject::invokeMethod(this, [this, id = std::move(swapped->signInTrace),
+                                            frame = std::uint32_t(swapped->timing.frame.number), at] {
+                session.post([id, frame, at](Session& current) { current.recordSignInSwap(id, frame, at); });
+            }, Qt::QueuedConnection);
+        }
         if (swapped->confirmChroma) {
             QMetaObject::invokeMethod(this, [this, epoch = swapped->epoch, format = *swapped->confirmChroma] {
                 if (controlling() && epoch == videoEpoch)
@@ -534,7 +542,7 @@ void DesktopPresentation::Impl::startDecode()
         timing.decodeWorkMs = streamElapsedMs(decodeStart, decoded);
         QMetaObject::invokeMethod(this, [this, epoch, result = std::move(result), unavailable, timing, decoded,
                                          codec = frame.codec, encoder = frame.encoder, chroma444 = frame.chroma444,
-                                         native = frame.nativeHevc444, streamStart, localCursor = frame.localCursor,
+                                         native = frame.native444, streamStart, localCursor = frame.localCursor,
                                          encodeTimeUs = frame.encodeTimeUs, fps = frame.frameRate, deviceRemoved]() mutable {
             if (epoch != videoEpoch || !controlling()) return;
             videoBusy = false;
@@ -592,9 +600,10 @@ void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoCloc
     if (remoteDisplay && remoteDisplay->isExposed()) {
         std::lock_guard lock(swapMutex);
         const auto confirmChroma = next.streamStart || view.videoSettingsPending
-            ? std::optional{std::tuple{next.codec, next.chroma444, next.nativeHevc444}}
+            ? std::optional{std::tuple{next.codec, next.chroma444, next.native444}}
             : (pendingSwap ? pendingSwap->confirmChroma : std::nullopt);
-        pendingSwap.emplace(WindowSubmission{timing, now, videoEpoch, confirmChroma, view.audioSync});
+        pendingSwap.emplace(WindowSubmission{timing, now, videoEpoch, confirmChroma, view.audioSync,
+            view.signInDesktop ? view.traceId : std::string{}});
     }
     if (timing.outputGapMs >= streamStallMs || timing.decodeWorkMs >= streamStallMs
         || timing.uiWaitMs >= streamStallMs) {
@@ -615,7 +624,7 @@ void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoCloc
     else
         intervalLoad.observe(next.fps, next.encodeTimeUs, next.image.decodeTimeUs);
     presentDesktop(std::move(next.image), next.codec, next.encoder, next.streamStart,
-        next.localCursor, next.chroma444, next.nativeHevc444, next.encodeTimeUs);
+        next.localCursor, next.chroma444, next.native444, next.encodeTimeUs);
     if (view.recovery == RecoveryStage::restoring) {
         session.post([id = view.traceId, received = timing.frame.receivedAt](Session& current) {
             current.confirmRecoveryFrame(id, received);
@@ -624,7 +633,7 @@ void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoCloc
 }
 
 void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCodec codec, VideoEncoder encoder,
-                    bool streamStart, bool localCursor, bool chroma444, bool nativeHevc444, std::uint32_t encodeTimeUs)
+                    bool streamStart, bool localCursor, bool chroma444, bool native444, std::uint32_t encodeTimeUs)
 {
     const QSize encodedSize(image.width, image.height);
     const QSize sourceSize(image.sourceWidth ? image.sourceWidth : image.width,
@@ -633,7 +642,7 @@ void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCod
     const bool sourceChanged = displayedSourceSize != sourceSize;
     const bool drsSwitch = usesVideoPipeline(codec) && displayedCodec == codec && sizeChanged && !sourceChanged;
     const bool streamChanged = (streamStart && !drsSwitch) || displayedCodec != codec
-        || displayedEncoder != encoder || displayedChroma444 != chroma444 || displayedNativeHevc444 != nativeHevc444;
+        || displayedEncoder != encoder || displayedChroma444 != chroma444 || displayedNative444 != native444;
     const bool gpuTexture = image.d3d11RgbaTexture != nullptr;
     const bool decoderChanged = displayedHardwareDecode != image.hardwareDecoded || displayedGpuTexture != gpuTexture;
     displayedHardwareDecode = image.hardwareDecoded;
@@ -642,7 +651,7 @@ void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCod
     displayedLocalCursor = localCursor;
     displayedCodec = codec;
     displayedChroma444 = chroma444;
-    displayedNativeHevc444 = nativeHevc444;
+    displayedNative444 = native444;
     displayedEncoder = encoder;
     displayedSourceSize = sourceSize;
     displayedDecodeTimeUs = image.decodeTimeUs;
@@ -754,7 +763,7 @@ void DesktopPresentation::Impl::refreshDesktopStats()
     };
     const auto encodeMode = displayedEncoder == VideoEncoder::hardware ? QStringLiteral("硬编") : QStringLiteral("软编");
     const auto chroma = !displayedChroma444 ? QStringLiteral(" 4:2:0")
-        : displayedNativeHevc444 ? QStringLiteral(" 4:4:4 原生") : QStringLiteral(" 4:4:4 双子帧");
+        : displayedNative444 ? QStringLiteral(" 4:4:4 原生") : QStringLiteral(" 4:4:4 双子帧");
     const auto decodeMode = displayedHardwareDecode ? QStringLiteral("硬解") : QStringLiteral("软解");
     const auto fps = displayedFps ? QString::number(*displayedFps) : missing;
     const auto bitrate = view.receivedVideoBitsPerSecond

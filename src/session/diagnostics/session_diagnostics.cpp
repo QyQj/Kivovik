@@ -23,7 +23,8 @@ void VideoDeviceInfo::record(const std::string& traceId, bool encoder, std::stri
         {"vendor", QString::fromStdString(vendor)}, {"adapterName", QString::fromStdWString(name)},
         {"backend", QString::fromStdWString(backend)}, {"codecName", format},
         {"width", settings.display.width}, {"height", settings.display.height},
-        {"chroma444", settings.chroma444}, {"nativeHevc444", settings.nativeHevc444},
+        {"chroma444", settings.chroma444}, {"nativeHevc444", settings.native444 && settings.codec == VideoCodec::hevc},
+        {"nativeAv1High", settings.native444 && settings.codec == VideoCodec::av1},
         {"fpsLimit", settings.frameRate}, {"bitrateLimit", qint64(settings.bitrate)}};
     if (!error.empty()) event.insert("error", QString::fromUtf8(error));
     recordStreamEvent(encoder, traceId, std::move(event));
@@ -178,6 +179,12 @@ void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emp
         sample.insert("receivedBps", static_cast<qint64>(s.view.receivedVideoBitsPerSecond.value_or(0)));
     }
     recordStreamEvent(s.incoming, s.view.traceId, std::move(sample));
+}
+
+void Session::recordSignInSwap(std::string_view id, std::uint32_t frame, std::chrono::steady_clock::time_point at)
+{
+    if (impl->view.traceId == id && impl->udpTimings)
+        impl->udpTimings->add("sign_in_swap", frame, impl->udpTimings->us(at));
 }
 
 void Session::reportPresentation(const PresentationTiming& timing, std::string_view eventName)

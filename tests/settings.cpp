@@ -29,6 +29,11 @@ void checkVideoPreferences(QSettings& ini)
         return selectVideoPreferences(p.settings, caps, p.automaticCodec);
     };
     const auto automatic = load();
+    require(VideoSettings{}.capture == CaptureBackend::dxgi && automatic.capture == CaptureBackend::dxgi,
+            "Prefer DXGI for new connections");
+    ini.setValue("video/capture", std::to_underlying(CaptureBackend::wgc));
+    require(load().capture == CaptureBackend::wgc, "Respect a saved WGC preference");
+    ini.remove("video/capture");
     require(automatic.codec == VideoCodec::av1 && automatic.preference == EncoderPreference::automatic,
             "Prefer AV1 when the host encodes and the controller decodes it in hardware");
     caps.hardwareDecoders = h264 | hevc;
@@ -91,12 +96,17 @@ void checkVideoPreferences(QSettings& ini)
     require(load().chroma444 && load().codec == VideoCodec::h264, "Keep AVC444 on H.264-only hosts");
     caps.paired444Codecs |= hevc;
     require(load().chroma444 && load().codec == VideoCodec::hevc, "Prefer negotiated HEVC 4:4:4 over AV1 4:2:0");
-    require(!load().nativeHevc444, "Use paired HEVC by default");
-    caps.nativeHevc444 = true;
-    require(load().nativeHevc444, "Prefer native HEVC when both endpoints support it");
+    require(!load().native444, "Use paired HEVC by default");
+    caps.native444Codecs = hevc;
+    require(load().native444, "Prefer native HEVC when both endpoints support it");
     caps.paired444Codecs |= av1;
-    require(!load().nativeHevc444, "AV1 always uses a pair");
-    caps.nativeHevc444 = false;
+    require(!load().native444, "HEVC support alone must not enable native AV1");
+    caps.native444Codecs |= av1;
+    require(load().codec == VideoCodec::av1 && load().native444, "Prefer native AV1 to a pair");
+    caps.paired444Codecs &= ~av1;
+    require(load().native444 && supportedVideoSettings(caps, load()), "Native AV1 does not require paired support");
+    caps.paired444Codecs |= av1;
+    caps.native444Codecs = 0;
     require(load().chroma444 && load().codec == VideoCodec::av1, "Prefer negotiated AV1 4:4:4");
     for (const auto codec : {VideoCodec::hevc, VideoCodec::av1}) {
         ini.setValue("video/codec", static_cast<int>(codec));
@@ -128,6 +138,19 @@ void checkSettings()
     }
     require(openClientPreferences(portable.path()).value("input/gameMouseSpeedPercent").toInt() == 80
             && previous.value("input/gameMouseSpeedPercent").toInt() == 125, "Respect new settings and preserve the old file");
+
+    const auto userDirectory = portable.filePath("profile");
+    {
+        auto settings = openClientPreferences(portable.path(), userDirectory);
+        require(settings.fileName() == userDirectory + "/Kivovik.ini"
+                && settings.value("input/gameMouseSpeedPercent").toInt() == 80,
+                "Import installed preferences into a writable per-user directory");
+        settings.setValue("input/gameMouseSpeedPercent", 95);
+        settings.sync();
+    }
+    require(openClientPreferences(portable.path(), userDirectory).value("input/gameMouseSpeedPercent").toInt() == 95
+            && openClientPreferences(portable.path()).value("input/gameMouseSpeedPercent").toInt() == 80,
+            "Keep user preferences across upgrades without writing to Program Files");
 
     QSettings legacy(QSettings::IniFormat, QSettings::UserScope, "EjyRDP", "upgrade");
     const auto peer = Session(L"upgrade-peer").deviceId();

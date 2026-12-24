@@ -50,7 +50,7 @@ struct VideoDecoder::Impl {
             || frame.frameRate < minDesktopFrameRate || frame.frameRate > maxDesktopFrameRate)
             throw std::invalid_argument("Invalid video decoding parameters");
         if (!usesVideoPipeline(frame.codec) || frame.pairedChroma()
-            || (frame.nativeHevc444 && (!frame.chroma444 || frame.codec != VideoCodec::hevc
+            || (frame.native444 && (!frame.chroma444 || frame.codec == VideoCodec::h264
                 || frame.encoder != VideoEncoder::hardware)))
             throw std::invalid_argument("Expected a single video picture");
         decoder.reset();
@@ -62,7 +62,7 @@ struct VideoDecoder::Impl {
             backendFormat = frame.codec;
         }
         if (frame.codec == VideoCodec::av1 && (frame.ltrRecovery
-            || (frame.keyFrame && !hasIndependentAv1Picture(frame.bytes)))) {
+            || (frame.keyFrame && !hasIndependentAv1Picture(frame.bytes, frame.native444)))) {
             backend.reset();
             throw KeyFrameRequired("Expected AV1 sequence header and visible key frame");
         }
@@ -79,7 +79,9 @@ struct VideoDecoder::Impl {
         if ((backendSoftware || native444) && (backendSize != size || frame.streamStart)) backend.reset();
         try {
             if (native444) {
-                if (!backend && displayDevice) backend = makeNativeHevc444Decoder(displayDevice.Get());
+                if (!backend && displayDevice)
+                    backend = frame.codec == VideoCodec::av1 ? makeNativeAv1HighDecoder(displayDevice.Get())
+                                                             : makeNativeHevc444Decoder(displayDevice.Get());
             } else if (!backend && !backendSoftware) {
                 backend = makeD3d11vaDecoder(frame.codec, displayDevice.Get());
             }
@@ -234,11 +236,15 @@ struct VideoDecoder::Impl {
 VideoDecoder::VideoDecoder(void* d3d11DisplayDevice) : impl(std::make_unique<Impl>(d3d11DisplayDevice)) {}
 VideoDecoder::~VideoDecoder() = default;
 
-EncodedVideoFrame hevc444DecoderSample(bool keyFrame)
+EncodedVideoFrame native444DecoderSample(VideoCodec codec, bool keyFrame)
 {
+    // FFmpeg 8.1.4 libaom-av1, gray 640x384/60, yuv444p, realtime, cpu-used=8, lag-in-frames=0.
+    constexpr auto av1Key = "12000a0b20000024c4ff7f36be4080322f100085a0041041080000b453c5e4a6"
+                            "399306a293989432b872d9ba4e14ed5c33f86846b4a57d62dcf6760b6230d880";
+    constexpr auto av1Delta = "1200321c30038080fdf80690001659658a000080009834de7da237a8455fcb10";
     // FFmpeg 8.1.4 libx265, two synthetic gray yuv444p frames at 640x384/60.
     // ultrafast, zerolatency, info=0:repeat-headers=1:pools=none. Annex B IDR then P.
-    const auto data = QByteArray::fromHex(keyFrame
+    const auto data = QByteArray::fromHex(codec == VideoCodec::av1 ? (keyFrame ? av1Key : av1Delta) : keyFrame
         ? "0000000140010C01FFFF0408000003009E0800000300005ABA024000000001420101040800000300"
           "9E0800000300005A9000A040302CB7494985E02D010000030001000003003C08000000014401C070"
           "306011200000012801ADE0D117CE7322EEBAEDA718A0000003000003000003000003000003000003"
@@ -246,8 +252,8 @@ EncodedVideoFrame hevc444DecoderSample(bool keyFrame)
         : "000000010201D0097882709E8000000300000978");
     const auto bytes = std::as_bytes(std::span(data.constData(), data.size()));
     EncodedVideoFrame frame{640, 384, {bytes.begin(), bytes.end()}, keyFrame, VideoEncoder::hardware,
-                            keyFrame, VideoCodec::hevc, 0, false, 60};
-    frame.chroma444 = frame.nativeHevc444 = true;
+                            keyFrame, codec, 0, false, 60};
+    frame.chroma444 = frame.native444 = true;
     return frame;
 }
 
@@ -290,17 +296,19 @@ HardwareDecoderCapabilities availableHardwareVideoDecoders(void* d3d11DisplayDev
             qInfo("Hardware decoder %u unavailable: %s", unsigned(codec), error.what());
         }
     }
-    try {
-        const auto vendor = adapterVendor(*device.Get());
-        if (vendor != 0x10de && vendor != 0x8086) return caps;
-        VideoDecoder decoder(device.Get());
-        for (const bool keyFrame : {true, false}) {
-            const auto image = decoder.decode(hevc444DecoderSample(keyFrame));
-            if (!image || !image->hardwareDecoded || !image->d3d11RgbaTexture || image->pixels) return caps;
+    for (const auto codec : {VideoCodec::hevc, VideoCodec::av1}) {
+        try {
+            const auto vendor = adapterVendor(*device.Get());
+            if (vendor != 0x8086 && !(vendor == 0x10de && codec == VideoCodec::hevc)) continue;
+            VideoDecoder decoder(device.Get());
+            const auto presents = [&](bool keyFrame) {
+                const auto image = decoder.decode(native444DecoderSample(codec, keyFrame));
+                return image && image->hardwareDecoded && image->d3d11RgbaTexture && !image->pixels;
+            };
+            if (presents(true) && presents(false)) caps.native444Codecs |= codecBit(codec);
+        } catch (const std::runtime_error& error) {
+            qInfo("Native 4:4:4 decoder %u unavailable: %s", unsigned(codec), error.what());
         }
-        caps.nativeHevc444 = true;
-    } catch (const std::runtime_error& error) {
-        qInfo("Native HEVC 4:4:4 decoding unavailable: %s", error.what());
     }
     return caps;
 }

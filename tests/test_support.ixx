@@ -31,6 +31,7 @@ void checkAmdSync();
 void checkConnectionMetrics();
 void checkRateGuidance();
 void checkClipboard();
+void checkFileDrag();
 void checkFileTransfer();
 void checkV2WireCrypto();
 void checkV2FecPmtu();

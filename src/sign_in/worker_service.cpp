@@ -9,6 +9,7 @@ import std;
 import kivovik.host_ipc;
 import kivovik.sign_in;
 import kivovik.desktop_worker;
+import kivovik.display_broker;
 import kivovik.video;
 
 namespace {
@@ -36,10 +37,10 @@ void WINAPI control(DWORD code)
     }
 }
 
-Handle desktopToken(DWORD session, bool user)
+Handle desktopToken(DWORD session, bool tray)
 {
     HANDLE raw{};
-    if (user) {
+    if (tray) {
         if (!WTSQueryUserToken(session, &raw)) return {nullptr, CloseHandle};
         Handle token(raw, CloseHandle);
         if (!registeredUser(token.get())) return {nullptr, CloseHandle};
@@ -56,53 +57,37 @@ Handle desktopToken(DWORD session, bool user)
     return token;
 }
 
-Handle launch(DWORD session, host::Desktop desktop, const std::wstring& ticket, bool display)
+enum class Role { capture, tray, restore };
+
+Handle launch(DWORD session, host::Desktop desktop, const std::wstring& ticket, Role role, std::wstring_view secure = {})
 {
-    const bool user = !display && desktop == host::Desktop::user;
-    const auto token = desktopToken(session, user);
+    const bool tray = role == Role::tray;
+    if (tray && desktop != host::Desktop::user) return {nullptr, CloseHandle};
+    const auto token = desktopToken(session, tray);
     if (!token) return {nullptr, CloseHandle};
     wchar_t path[MAX_PATH]{};
     const auto length = GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (!length || length >= MAX_PATH) return {nullptr, CloseHandle};
     const auto directory = std::filesystem::path(path).parent_path();
-    const auto program = directory / (display ? L"KivovikDisplay.exe" : L"KivovikWorker.exe");
-    const auto mode = display ? L"--session" : user ? L"--desktop" : L"--sign-in";
-    auto command = std::format(L"\"{}\" {} {}", program.native(), mode, ticket);
+    const auto program = directory / (tray ? L"Kivovik.exe" : L"KivovikWorker.exe");
+    const auto mode = role == Role::restore ? L"--restore-display" : tray ? L"--after-sign-in"
+        : desktop == host::Desktop::user ? L"--desktop" : L"--sign-in";
+    auto command = std::format(L"\"{}\" {}", program.native(), mode);
+    if (!tray) command += L" " + ticket;
     STARTUPINFOW startup{sizeof(startup)};
     wchar_t login[] = L"WinSta0\\Winlogon";
     wchar_t normal[] = L"WinSta0\\Default";
-    startup.lpDesktop = desktop == host::Desktop::user ? normal : login;
+    const bool wallpaper = role == Role::capture && desktop == host::Desktop::signIn && secure == L"Default";
+    startup.lpDesktop = desktop == host::Desktop::user || wallpaper ? normal : login;
     PROCESS_INFORMATION child{};
     void* environment{};
-    if (user && !CreateEnvironmentBlock(&environment, token.get(), FALSE)) return {nullptr, CloseHandle};
+    if (tray && !CreateEnvironmentBlock(&environment, token.get(), FALSE)) return {nullptr, CloseHandle};
     const auto release = qScopeGuard([&] { if (environment) DestroyEnvironmentBlock(environment); });
     if (!CreateProcessAsUserW(token.get(), program.c_str(), command.data(), nullptr, nullptr, FALSE,
             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment, directory.c_str(), &startup, &child))
         return {nullptr, CloseHandle};
     CloseHandle(child.hThread);
     return {child.hProcess, CloseHandle};
-}
-
-void updateDisplay(host::ConnectionLink& link, Handle& display)
-{
-    using enum host::DisplayStatus;
-    auto& state = link.state();
-    auto& request = state.display;
-    if (display && WaitForSingleObject(display.get(), 0) != WAIT_TIMEOUT) {
-        display.reset();
-        if (request.status == starting || request.status == running || request.status == restoring)
-            request.status = failed;
-    }
-    if (display || request.status != requested) return;
-    request.status = starting;
-    if (request.release) {
-        request.status = restored;
-        return;
-    }
-    const auto session = state.session.load();
-    if (session && validVirtualDisplay(request.size, request.mode))
-        display = launch(session, state.desktop.load(), link.ticket(), true);
-    if (!display) request.status = failed;
 }
 
 DWORD serve(std::wstring ticket)
@@ -113,21 +98,37 @@ DWORD serve(std::wstring ticket)
     const Handle stream(OpenProcess(SYNCHRONIZE, FALSE, state.stream), CloseHandle);
     if (!parent || !stream || !link.live() || !bootEnabled()) return ERROR_ACCESS_DENIED;
     const HANDLE wait[]{parent.get(), stream.get(), stopEvent};
-    Handle worker(nullptr, CloseHandle), display(nullptr, CloseHandle);
+    Handle worker(nullptr, CloseHandle);
+    ULONGLONG trayStart{};
+    DisplayBroker display(link);
     const auto stopWorker = [&] {
         state.worker = 0;
+        trayStart = 0;
         state.desktop = host::Desktop::waiting;
         state.session = 0;
         ++state.generation;
-        if (worker && WaitForSingleObject(worker.get(), 750) == WAIT_TIMEOUT)
+        if (worker && WaitForSingleObject(worker.get(), 750) == WAIT_TIMEOUT) {
             TerminateProcess(worker.get(), ERROR_CANCELLED);
+            WaitForSingleObject(worker.get(), 1000);
+        }
         worker.reset();
     };
     const auto release = qScopeGuard([&] {
+        display.shutdown();
         state.closing = true;
-        state.display.release = true;
+        while (!display.stopped()) {
+            // The stream may have exited between desktop workers. Only start a
+            // replacement for restoration in the original local console.
+            const auto session = display.recoverySession();
+            if (session && (!worker || WaitForSingleObject(worker.get(), 0) == WAIT_OBJECT_0)
+                && displayConsole(session)) {
+                const auto desktop = stateOf(session) == SessionState::unlocked
+                    ? host::Desktop::user : host::Desktop::signIn;
+                worker = launch(session, desktop, link.ticket(), Role::restore);
+            }
+            Sleep(40);
+        }
         stopWorker();
-        if (display) WaitForSingleObject(display.get(), 9000);
     });
     ULONGLONG retry{};
     while (!state.closing && WaitForMultipleObjects(3, wait, FALSE, 0) == WAIT_TIMEOUT && bootEnabled()) {
@@ -136,21 +137,41 @@ DWORD serve(std::wstring ticket)
         const auto session = bootTarget().value_or(0);
         const auto desktop = !session ? host::Desktop::waiting : stateOf(session) == SessionState::unlocked
             ? host::Desktop::user : host::Desktop::signIn;
+        // bootTarget has verified the signed-in owner. Keep the encrypted
+        // worker for this session. The stream also waits for Default to be active.
+        if (worker && session && state.session == session && state.desktop == host::Desktop::signIn
+            && desktop == host::Desktop::user) {
+            state.desktop = desktop;
+            trayStart = now + 250;
+        }
         if (worker && (state.session != session || state.desktop != desktop
              || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT || state.restart == state.generation.load()))
             stopWorker();
-        if (session && !worker && now >= retry) {
+        if (session && !worker) {
+            const auto secure = display.takeDesktop(session);
+            if (secure.empty() && now < retry) {
+                if (WaitForMultipleObjects(3, wait, FALSE, 30) != WAIT_TIMEOUT) break;
+                continue;
+            }
             const auto generation = state.generation.load() + 1;
-            worker = launch(session, desktop, link.workerName(generation), false);
+            const auto name = link.workerName(generation);
             retry = now + 300;
+            worker = launch(session, desktop, name, Role::capture, secure);
             if (worker) {
+                if (desktop == host::Desktop::user) trayStart = now + 250;
                 state.session = session;
                 state.desktop = desktop;
                 state.worker = GetProcessId(worker.get());
                 state.generation = generation;
             }
         }
-        updateDisplay(link, display);
+        // Give an existing tray two panel refreshes. A user-initiated exit must not
+        // restart the worker or respawn the tray during the same desktop generation.
+        if (trayStart && now >= trayStart) {
+            trayStart = 0;
+            if (!state.userProcess && desktop == host::Desktop::user)
+                launch(session, desktop, {}, Role::tray);
+        }
         if (WaitForMultipleObjects(3, wait, FALSE, 60) != WAIT_TIMEOUT) break;
     }
     return ERROR_SUCCESS;
@@ -186,8 +207,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         return kivovik::DesktopVideo::probeHardware(QString::fromWCharArray(argv[2]).toStdString());
     if (argc == 3) {
         const std::wstring_view mode = argv[1];
-        if (mode != L"--desktop" && mode != L"--sign-in") return ERROR_INVALID_PARAMETER;
         try {
+            if (mode == L"--restore-display") return kivovik::sign_in::restoreDesktop(argv[2]);
+            if (mode != L"--desktop" && mode != L"--sign-in") return ERROR_INVALID_PARAMETER;
             return kivovik::sign_in::runDesktopWorker(argv[2], mode == L"--desktop");
         } catch (const std::exception&) {
             return ERROR_GEN_FAILURE;

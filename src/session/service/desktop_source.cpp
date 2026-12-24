@@ -34,7 +34,7 @@ public:
     {
         VideoCapabilities caps;
         try {
-            caps = client.capabilities();
+            caps = client.capabilities(error);
         } catch (const std::exception& failure) {
             error = failure.what();
             caps.canRenderLocalCursor = false;

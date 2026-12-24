@@ -38,20 +38,25 @@ target_sources(kivovik_clipboard
     PUBLIC FILE_SET CXX_MODULES FILES
         clipboard_sync.ixx
         files/clipboard_files.ixx
+        files/drag_image.ixx
     PRIVATE FILE_SET clipboard_partitions TYPE CXX_MODULES FILES
         files/file_paste.cpp
+        files/drag_source.cpp
+        files/host_file_drag.cpp
     PRIVATE
         clipboard_sync.cpp
+        files/drag_image.cpp
 )
 set_target_properties(kivovik_clipboard PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(kivovik_clipboard PUBLIC kivovik_core Qt6::Gui)
 target_link_libraries(Kivovik PRIVATE kivovik_clipboard)
-target_link_libraries(KivovikWorker PRIVATE kivovik_clipboard)
 
 target_sources(Kivovik
     PRIVATE FILE_SET CXX_MODULES FILES
         app.ixx
+        tray_desktop.ixx
         files/shell_drop.ixx
+        files/drag_out.ixx
         files/file_pane_data.ixx
         files/file_window_device.ixx
         input/remote_input.ixx

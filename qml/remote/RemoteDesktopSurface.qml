@@ -99,17 +99,40 @@ Rectangle {
         readonly property bool pointerInVideo: enabled && containsMouse
         readonly property bool capturing: surface.bridge.capturing
         property bool releasedByUser: false
+        property bool draggingOut: false
+        property bool leftPressed: false
+        property point pressPosition
+        readonly property bool canDragOut: enabled && capturing && leftPressed && dropArea.enabled
+                                           && dropArea.live && (pressedButtons & Qt.LeftButton) !== 0
+        function leaveVideo(x, y) {
+            if (canDragOut && Math.hypot(x - pressPosition.x, y - pressPosition.y) >= Qt.styleHints.startDragDistance) {
+                dropArea.position(x, y)
+                draggingOut = surface.bridge.files.beginDragOut(dropArea.dropX, dropArea.dropY)
+            }
+            surface.bridge.release()
+        }
+        function finishDrag(drop) {
+            if (!draggingOut) return
+            draggingOut = false
+            surface.bridge.files.finishDragOut(drop)
+        }
+        Shortcut {
+            sequence: "Esc"
+            enabled: inputArea.draggingOut
+            onActivated: inputArea.finishDrag(false)
+        }
         Connections {
             target: surface.bridge
             function onInputReleased() { inputArea.releasedByUser = true }
         }
         onPointerInVideoChanged: {
             releasedByUser = false
-            if (pointerInVideo) surface.bridge.enterSurface()
-            else surface.bridge.release()
+            if (!pointerInVideo) {
+                if (!canDragOut) surface.bridge.release()
+            } else if (!draggingOut) surface.bridge.enterSurface()
         }
         function resumeIfNeeded() {
-            if (pointerInVideo && !releasedByUser && !surface.bridge.inputEngaged
+            if (!draggingOut && pointerInVideo && !releasedByUser && !surface.bridge.inputEngaged
                     && !surface.bridge.inputNotice)
                 surface.bridge.enterSurface()
         }
@@ -119,7 +142,9 @@ Rectangle {
 
         onActiveFocusChanged: if (!activeFocus && surface.bridge.inputEngaged) surface.bridge.release()
         onPositionChanged: function(mouse) {
-            if (capturing) surface.bridge.pointer(mouse.x, mouse.y)
+            if (draggingOut) return
+            if (capturing && !surface.bridge.gameMouse && !contains(Qt.point(mouse.x, mouse.y))) leaveVideo(mouse.x, mouse.y)
+            else if (capturing) surface.bridge.pointer(mouse.x, mouse.y)
             else resumeIfNeeded()
         }
         onPressed: function(mouse) {
@@ -127,15 +152,32 @@ Rectangle {
                 resumeIfNeeded()
                 return
             }
+            if (mouse.button === Qt.LeftButton) {
+                leftPressed = true
+                pressPosition = Qt.point(mouse.x, mouse.y)
+            }
             surface.bridge.pointer(mouse.x, mouse.y)
             surface.bridge.button(mouse.button, true)
         }
         onReleased: function(mouse) {
+            if (mouse.button === Qt.LeftButton) {
+                leftPressed = false
+                if (draggingOut) {
+                    finishDrag(!contains(Qt.point(mouse.x, mouse.y)))
+                    resumeIfNeeded()
+                    return
+                }
+            }
             if (capturing && !surface.bridge.gameMouse && pointerInVideo)
                 surface.bridge.pointer(mouse.x, mouse.y)
             surface.bridge.button(mouse.button, false)
         }
-        onCanceled: if (surface.bridge.inputEngaged) surface.bridge.release()
+        onCanceled: {
+            leftPressed = false
+            finishDrag(false)
+            if (surface.bridge.inputEngaged) surface.bridge.release()
+        }
+        onEnabledChanged: if (!enabled) finishDrag(false)
         onWheel: function(wheel) {
             if (surface.bridge.capturing) {
                 surface.bridge.wheel(wheel.angleDelta.y, wheel.angleDelta.x)

@@ -24,8 +24,10 @@ ControlMenu {
     SelectionMenu {
         title: qsTr("桌面采集")
         enabled: root.settingsAvailable
-        options: [{label: qsTr("Windows Graphics Capture (WGC)"), value: 0},
-                  {label: qsTr("DXGI 桌面复制"), value: 1, enabled: root.options.canUseDxgi}]
+        options: root.options.canUseWgc || root.options.canUseDxgi
+                 ? [{label: qsTr("Windows Graphics Capture (WGC)"), value: 0, enabled: root.options.canUseWgc},
+                    {label: qsTr("DXGI 桌面复制"), value: 1, enabled: root.options.canUseDxgi}]
+                 : [{label: qsTr("GDI 软件采集"), value: 0, enabled: false}]
         selectedValue: root.options.capture
         available: !root.bridge.videoSettingsPending
         onChosen: option => root.bridge.changeCaptureBackend(option.value)

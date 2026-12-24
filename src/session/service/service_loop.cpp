@@ -51,10 +51,15 @@ public:
 
     void start(std::wstring profile, Playback::Submit submit, AuthorizationPolicy policy)
     {
+        auto channel = policy == AuthorizationPolicy::desktop ? profile : std::wstring{};
         session.emplace(std::move(profile), std::move(submit), policy);
         if (policy == AuthorizationPolicy::desktop) {
             desktopOnly = true;
             session->attachDesktop();
+            auto* worker = &captureWorker;
+            QMetaObject::invokeMethod(worker, [worker, channel = std::move(channel)] {
+                worker->attachTray(channel);
+            }, Qt::QueuedConnection);
             tick.start(5);
             return;
         }
@@ -227,7 +232,7 @@ private:
                 : requested->display == current.display || requested->display == DisplayResolution{} || requested->display == source;
             const bool applied = !frame.bytes.empty()
                 && frame.frameRate == requested->frameRate && frame.codec == requested->codec
-                && frame.chroma444 == requested->chroma444 && frame.nativeHevc444 == requested->nativeHevc444
+                && frame.chroma444 == requested->chroma444 && frame.native444 == requested->native444
                 && modeMatches && resolutionMatches;
             if (!applied && current.virtualDisplay && !requested->virtualDisplay) {
                 session->disconnect();
@@ -405,9 +410,13 @@ private:
                 return;
             }
             session->reportSignInError({});
-            session->publishVideoCapabilities(std::move(prepared->caps));
+            const auto& caps = prepared->caps;
             recordStreamEvent(true, session->status().traceId, {{"event", "startup_capabilities"},
-                {"elapsedMs", prepared->elapsedMs}, {"error", QString::fromStdString(prepared->error)}});
+                {"elapsedMs", prepared->elapsedMs}, {"error", QString::fromStdString(prepared->error)},
+                {"signIn", caps.signInOnly}, {"dxgi", caps.canUseDxgi}, {"wgc", caps.canUseWgc},
+                {"hardware", int(caps.hardwareCodecs)}, {"paired444", int(caps.paired444Codecs)},
+                {"native444", int(caps.native444Codecs)}, {"amfRoi", caps.canUseH264Roi}, {"amfHevcRoi", caps.canUseHevcRoi}});
+            session->publishVideoCapabilities(std::move(prepared->caps));
             prepared.reset();
             return;
         }

@@ -14,7 +14,11 @@ export class PasteDirectory final : public QObject {
     void poll(std::uint64_t ticket, QDeadlineTimer deadline, std::function<std::wstring()> resolve,
               std::function<bool()> current, std::function<void(std::wstring)> ready)
     {
-        if (generation != ticket || deadline.hasExpired() || !current()) return;
+        if (generation != ticket || !current()) return;
+        if (deadline.hasExpired()) {
+            ready({});
+            return;
+        }
 
         // Never accumulate blocked COM threads. A newer paste waits for the old query
         // to return, then replaces its result without using it.

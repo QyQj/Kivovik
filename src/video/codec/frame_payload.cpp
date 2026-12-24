@@ -7,7 +7,7 @@ namespace kivovik {
 
 inline constexpr std::size_t chromaSubframeHeaderBytes = 2 * sizeof(std::uint32_t);
 
-std::span<const std::byte> av1Payload(std::span<const std::byte> bytes, bool* independent = nullptr)
+std::span<const std::byte> av1Payload(std::span<const std::byte> bytes, bool* independent = nullptr, bool highProfile = false)
 {
     // A trimming-only caller must preserve incomplete samples for the decoder.
     // A producer checking the frame type must reject malformed output.
@@ -35,8 +35,10 @@ std::span<const std::byte> av1Payload(std::span<const std::byte> bytes, bool* in
         const auto type = (header >> 3) & 15;
         if (independent) {
             if (type == 1) {
-                // Only Main profile video sequences, never reduced still-picture headers.
-                if (frameHeader || size < 2 || (std::to_integer<unsigned>(bytes[offset]) & 0xf8)) return malformed;
+                // seq_profile is 0 for Main, 1 for High. Neither path accepts still pictures.
+                const auto expected = highProfile ? 0x20u : 0u;
+                if (frameHeader || size < 2 || (std::to_integer<unsigned>(bytes[offset]) & 0xf8) != expected)
+                    return malformed;
                 sequence = true;
             } else if (type == 3 || type == 6) {
                 if (frameHeader || !size) return malformed;
@@ -56,10 +58,10 @@ std::span<const std::byte> av1Payload(std::span<const std::byte> bytes, bool* in
     return bytes.first(pictureEnd);
 }
 
-bool hasIndependentAv1Picture(std::span<const std::byte> bytes)
+bool hasIndependentAv1Picture(std::span<const std::byte> bytes, bool highProfile = false)
 {
     bool independent = false;
-    av1Payload(bytes, &independent);
+    av1Payload(bytes, &independent, highProfile);
     return independent;
 }
 

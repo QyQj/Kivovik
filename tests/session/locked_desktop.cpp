@@ -7,10 +7,53 @@ module kivovik.tests;
 
 import std;
 import kivovik.session;
+import kivovik.worker_display;
+import kivovik.desktop_exchange;
+import kivovik.host_ipc;
 
 namespace kivovik::tests {
+namespace {
+void checkDisplayHandoff()
+{
+    using enum sign_in::LayoutStep;
+    sign_in::WorkerDisplay plan;
+    require(plan.canCapture(false), "An ordinary desktop needs no virtual display");
+    plan.step = apply;
+    require(!plan.canCapture(true), "Do not capture during layout changes");
+    plan.complete(apply, active);
+    require(plan.canCapture(true) && !plan.canCapture(false), "A new desktop must validate the active output itself");
+    plan.step = restore;
+    plan.complete(apply, active);
+    require(plan.recovering() && !plan.canCapture(true), "Late activation cannot undo a pending restore");
+    plan.complete(restore, reverted);
+    require(!plan.canCapture(true), "Wait for device removal before accepting physical frames");
+    plan.step = verify;
+    require(plan.recovering(), "A successor may verify the saved layout after device removal");
+    plan.complete(verify, verified);
+    plan.shutdown = true;
+    plan.step = idle;
+    require(!plan.canCapture(true), "Disconnect does not resume sharing on the physical display");
+}
+}
+
 void checkLockedDesktop()
 {
+    checkDisplayHandoff();
+    using enum host::DesktopTarget;
+    require(host::canResumeUserDesktop(host::Desktop::user, user, true, false)
+        && !host::canResumeUserDesktop(host::Desktop::signIn, user, true, false)
+        && !host::canResumeUserDesktop(host::Desktop::user, wallpaper, true, false)
+        && !host::canResumeUserDesktop(host::Desktop::user, winlogon, true, false)
+        && !host::canResumeUserDesktop(host::Desktop::user, user, false, false)
+        && !host::canResumeUserDesktop(host::Desktop::user, user, true, true),
+        "Only the verified owner's active desktop may resume a live sign-in worker");
+    require(host::signInInputReady(wallpaper, wallpaper, wallpaper, wallpaper)
+        && host::signInInputReady(winlogon, winlogon, winlogon, winlogon), "Route each verified sign-in desktop");
+    require(!host::signInInputReady(winlogon, wallpaper, winlogon, winlogon)
+        && !host::signInInputReady(winlogon, winlogon, winlogon, none)
+        && !host::signInInputReady(wallpaper, wallpaper, winlogon, wallpaper)
+        && !host::signInInputReady(user, user, user, user)
+        && !host::signInInputReady(none, none, none, none), "Reject stale and unverified sign-in input");
     bool locked = true;
     Session host(L"locked-host", {}, AuthorizationPolicy::explicitApproval);
     Session controller(L"locked-controller");
@@ -54,6 +97,7 @@ void checkLockedDesktop()
     require(controller.status().videoEncrypted && host.status().videoEncrypted,
             "Locking switches the sender back to encryption before any login frame");
     require(!controller.status().directFiles && !host.status().directFiles
+            && !controller.status().fileDragAvailable && !host.status().fileDragAvailable
             && controller.status().message.find(L"同步剪贴板") == std::wstring::npos
             && host.status().message.find(L"传输文件") == std::wstring::npos, "Only report available sign-in features");
     controller.requestVideoEncryption(false);
@@ -63,7 +107,7 @@ void checkLockedDesktop()
     require(!controller.startFiles({}) && !controller.sendClipboard(controller.status().clipboardSession,
             {ClipboardFormat::text, "locked"}) && !host.sendClipboard(host.status().clipboardSession,
             {ClipboardFormat::text, "locked"}), "Suspend file and clipboard traffic on both endpoints");
-    controller.requestVideoSettings({.display = {2026, 1140}, .virtualDisplay = VirtualDisplayMode{}});
+    controller.requestVideoSettings({.display = {2026, 1140}, .capture = CaptureBackend::wgc, .virtualDisplay = VirtualDisplayMode{}});
     waitFor(controller, host, [&] {
         return host.requestedVideoSettings() && host.requestedVideoSettings()->virtualDisplay;
     }, "Allow a virtual display request on the login desktop");
@@ -83,7 +127,7 @@ void checkLockedDesktop()
     const auto trace = controller.status().traceId;
     host.publishVideoCapabilities({.display = {1920, 1080}, .softwareCodecs = allVideoCodecs,
                                    .canRenderLocalCursor = false, .canSelectVideoEncryption = false,
-                                   .canUseVirtualDisplay = true, .signInOnly = true});
+                                   .canUseDxgi = true, .canUseVirtualDisplay = true, .signInOnly = true, .canUseWgc = false});
     waitFor(controller, host, [&] {
         const auto& caps = controller.status().videoCapabilities;
         return caps && caps->signInOnly && caps->canSelectFrameRate && controller.status().videoSettingsPending;
@@ -108,7 +152,7 @@ void checkLockedDesktop()
         return !controller.status().signInDesktop && controller.status().signInError.empty();
     }, "Clear sign-in errors after unlocking");
     host.publishVideoCapabilities({.display = privateScreen.display, .softwareCodecs = allVideoCodecs,
-                                   .canUseVirtualDisplay = true});
+                                   .canUseDxgi = true, .canUseVirtualDisplay = true});
     waitFor(controller, host, [&] {
         const auto& caps = controller.status().videoCapabilities;
         return caps && !caps->signInOnly && caps->canUseVirtualDisplay && caps->canSelectVideoEncryption;
@@ -120,7 +164,7 @@ void checkLockedDesktop()
     waitFor(controller, host, [&] { return controller.status().signInDesktop; }, "Lock the same session a second time");
     host.publishVideoCapabilities({.display = privateScreen.display, .softwareCodecs = allVideoCodecs,
                                    .canRenderLocalCursor = false, .canSelectVideoEncryption = false,
-                                   .canUseVirtualDisplay = true, .signInOnly = true});
+                                   .canUseDxgi = true, .canUseVirtualDisplay = true, .signInOnly = true, .canUseWgc = false});
     waitFor(controller, host, [&] { return controller.status().videoCapabilities->signInOnly; },
             "Refresh the available modes on every lock");
     require(!controller.status().videoCapabilities->canSelectVideoEncryption
@@ -129,14 +173,15 @@ void checkLockedDesktop()
     locked = false;
     waitFor(controller, host, [&] { return !controller.status().signInDesktop; }, "Unlock the same session a second time");
     host.publishVideoCapabilities({.display = privateScreen.display, .resolutions = {{2048, 1120}},
-                                   .softwareCodecs = allVideoCodecs, .canUseVirtualDisplay = true});
+                                   .softwareCodecs = allVideoCodecs, .canUseDxgi = true, .canUseVirtualDisplay = true});
     waitFor(controller, host, [&] {
         const auto& caps = *controller.status().videoCapabilities;
         return !caps.signInOnly && std::ranges::contains(caps.resolutions, DisplayResolution{2048, 1120});
     }, "Refresh changed display modes on every unlock");
     require(controller.status().traceId == trace && !controller.status().videoSettingsPending
             && controller.status().videoSettings == privateScreen, "Refreshing modes must not recreate the virtual screen");
-    require(controller.status().directFiles && host.status().directFiles,
+    require(controller.status().directFiles && host.status().directFiles
+            && controller.status().fileDragAvailable && host.status().fileDragAvailable,
             "Restore file sharing when the user desktop resumes");
     require(controller.sendClipboard(controller.status().clipboardSession, {ClipboardFormat::text, "ready"}),
             "Resume clipboard synchronization");
@@ -144,6 +189,41 @@ void checkLockedDesktop()
         const auto item = host.takeClipboard();
         return item && item->bytes == "ready";
     }, "Only deliver clipboard data sent after unlock");
+    auto wgc = privateScreen;
+    wgc.capture = CaptureBackend::wgc;
+    controller.requestVideoSettings(wgc);
+    const auto confirmSource = [&](const VideoSettings& settings) {
+        waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; }, "Select the available source");
+        host.resolveVideoSettings(true);
+        waitFor(controller, host, [&] {
+            return !controller.status().videoSettingsPending && controller.status().videoSettings == settings;
+        }, "Acknowledge the source on the original session");
+        require(controller.status().traceId == trace && host.status().videoSettings == settings,
+                "A tray or desktop transition must preserve the stream and private display");
+    };
+    confirmSource(wgc);
+    auto offer = *host.status().videoCapabilities;
+    offer.canUseWgc = false;
+    host.publishVideoCapabilities(offer);
+    confirmSource(privateScreen);
+    offer.canUseWgc = true;
+    host.publishVideoCapabilities(offer);
+    confirmSource(wgc);
+    locked = true;
+    waitFor(controller, host, [&] { return controller.status().signInDesktop; }, "Lock during WGC capture");
+    offer.signInOnly = true;
+    offer.canUseWgc = false;
+    host.publishVideoCapabilities(offer);
+    confirmSource(privateScreen);
+    locked = false;
+    waitFor(controller, host, [&] { return !controller.status().signInDesktop; }, "Unlock before the tray is ready");
+    offer.signInOnly = false;
+    host.publishVideoCapabilities(offer);
+    waitFor(controller, host, [&] { return !controller.status().videoCapabilities->signInOnly; }, "Resume on DXGI");
+    require(!host.requestedVideoSettings(), "Do not wait for a cold tray");
+    offer.canUseWgc = true;
+    host.publishVideoCapabilities(offer);
+    confirmSource(wgc);
     host.revoke(controller.deviceId());
     waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; }, "Revoke permission");
     locked = true;

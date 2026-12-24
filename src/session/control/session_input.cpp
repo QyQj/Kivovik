@@ -70,6 +70,7 @@ void session_detail::Context::sendInputProtocol(InputEvent event, bool releaseAc
     if (event.kind == InputKind::acquired) {
         message.insert("desktopPositions", true);
         message.insert("supportsCursorTurn", true);
+        message.insert("cursorTurnFences", cursorTurn);
     }
     sendControl(message);
 }
@@ -294,14 +295,15 @@ bool session_detail::Context::handleInputControl(const QJsonObject& message)
             return true;
         }
         cursorTurn = message.value("cursorTurn").toBool();
-        input.setPeerPort(static_cast<quint16>(port));
+        input.setPeerPort(static_cast<quint16>(port), false, cursorTurn && message.value("cursorTurnFences").toBool());
         peerSystemArrow = message.value("systemArrow").toBool();
         event.x = localPort;
     } else if (!incoming && event.kind == InputKind::acquired) {
         if (event.x < 1 || event.x > 65535) return false;
         if (view.capture == CaptureState::acquiring) {
             view.cursorTurnAvailable = message.value("supportsCursorTurn").toBool();
-            input.setPeerPort(static_cast<quint16>(event.x), message.value("desktopPositions").toBool());
+            input.setPeerPort(static_cast<quint16>(event.x), message.value("desktopPositions").toBool(),
+                              message.value("cursorTurnFences").toBool());
         }
     }
     if (incoming) receiveOnHost(event);
@@ -367,7 +369,7 @@ void Session::acquireInput(bool cursorTurn)
     impl->view.capture = CaptureState::acquiring;
     impl->sendControl({{"type", "input"}, {"kind", static_cast<int>(InputKind::acquire)},
                        {"port", port}, {"keys", session_detail::Context::hexField(secret)},
-                       {"systemArrow", true}, {"cursorTurn", cursorTurn}});
+                       {"systemArrow", true}, {"cursorTurn", cursorTurn}, {"cursorTurnFences", cursorTurn}});
 }
 
 void Session::releaseInput()

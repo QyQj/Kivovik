@@ -62,7 +62,7 @@ void checkBackgroundHost()
                                  key, encoder, false, settings.codec, 1200, false, settings.frameRate};
     }, {.display = {2560, 1440}, .resolutions = {{2560, 1440}, {1600, 900}, {1280, 720}},
         .hardwareCodecs = allVideoCodecs, .softwareCodecs = codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc),
-        .canUseVirtualDisplay = true});
+        .canUseDxgi = true, .canUseVirtualDisplay = true});
     SessionService controller(L"background-controller");
     const auto port = freePort();
     host.call([&](Session& current) {
@@ -112,7 +112,7 @@ void checkBackgroundHost()
     const auto initial = controller.snapshot().status;
     require(firstLocalCursor == 1 && initial.initialVideoNegotiated && initial.videoSettings.localCursor
             && initial.videoSettings.codec == VideoCodec::h264 && initial.videoSettings.display == DisplayResolution{}
-            && initial.videoSettings.capture == CaptureBackend::wgc,
+            && initial.videoSettings.capture == CaptureBackend::dxgi,
             "Apply the supported startup preferences to the first capture");
     delayCapture = true;
     PresentationTiming stall;

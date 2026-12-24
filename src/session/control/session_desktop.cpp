@@ -9,7 +9,7 @@ module;
 module kivovik.session;
 
 import :state;
-import kivovik.desktop_exchange;
+import kivovik.user_exchange;
 import kivovik.sign_in;
 import std;
 
@@ -28,9 +28,11 @@ bool queueRecord(auto& ring, const QByteArray& bytes)
 void Session::attachDesktop()
 {
     auto& s = *impl;
-    if (!s.inDesktop() || !sign_in::currentSession()) throw std::runtime_error("用户桌面不可用。");
-    s.exchange = host::DesktopExchange::join(s.ticket, true);
-    auto& data = s.exchange->state();
+    if (!s.inDesktop() || !sign_in::bootOwner()
+        || sign_in::stateOf(sign_in::currentSession()) != sign_in::SessionState::unlocked)
+        throw std::runtime_error("用户桌面不可用。");
+    s.userExchange = host::UserExchange::join(s.ticket);
+    auto& data = s.userExchange->state();
     host::DesktopRecord peer{};
     if (data.session != sign_in::currentSession() || !data.toUser.pop(peer) || peer.size > host::maxRecord
         || !s.readPeer(QJsonDocument::fromJson(QByteArray(peer.data.data(), peer.size)).object()))
@@ -47,14 +49,14 @@ void Session::attachDesktop()
 
 qint64 session_detail::Context::pendingControl() const
 {
-    if (inDesktop()) return qint64(exchange->state().toStream.pending()) * maxMessageBytes;
+    if (inDesktop()) return qint64(userExchange->state().toStream.pending()) * maxMessageBytes;
     return transport->bytesToWrite() + (tls ? tls->encryptedBytesToWrite() : 0);
 }
 
 bool session_detail::Context::writeControl(const QByteArray& bytes)
 {
     if (inDesktop()) {
-        auto& data = exchange->state();
+        auto& data = userExchange->state();
         return !data.closing && queueRecord(data.toStream, bytes);
     }
     return transport && transport->write(bytes) == bytes.size();
@@ -62,18 +64,25 @@ bool session_detail::Context::writeControl(const QByteArray& bytes)
 
 bool session_detail::Context::sendToWorker(const QByteArray& bytes)
 {
-    return exchange && exchange->state().user && !exchange->state().closing
-        && queueRecord(exchange->state().toUser, bytes);
+    return userExchange && !userExchange->state().closing
+        && queueRecord(userExchange->state().toUser, bytes);
 }
 
 bool session_detail::Context::forwardFile(const QString& type, const QJsonObject& message)
 {
     const auto id = decodeHex(message, "id", 16);
-    if (id.isEmpty() || (type != "fileOpen" && type != "filePause" && type != "fileCancel" && type != "fileReject"))
+    if (id.isEmpty() || (type != "fileDrag" && type != "fileOpen" && type != "filePause" && type != "fileCancel" && type != "fileReject"))
         return false;
-    if (view.signInDesktop || !exchange || exchange->state().closing) {
+    if (view.signInDesktop || !userExchange || userExchange->state().closing) {
         if (type == "fileOpen") sendControl({{"type", "fileReject"}, {"id", hexField(id)}, {"reason", "请先完成 Windows 登录。"}});
         return true;
+    }
+    if (type == "fileDrag") {
+        if (!view.fileDragAvailable || view.recovery != RecoveryStage::none) return true;
+        if (message.value("pull").toBool() && !holdFileDrag(message)) {
+            sendControl({{"type", "fileDragOffer"}, {"id", hexField(id)}, {"count", 0}});
+            return true;
+        }
     }
     if (type == "fileOpen") desktopFile = id.toHex();
     return sendToWorker(QJsonDocument(message).toJson(QJsonDocument::Compact));
@@ -93,7 +102,7 @@ bool session_detail::Context::forwardClipboard(const QByteArray& record)
 
 void session_detail::Context::readWorker()
 {
-    auto& data = exchange->state();
+    auto& data = userExchange->state();
     if (pendingDesktopRead && data.toUser.pending() < 64) {
         pendingDesktopRead = false;
         readControl();
@@ -109,7 +118,8 @@ void session_detail::Context::readWorker()
         } else {
             const auto record = QJsonDocument::fromJson(bytes).object();
             const auto kind = record.value("type").toString();
-            if ((kind != "filePort" && kind != "fileReject" && kind != "fileCancel")
+            if ((kind != "filePort" && kind != "fileReject" && kind != "fileCancel"
+                 && !(peerFileDrag && kind == "fileDragOffer"))
                 || decodeHex(record, "id", 16).isEmpty()) return finish(L"无效的桌面文件消息。");
             sendControl(record);
         }
@@ -118,11 +128,13 @@ void session_detail::Context::readWorker()
 
 void session_detail::Context::updateDesktop()
 {
-    if (!transport || !exchange || exchange->state().closing) {
+    if (!transport || !userExchange || userExchange->state().closing
+        || sign_in::stateOf(userExchange->state().session) != sign_in::SessionState::unlocked
+        || GetTickCount64() - userExchange->state().tick.load() > 4000) {
         if (transport) finish(L"用户桌面已关闭。");
         return;
     }
-    auto& data = exchange->state();
+    auto& data = userExchange->state();
     host::DesktopRecord item{};
     while (data.toUser.pop(item)) {
         if (!item.size || item.size > host::maxRecord) return finish(L"无效的用户桌面消息。");

@@ -1,12 +1,15 @@
 ﻿#Requires -RunAsAdministrator
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare','Resume','Remove','Keep','Driver','Migrate')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Prepare','Resume','Remove','Keep','Driver','MigrateDisplay','Migrate','Firewall','ClientAccess')][string]$Action,
     [Parameter(Mandatory)][string]$InstallDir,
     [string]$Previous,
     [string]$Source,
     [version]$PackageVersion,
+    [switch]$CheckDisplayDriver,
     [switch]$UpgradeDriver,
     [switch]$UsePrivatePath,
+    [switch]$AllowFirewall,
+    [ValidateSet('logon','stop-logon')][string]$LogonChange,
     [switch]$KeepDriver
 )
 $ErrorActionPreference = 'Stop'
@@ -15,7 +18,8 @@ $homeDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 $legacyDir = if ($Previous) { [IO.Path]::GetFullPath($Previous).TrimEnd('\') } else { "$env:ProgramFiles\Kivovik.Startup" }
 $upgrade = $Action -in 'Prepare','Migrate','Resume' -and $legacyDir -ne $homeDir -and
     (Test-Path -LiteralPath "$legacyDir\Kivovik.exe")
-$bootKey = 'HKLM:\SOFTWARE\KivovikService'
+$bootSubkey = 'SOFTWARE\KivovikService'
+$bootKey = "HKLM:\$bootSubkey"
 function Assert-Directory([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force
     if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -52,6 +56,9 @@ function Assert-InstallPath {
     Assert-Directory $homeDir
     if (Test-Path -LiteralPath "$homeDir\Kivovik.exe" -PathType Leaf) {
         if ((Get-Item -LiteralPath "$homeDir\Kivovik.exe").VersionInfo.ProductName -eq 'Kivovik') { return }
+    } elseif ($Previous -and $homeDir -eq $legacyDir) {
+        # A registered, protected installation can be repaired even if the client is missing.
+        return
     }
     $unexpected = Get-ChildItem -LiteralPath $homeDir -Force |
         Where-Object Name -NotIn 'VirtualDisplay','Kivovik.ini','logs' | Select-Object -First 1
@@ -120,9 +127,58 @@ function Get-LogonFolder {
         return $folder
     }
 }
+function Set-LogonStart {
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $shell = Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" | Select-Object -First 1
+    if (!$shell -or (Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid).Sid -ne $owner) {
+        throw '请在当前登录帐户下使用同一帐户的管理员权限更改开机启动。'
+    }
+    $settings = if (Test-Path -LiteralPath $bootKey) { Get-ItemProperty -LiteralPath $bootKey }
+    if ($settings.Owner -and $settings.Owner -ne $owner) { throw '开机启动由另一 Windows 帐户管理。' }
+    $scope = if ($settings.Loopback) { 'local' } else { 'lan' }
+    $options = @{
+        FilePath = "$homeDir\Kivovik.exe"
+        WorkingDirectory = $homeDir
+        ArgumentList = "--host-settings $LogonChange $owner $scope"
+    }
+    $app = Start-Process @options -WindowStyle Hidden -Wait -PassThru
+    if ($app.ExitCode) { throw "无法更改开机启动。($($app.ExitCode))" }
+}
+function Update-ClientAccess {
+    $folder = Get-LogonFolder
+    $rights = [Security.AccessControl.RegistryRights]::QueryValues -bor
+        [Security.AccessControl.RegistryRights]::ReadPermissions -bor
+        [Security.AccessControl.RegistryRights]::ChangePermissions
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+        $bootSubkey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $rights)
+    if ($key) {
+        try {
+            $sid = [Security.Principal.SecurityIdentifier]::new($key.GetValue('Owner'))
+            # No inheritance. Machine identity and authorization subkeys stay restricted.
+            $acl = $key.GetAccessControl([Security.AccessControl.AccessControlSections]::Access)
+            $rule = [Security.AccessControl.RegistryAccessRule]::new(
+                $sid, [Security.AccessControl.RegistryRights]::QueryValues, [Security.AccessControl.AccessControlType]::Allow)
+            $acl.AddAccessRule($rule)
+            $key.SetAccessControl($acl)
+        } finally { $key.Dispose() }
+    }
+    if ($folder) {
+        $name = 'Kivovik - Desktop'
+        $definition = $folder.GetTask($name).Definition
+        if ($definition.Principal.RunLevel -ne 0) {
+            $definition.Principal.RunLevel = 0
+            [void]$folder.RegisterTaskDefinition($name,$definition,4,$definition.Principal.UserId,$null,3,$null)
+        }
+    }
+}
 function Stop-HostProcesses($Services) {
-    if (Get-Process -Name Kivovik -ErrorAction SilentlyContinue) {
-        throw '请先从托盘退出 Kivovik，再重试。'
+    $clientPaths = @("$homeDir\Kivovik.exe")
+    if ($upgrade) { $clientPaths += "$legacyDir\Kivovik.exe" }
+    foreach ($client in Get-Process -Name Kivovik -ErrorAction SilentlyContinue) {
+        if ($client.Path -notin $clientPaths) { continue }
+        if ($Action -ne 'Prepare') { throw '请先从托盘退出 Kivovik，再重试。' }
+        if (!$client.WaitForExit(15000)) { throw 'Kivovik 未能在 15 秒内退出，本次升级已停止。' }
     }
     foreach ($service in $Services) {
         $controller = Get-Service -Name $service.Name
@@ -134,7 +190,7 @@ function Stop-HostProcesses($Services) {
         } finally { $controller.Dispose() }
     }
     $until = [DateTime]::UtcNow.AddSeconds(15)
-    while (Get-Process -Name KivovikStream,KivovikDisplay,KivovikWorker,KivovikService -ErrorAction SilentlyContinue) {
+    while (Get-Process -Name KivovikStream,KivovikDisplay,KivovikUser,KivovikWorker,KivovikService -ErrorAction SilentlyContinue) {
         if ([DateTime]::UtcNow -gt $until) { throw 'Kivovik host processes are still running.' }
         Start-Sleep -Milliseconds 250
     }
@@ -159,6 +215,9 @@ function Remove-ClientData {
         if (!(Test-Path -LiteralPath $folder)) { break }
         Assert-Directory $folder
     }
+    $ini = "$root\Kivovik\Kivovik.ini"
+    if (Test-Path -LiteralPath $ini -PathType Leaf) { Remove-Item -LiteralPath $ini -Force }
+    Remove-Logs "$root\Kivovik\logs"
     $cache = "$root\Kivovik\cache"
     if (Test-Path -LiteralPath $cache) {
         foreach ($file in Get-ChildItem -LiteralPath $cache -Force -File) {
@@ -236,11 +295,22 @@ try {
     if ($Action -eq 'Prepare') { Assert-InstallPath }
     if ($upgrade) { Initialize-InstallDirectory $legacyDir }
     if ($Action -ne 'Prepare') { Initialize-InstallDirectory $homeDir }
-    if ($Action -eq 'Driver') {
+    if ($Action -eq 'ClientAccess') {
+        Update-ClientAccess
+        if ($LogonChange) { Set-LogonStart }
+        exit 0
+    }
+    if ($Action -eq 'Firewall') {
+        & "$PSScriptRoot\Firewall.ps1" -InstallDir $homeDir -Enabled $AllowFirewall.IsPresent
+        exit 0
+    }
+    if ($Action -in 'Driver','MigrateDisplay') {
         . "$PSScriptRoot\VirtualDisplay.ps1"
         $existingRoot = Test-Path -LiteralPath $displayRoot
-        try { Install-DisplayDriver $Source -Upgrade:$UpgradeDriver -SwitchPath:$UsePrivatePath }
-        finally {
+        try {
+            if ($Action -eq 'MigrateDisplay') { Move-DisplayConfiguration }
+            else { Install-DisplayDriver $Source -Upgrade:$UpgradeDriver -SwitchPath:$UsePrivatePath }
+        } finally {
             if (!$existingRoot -and (Test-Path -LiteralPath $displayRoot)) { Remove-EmptyDirectory $displayRoot }
         }
         exit 0
@@ -265,9 +335,11 @@ try {
     }
     if ($Action -eq 'Migrate') { throw '旧版程序目录在安装过程中已更改。' }
     if ($Action -eq 'Prepare') {
-        . "$PSScriptRoot\VirtualDisplay.ps1"
-        try { Write-DisplayStatus }
-        catch { Write-Output "DisplayUnavailable=$($_.Exception.Message)" }
+        if ($CheckDisplayDriver) {
+            . "$PSScriptRoot\VirtualDisplay.ps1"
+            try { Write-DisplayStatus }
+            catch { Write-Output "DisplayUnavailable=$($_.Exception.Message)" }
+        }
         Initialize-InstallDirectory $homeDir
     }
     if ($Action -eq 'Prepare' -and ($services | Where-Object {
@@ -276,6 +348,7 @@ try {
     Stop-HostProcesses $services
     if ($Action -in 'Remove','Keep') {
         . "$PSScriptRoot\VirtualDisplay.ps1"
+        & "$PSScriptRoot\Firewall.ps1" -InstallDir $homeDir -Enabled $false
         Remove-DisplayDriver -KeepPackage:$KeepDriver
         Remove-Host $services $folder
         if ($Action -eq 'Remove') { Remove-ClientData }

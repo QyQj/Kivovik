@@ -184,7 +184,7 @@ void checkDesktopBacklog(const InputMasterKey& keys)
             "Skip obsolete drag positions but preserve the landing point");
 }
 
-void checkDesktopLoss(const InputMasterKey& keys)
+void checkMotionLoss(const InputMasterKey& keys, bool cursorTurnFences)
 {
     std::vector<InputEvent> events;
     InputLink controller, host;
@@ -193,8 +193,8 @@ void checkDesktopLoss(const InputMasterKey& keys)
     QUdpSocket relay;
     relay.setProxy(QNetworkProxy::NoProxy);
     require(from && to && relay.bind(QHostAddress::LocalHost, 0), "Open desktop loss relay");
-    controller.setPeerPort(relay.localPort(), true);
-    host.setPeerPort(relay.localPort());
+    controller.setPeerPort(relay.localPort(), true, cursorTurnFences);
+    host.setPeerPort(relay.localPort(), false, cursorTurnFences);
     const auto channels = stream::deriveSessionKeys(std::as_bytes(std::span(keys)));
     stream::PacketProtection inspect(channels.inputH2C, channels.inputC2H);
     const auto packet = [&](int channel, int sequence) {
@@ -210,7 +210,7 @@ void checkDesktopLoss(const InputMasterKey& keys)
             require(plain && plain->payload.size() >= 24, "Inspect desktop datagram");
             // The test uses single-byte sequence numbers. KCP encodes SN little-endian at offset 12.
             if (std::to_integer<int>(payload[0]) == channel
-                && std::to_integer<int>(payload[channel == 3 ? 7 : 12]) == sequence) return bytes;
+                && std::to_integer<int>(payload[channel == 0 ? 12 : 7]) == sequence) return bytes;
         }
         throw std::runtime_error("Missing desktop datagram");
     };
@@ -248,7 +248,7 @@ void checkDesktopLoss(const InputMasterKey& keys)
             std::this_thread::sleep_for(1ms);
             drain();
         }
-        require(events.size() == expected, "Receive desktop events once in order");
+        require(events.size() == expected, "Receive motion and button events once in order");
     };
     awaitCount(4);
     require(events[1].x == 70 && events[2].kind == InputKind::buttonDown && events[3].x == 90,
@@ -275,6 +275,96 @@ void checkDesktopLoss(const InputMasterKey& keys)
     forward(packet(3, 8));
     awaitCount(10);
     require(events[9].x == 170, "Recover a missing final hover without further movement");
+
+    events.clear();
+    constexpr auto right = std::to_underlying(MouseButton::right);
+    if (!cursorTurnFences) {
+        require(controller.send({InputKind::relativeMove, 5, 1, 2})
+                && controller.send({InputKind::buttonDown, right, 0, 2})
+                && controller.send({InputKind::relativeMove, -2, 1, 2}), "Use legacy relative motion");
+        packet(2, 1);
+        const auto edge = packet(0, 3);
+        require(edge.size() == stream::packetOverheadBytes + 40, "Keep the legacy KCP button payload");
+        forward(packet(2, 2));
+        awaitCount(1);
+        require(events.front().kind == InputKind::relativeMove && events.front().x == 3 && events.front().y == 2,
+                "Unnegotiated relative motion stays cumulative without waiting for buttons");
+        return;
+    }
+
+    // In game mode, cross both right-button edges in the same generation.
+    require(controller.send({InputKind::relativeMove, 9, -3, 2})
+            && controller.send({InputKind::buttonDown, right, 0, 2})
+            && controller.send({InputKind::relativeMove, -12, 4, 2})
+            && controller.send({InputKind::relativeMove, 7, -5, 2})
+            && controller.send({InputKind::buttonUp, right, 0, 2})
+            && controller.send({InputKind::relativeMove, -4, 2, 2}), "Queue a quick right turn and reversal");
+    const auto before = packet(2, 1);
+    packet(0, 3); // Lose the first press copy. Delay the second until after the turn.
+    const auto press = packet(0, 3);
+    const auto turn = packet(2, 2);
+    const auto tail = packet(2, 3);
+    const auto release = packet(0, 4);
+    const auto after = packet(2, 4);
+    forward(turn);
+    std::this_thread::sleep_for(10ms);
+    drain();
+    require(events.empty(), "Hold the turn until the reliable press arrives");
+    forward(press);
+    forward(before);
+    forward(after);
+    forward(release);
+    forward(tail);
+    // A later report also checks that late packets didn't advance the counters twice.
+    require(controller.send({InputKind::relativeMove, 1, -1, 2}), "Finish the free movement");
+    forward(packet(2, 5));
+    awaitCount(7);
+
+    // Both movements and the release overtake the next press. A zero net
+    // displacement must not hide the two buffered reports in opposite directions.
+    require(controller.send({InputKind::buttonDown, right, 0, 2})
+            && controller.send({InputKind::relativeMove, 30, 0, 2})
+            && controller.send({InputKind::relativeMove, -30, 0, 2})
+            && controller.send({InputKind::buttonUp, right, 0, 2})
+            && controller.send({InputKind::relativeMove, 3, 1, 2}), "Reverse while the press is missing");
+    const auto nextPress = packet(0, 5);
+    const auto outward = packet(2, 6);
+    const auto returning = packet(2, 7);
+    forward(packet(0, 6));
+    forward(packet(2, 8));
+    forward(returning);
+    forward(outward);
+    forward(nextPress);
+    awaitCount(12);
+
+    std::vector<InputEvent> played;
+    Playback playback([&](InputEvent event) { played.push_back(event); return true; });
+    for (const auto& event : events)
+        require(playback.apply(event, true), "Replay the reordered game reports");
+    const std::array expected{
+        InputEvent{InputKind::relativeMove, 9, -3}, InputEvent{InputKind::buttonDown, right},
+        InputEvent{InputKind::cursorDelta, -12, 4}, InputEvent{InputKind::cursorDelta, 7, -5},
+        InputEvent{InputKind::buttonUp, right}, InputEvent{InputKind::relativeMove, -4, 2},
+        InputEvent{InputKind::relativeMove, 1, -1}, InputEvent{InputKind::buttonDown, right},
+        InputEvent{InputKind::cursorDelta, 30}, InputEvent{InputKind::cursorDelta, -30},
+        InputEvent{InputKind::buttonUp, right}, InputEvent{InputKind::relativeMove, 3, 1}};
+    require(std::ranges::equal(played, expected, [](auto a, auto b) {
+        return a.kind == b.kind && a.x == b.x && a.y == b.y && a.modeGeneration == 2;
+    }), "Keep free and cursor motion on their own sides of the right-button edges");
+    // KCP can deliver an old press after the session has switched desktops.
+    require(controller.send({InputKind::buttonDown, right, 0, 2}), "Delay a press across desktop change");
+    const auto oldPress = packet(0, 7);
+    controller.discardDesktopInput(3);
+    host.discardDesktopInput(3);
+    require(controller.send({InputKind::relativeMove, 6, -2, 3}), "Move on the new desktop");
+    forward(packet(2, 9));
+    forward(oldPress);
+    awaitCount(13);
+    require(events.back().kind == InputKind::relativeMove && events.back().modeGeneration == 3
+            && events.back().x == 6 && events.back().y == -2,
+            "Count the old right edge without replaying it or blocking the next desktop");
+
+    std::cout << "Right turns: recovered both boundaries and a reordered zero-net reversal.\n";
 }
 
 void checkDesktopDrag(const InputMasterKey& keys, bool desktopPositions)
@@ -485,7 +575,8 @@ void checkInputLanes()
     for (unsigned i = 0; i < keys.size(); ++i) keys[i] = static_cast<std::uint8_t>(i + 1);
     checkLostDiscreteCopy(keys);
     checkBlockedInputThread(keys);
-    checkDesktopLoss(keys);
+    checkMotionLoss(keys, false);
+    checkMotionLoss(keys, true);
     checkDesktopBacklog(keys);
     checkDesktopDrag(keys, true);
     checkDesktopDrag(keys, false);

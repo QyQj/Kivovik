@@ -16,7 +16,7 @@ bool bootEnabled();
 bool startAfterSignIn();
 bool localConnectionsOnly();
 std::optional<std::uint32_t> bootTarget();
-bool allowedDisplaySession(std::uint32_t session);
+bool displayConsole(std::uint32_t session);
 SessionState stateOf(std::uint32_t session);
 std::uint32_t currentSession();
 
@@ -26,6 +26,7 @@ public:
     ~DesktopClient();
     void bind(std::shared_ptr<host::ConnectionLink> link);
     void switchTo(std::shared_ptr<host::DesktopExchange> next, std::uint32_t generation);
+    void setTray(std::shared_ptr<host::DesktopExchange> tray);
     bool required();
     bool active() const;
     bool managed() const;
@@ -33,7 +34,7 @@ public:
     void reset();
     void suspend();
     std::optional<bool> input(InputEvent event);
-    VideoCapabilities capabilities();
+    VideoCapabilities capabilities(std::string& diagnostics);
     std::optional<EncodedVideoFrame> capture(VideoSettings settings, const VideoCaptureRate& rate,
                                              std::optional<CapturePickup>& pickup);
     bool capturedNewImage() const;

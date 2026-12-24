@@ -33,12 +33,11 @@ bool checkSoftwareCodec(VideoCodec codec)
     }
 }
 
-bool checkNativeHevc444(ID3D11Device& device)
+bool checkNative444(ID3D11Device& device, VideoCodec codec)
 {
     constexpr int width = 640, height = 360;
-    constexpr auto codec = VideoCodec::hevc;
     HardwareVideoEncoder encoder(device, width, height, {.codec = codec, .preference = EncoderPreference::hardware,
-        .chroma444 = true, .nativeHevc444 = true});
+        .chroma444 = true, .native444 = true});
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
     desc.Height = height;
@@ -46,16 +45,16 @@ bool checkNativeHevc444(ID3D11Device& device)
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> bgra;
-    check(device.CreateTexture2D(&desc, nullptr, &bgra), "Allocate native HEVC test texture");
+    check(device.CreateTexture2D(&desc, nullptr, &bgra), "Allocate native 4:4:4 test texture");
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
-    check(device.CreateRenderTargetView(bgra.Get(), nullptr, &target), "Create native HEVC test target");
+    check(device.CreateRenderTargetView(bgra.Get(), nullptr, &target), "Create native 4:4:4 test target");
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     device.GetImmediateContext(&context);
     constexpr float color[]{0.75f, 0.125f, 0.25f, 1.0f};
     context->ClearRenderTargetView(target.Get(), color);
     EncoderSurface source(bgra.Detach(), [](ID3D11Texture2D* v) { v->Release(); });
     const auto frame = encoder.encode({source, {}});
-    return frame && frame->keyFrame && frame->nativeHevc444 && hevcHasFullChroma(frame->bytesWithoutFiller());
+    return frame && frame->keyFrame && frame->native444 && hasFullChroma(codec, frame->bytesWithoutFiller());
 }
 
 bool checkHardwareCodec(VideoCodec codec, ID3D11Device& device, const EncoderSurface& surface, std::uint32_t vendor)
@@ -95,7 +94,8 @@ bool probeEncoderFeature(ID3D11Device& device, std::string_view stage)
 {
     const auto vendor = adapterVendor(device);
     if (stage == "roi") return vendor == 0x1002 && amfRoiAvailable(device);
-    if (stage == "hevc444") return hardwarePath(vendor) == HardwarePath::nativeGpu && checkNativeHevc444(device);
+    if (stage == "hevc444") return hardwarePath(vendor) == HardwarePath::nativeGpu && checkNative444(device, VideoCodec::hevc);
+    if (stage == "av1-444") return vendor == 0x8086 && checkNative444(device, VideoCodec::av1);
     const bool hevcRoi = stage == "hevc-roi" && vendor == 0x1002;
     if (!hevcRoi && stage != "h264" && stage != "hevc" && stage != "av1") return false;
     const auto codec = stage == "h264" ? VideoCodec::h264 : stage == "hevc" ? VideoCodec::hevc : VideoCodec::av1;
@@ -134,7 +134,7 @@ struct HardwareVideoEncoder::Impl {
     const int width, height;
 
     Impl(ID3D11Device& device, int w, int h, VideoSettings settings)
-        : paired(settings.chroma444 && !settings.nativeHevc444), video(settings), width(w), height(h)
+        : paired(settings.chroma444 && !settings.native444), video(settings), width(w), height(h)
     {
         const auto vendor = adapterVendor(device);
         const bool nativeDriver = hardwarePath(vendor) == HardwarePath::nativeGpu;
@@ -144,7 +144,7 @@ struct HardwareVideoEncoder::Impl {
                 .height = paired ? chroma444Dimension(h) : h,
                 .frameRate = settings.frameRate, .bitrateBps = settings.bitrate, .codec = settings.codec,
                 .preference = EncoderPreference::hardware, .adapterVendorId = vendor, .nativeD3d11Device = &device,
-                .pairedChroma = paired, .nativeHevc444 = settings.nativeHevc444});
+                .pairedChroma = paired, .native444 = settings.native444});
             if (hevcRoi && (!backend || backend->caps().roiBlockSize != 64))
                 throw std::runtime_error("AMF HEVC ROI unavailable");
             if (!backend && nativeDriver) throw std::runtime_error("Native GPU encoder unavailable");
@@ -170,7 +170,7 @@ struct HardwareVideoEncoder::Impl {
         if (amf) return amf->encode(*surface, roi, refresh, rate);
         if (backend) {
             EncodeFrameInput input;
-            if (video.nativeHevc444) input.gpuD3d11RgbTexture = surface.get();
+            if (video.native444) input.gpuD3d11RgbTexture = surface.get();
             else input.gpuD3d11Nv12Texture = surface.get();
             // The compatibility capturer reports rectangles instead of the pipeline's 16x16 bitmap.
             roiBlocks.clear();
@@ -192,7 +192,7 @@ struct HardwareVideoEncoder::Impl {
                 throw std::runtime_error("Missing native hardware picture");
             EncodedVideoFrame frame{width, height, {}, result->isKeyFrame, VideoEncoder::hardware, false,
                 video.codec, result->encodeTimeUs, false, video.frameRate};
-            frame.chroma444 = frame.nativeHevc444 = video.nativeHevc444;
+            frame.chroma444 = frame.native444 = video.native444;
             frame.bytes.assign(accessUnit.get(), accessUnit.get() + result->payloadBytes);
             return frame;
         }

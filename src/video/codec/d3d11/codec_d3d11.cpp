@@ -25,7 +25,7 @@ bool probeEncoderFeature(ID3D11Device& device, std::string_view stage);
 constexpr bool useCapturePipeline(const VideoSettings& settings, HardwarePath path)
 {
     if (!usesVideoPipeline(settings.codec)) return false;
-    if (settings.nativeHevc444) return path == HardwarePath::nativeGpu;
+    if (settings.native444) return path == HardwarePath::nativeGpu;
     if (settings.chroma444) return path != HardwarePath::compatibility;
     return path != HardwarePath::compatibility || settings.preference == EncoderPreference::software;
 }

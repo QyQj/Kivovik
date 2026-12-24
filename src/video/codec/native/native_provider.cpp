@@ -25,7 +25,8 @@ public:
             || !validVideoSize(config.width, config.height)
             || config.bitrateBps < minEncoderBitrate || config.bitrateBps > maxVideoBitrate
             || config.frameRate < minDesktopFrameRate || config.frameRate > maxDesktopFrameRate
-            || (config.nativeHevc444 && (config.codec != VideoCodec::hevc || config.pairedChroma))) return {};
+            || (config.native444 && (config.pairedChroma || config.codec == VideoCodec::h264
+                || (config.codec == VideoCodec::av1 && vendor_ != 0x8086)))) return {};
 
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
         Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;

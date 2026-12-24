@@ -72,7 +72,7 @@ void setLogonStart(bool enabled, const std::wstring& owner, const std::wstring& 
 <RegistrationInfo><Description>登录 Windows 后启动 Kivovik 界面</Description></RegistrationInfo>
 <Triggers><LogonTrigger><UserId>%1</UserId></LogonTrigger></Triggers>
 <Principals><Principal id="Owner"><UserId>%1</UserId><LogonType>InteractiveToken</LogonType>
-<RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
 <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
 <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
 <ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>

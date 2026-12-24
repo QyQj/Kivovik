@@ -285,7 +285,7 @@ private:
     {
         frameRate = settings.frameRate;
         chroma444 = settings.chroma444;
-        native444 = settings.nativeHevc444;
+        native444 = settings.native444;
         includeCursor = !settings.localCursor;
         previousSourceUs = 0;
         frameWait = {};

@@ -22,14 +22,14 @@ struct SoftwareVideoEncoder::Impl : Encoder {
     std::unique_ptr<SwsContext, decltype(&sws_freeContext)> converter{nullptr, sws_freeContext};
     Impl(int w, int h, VideoSettings settings) : Encoder(w, h, settings, nullptr)
     {
-        if (settings.nativeHevc444) return;
+        if (settings.native444) return;
         input->width = w;
         input->height = h;
         input->format = context->pix_fmt;
         avCheck(av_frame_get_buffer(input.get(), 32), "Allocate software encoder image");
     }
 
-    // Synthetic HEVC pictures for capability checks and software tests only.
+    // Synthetic full-chroma pictures for capability checks and software tests only.
     std::optional<EncodedVideoFrame> encodeReference444(const uint8_t* bgra, int stride, bool refresh = false)
     {
         if (!converter) {
@@ -91,7 +91,7 @@ bool SoftwareVideoEncoder::tryUpdateBitrate(unsigned bitrate)
 std::optional<EncodedVideoFrame> SoftwareVideoEncoder::encode(std::span<const std::uint32_t> bgra, bool refresh)
 {
     if (bgra.size() != std::size_t(impl->width) * impl->height) throw std::invalid_argument("Invalid BGRA input size");
-    if (impl->settings.nativeHevc444)
+    if (impl->settings.native444)
         return impl->encodeReference444(reinterpret_cast<const BYTE*>(bgra.data()), impl->width * 4, refresh);
     impl->nv12.resize(bgra.size() * 3 / 2);
     toNv12(bgra, impl->nv12.data(), impl->width, impl->height);

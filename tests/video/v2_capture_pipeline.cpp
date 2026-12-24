@@ -29,7 +29,7 @@ public:
         auto encoder = std::make_unique<ObservedEncoder>(vendor_, qp_);
         encoder->failOn = failOn;
         encoder->delayed = delayed;
-        encoder->rgb = config.nativeHevc444;
+        encoder->rgb = config.native444;
         return encoder;
     }
 
@@ -65,18 +65,18 @@ void checkSoftwareFallback()
     require(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapters1(0, &adapter))
         && SUCCEEDED(adapter->GetDesc1(&desc)), "Identify the fallback test device");
     constexpr DisplayResolution size{320, 180};
-    {
+    for (const auto codec : {VideoCodec::hevc, VideoCodec::av1}) {
         std::atomic<std::uint8_t> qp{32};
         auto registry = std::make_shared<EncoderRegistry>();
         auto provider = std::make_unique<ObservedEncoder>(desc.VendorId, qp);
-        provider->format = VideoCodec::hevc;
+        provider->format = codec;
         registry->registerProvider(std::move(provider));
-        CapturePipeline pipeline({.encoder = {.codec = VideoCodec::hevc, .preference = EncoderPreference::hardware,
-            .nativeHevc444 = true}, .allowDynamicResolution = true, .registry = registry});
+        CapturePipeline pipeline({.encoder = {.codec = codec, .preference = EncoderPreference::hardware,
+            .native444 = true}, .allowDynamicResolution = true, .registry = registry});
         auto pixels = std::vector<std::uint32_t>(size.width * size.height, 0xff112233);
         pipeline.submitBgra(size, pixels);
         const auto first = pipeline.waitFrame(3s);
-        require(first && first->streamStart && first->result.isKeyFrame, "Start the HEVC RGB GPU pipeline");
+        require(first && first->streamStart && first->result.isKeyFrame, "Start the full-chroma RGB GPU pipeline");
         pixels.back() = 0xff112234;
         pipeline.submitBgra(size, pixels);
         const auto delta = pipeline.waitFrame(3s);
@@ -85,11 +85,11 @@ void checkSoftwareFallback()
         pipeline.setEncodedSize({240, 136});
         const auto scaled = pipeline.waitFrame(3s);
         require(scaled && scaled->result.isKeyFrame && scaled->streamStart && scaled->sourceSize == size
-            && scaled->encodedSize == DisplayResolution{240, 136}, "Scale RGB on the GPU before native HEVC");
+            && scaled->encodedSize == DisplayResolution{240, 136}, "Scale RGB on the GPU before native encoding");
         pipeline.requestRecovery({});
         const auto refresh = pipeline.waitFrame(3s);
         require(refresh && refresh->result.isKeyFrame && !refresh->streamStart && refresh->timing.reused,
-            "Refresh native HEVC on an idle full-chroma surface");
+            "Refresh native encoding on an idle full-chroma surface");
         std::cout << "Full-chroma GPU input, dirty tracking, scaling and idle refresh passed.\n";
     }
     for (auto codec : videoCodecs) {

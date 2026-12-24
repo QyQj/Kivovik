@@ -5,12 +5,14 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QVariant>
 
 import std;
 import kivovik.app;
 import kivovik.clipboard_sync;
+import kivovik.tray_desktop;
 import kivovik.settings;
 import kivovik.session;
 import kivovik.sign_in;
@@ -55,6 +57,7 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString recoveryStage READ recoveryStage NOTIFY statusChanged)
     Q_PROPERTY(int reconnectAttempts READ reconnectAttempts NOTIFY statusChanged)
     Q_PROPERTY(int recoverySeconds READ recoverySeconds NOTIFY statusChanged)
+    Q_PROPERTY(bool fileDragAvailable READ fileDragAvailable NOTIFY statusChanged)
     Q_PROPERTY(bool capturing READ capturing NOTIFY statusChanged)
     Q_PROPERTY(bool inputEngaged READ inputEngaged NOTIFY statusChanged)
     Q_PROPERTY(QString inputNotice READ inputNotice NOTIFY statusChanged)
@@ -209,6 +212,7 @@ public:
     int reconnectAttempts() const { return view.reconnectAttempts; }
     int recoverySeconds() const { return view.recoverySeconds; }
     bool controlling() const { return view.state == SessionState::controlling; }
+    bool fileDragAvailable() const { return view.fileDragAvailable; }
     bool capturing() const { return input.capturing(); }
     bool inputEngaged() const { return input.engaged(); }
     QString inputNotice() const
@@ -580,7 +584,8 @@ private:
     const bool loopback = sign_in::bootOwner() && sign_in::localConnectionsOnly();
     bool startup = sign_in::startAfterSignIn();
     bool installing = false;
-    QSettings preferences = openClientPreferences(QString::fromStdWString(startup::preferencesDirectory()));
+    QSettings preferences = openClientPreferences(QString::fromStdWString(startup::preferencesDirectory()),
+        startup::installedRuntime() ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) : QString{});
     const QString savedAddress = preferences.value("connection/address").toString();
 
     SessionState videoState = SessionState::idle;
@@ -594,6 +599,7 @@ private:
     QString discoveryMessage;
     QVariantList previousStatus;
     std::array<bool, 3> previousActivity{};
+    std::optional<TrayDesktop> trayDesktop;
     DesktopItem desktop;
     DesktopPresentation presentation;
     RemoteInput input;
@@ -669,7 +675,7 @@ private:
     {
         preferences.sync();
         if (preferences.status() != QSettings::NoError)
-            localMessage = QStringLiteral("无法将客户端设置写入程序目录的 Kivovik.ini。");
+            localMessage = QStringLiteral("无法保存客户端设置到 %1。").arg(preferences.fileName());
     }
 
     void saveVideoPreferences(const VideoSettings& before, VideoPreferenceChange change)
@@ -694,6 +700,14 @@ private:
 
     void refreshStatus()
     {
+        if (trayDesktop && trayDesktop->channel != view.trayChannel) trayDesktop.reset();
+        if (!trayDesktop && !view.trayChannel.empty()) {
+            try {
+                trayDesktop.emplace(view.trayChannel);
+            } catch (const std::exception& error) {
+                qWarning("Cannot attach tray desktop: %s", error.what());
+            }
+        }
         if (view.state != SessionState::idle || recovering()) cancelResolve();
         clipboard.setSession(view);
         const auto state = view.state;
@@ -736,7 +750,7 @@ private:
         const std::array activity{audioPlaying(), mouseActive(), keyboardActive()};
         if (std::exchange(previousActivity, activity) != activity) emit activityChanged();
         QVariantList current{statusText(), peerName(), pairingCode(), listening(), startup, installing, busy(), pairing(),
-                             authorizing(), connected(), controlAvailable(), capturing(), inputEngaged(),
+                             authorizing(), connected(), controlAvailable(), fileDragAvailable(), capturing(), inputEngaged(),
                              audioAllowed(), audioRequested(), audioStatus(),
                              adaptiveAudio(), audioPreference(),
                              recoveryStage(), reconnectAttempts(), recoverySeconds(), desktopLoadingStage(),
@@ -799,7 +813,9 @@ private:
         const bool desktopChanged = view.signInDesktop != snapshot.status.signInDesktop;
         const bool messageChanged = view.signInError != snapshot.status.signInError;
         view = std::move(snapshot.status);
-        if (controlling() && (desktopChanged || (messageChanged && !view.signInError.empty())))
+        // Entering sign-in must clear private pixels. On unlock the next stream
+        // start replaces the login image without blanking the window first.
+        if (controlling() && ((desktopChanged && view.signInDesktop) || (messageChanged && !view.signInError.empty())))
             presentation.resetVideo();
         if (desktopChanged) emit videoOptionsChanged();
         if (messageChanged) emit desktopMessageChanged();
@@ -856,13 +872,15 @@ private:
     }
 };
 
-int runInterface()
+int runInterface(bool background)
 {
     AppBridge bridge;
     QQmlApplicationEngine engine;
+    auto* tray = createSystemTray(&bridge);
     engine.setInitialProperties({
+        {"visible", !background || !tray->property("available").toBool()},
         {"appBridge", QVariant::fromValue(static_cast<QObject*>(&bridge))},
-        {"systemTray", QVariant::fromValue(createSystemTray(&bridge))}
+        {"systemTray", QVariant::fromValue(tray)}
     });
     engine.loadFromModule(QStringLiteral("Kivovik"), QStringLiteral("Main"));
     if (engine.rootObjects().isEmpty()) return 1;

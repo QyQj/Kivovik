@@ -47,17 +47,17 @@ const AVCodec* hardwareEncoder(ID3D11Device& device, VideoCodec codec)
     return avcodec_find_encoder_by_name(std::format("{}_{}", prefix, backend).c_str());
 }
 
-// Validate the SPS rather than accepting a driver that silently subsampled RGB input.
-bool hevcHasFullChroma(std::span<const std::byte> accessUnit)
+// Validate the sequence header rather than accepting a driver that silently subsampled RGB input.
+bool hasFullChroma(VideoCodec codec, std::span<const std::byte> accessUnit)
 {
     if (accessUnit.empty() || accessUnit.size() > maxDesktopFrameBytes) return false;
     std::unique_ptr<AVCodecParserContext, decltype(&av_parser_close)> parser(
-        av_parser_init(AV_CODEC_ID_HEVC), av_parser_close);
+        av_parser_init(codec == VideoCodec::av1 ? AV_CODEC_ID_AV1 : AV_CODEC_ID_HEVC), av_parser_close);
     if (!parser) return false;
     parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
-    Context ctx(allocated(avcodec_alloc_context3(decoderFor(VideoCodec::hevc, false))));
+    Context ctx(allocated(avcodec_alloc_context3(decoderFor(codec, false))));
     Packet packet(allocated(av_packet_alloc()));
-    avCheck(av_new_packet(packet.get(), static_cast<int>(accessUnit.size())), "Allocate HEVC format check packet");
+    avCheck(av_new_packet(packet.get(), static_cast<int>(accessUnit.size())), "Allocate chroma format check packet");
     std::memcpy(packet->data, accessUnit.data(), accessUnit.size());
     std::uint8_t* parsed = nullptr;
     int length = 0;
@@ -79,11 +79,11 @@ public:
     {
         if (!validVideoSize(w, h) || !validVideoSettings(video, minEncoderBitrate)) throw std::invalid_argument("Invalid encoder configuration");
         hardware = device != nullptr;
-        const bool native444 = video.nativeHevc444;
+        const bool native444 = video.native444;
         const bool paired = video.chroma444 && !native444;
         if (paired && !device) throw std::invalid_argument("Paired 4:4:4 requires hardware encoding");
         const auto* codec = device ? hardwareEncoder(*device, video.codec) : softwareEncoder(video.codec);
-        if (native444 && device) throw std::runtime_error("Native HEVC 4:4:4 requires a native GPU provider");
+        if (native444 && device) throw std::runtime_error("Native 4:4:4 requires a native GPU provider");
         if (!codec) throw std::runtime_error("FFmpeg encoder unavailable");
         context.reset(allocated(avcodec_alloc_context3(codec)));
         auto& ctx = *context;
@@ -171,7 +171,7 @@ public:
     bool supportsIndependentRefresh() const
     {
         const std::string_view name(context->codec->name);
-        return (!settings.chroma444 || settings.nativeHevc444) && (name == "libx264" || name == "h264_amf" || name == "libx265" || name == "libaom-av1");
+        return (!settings.chroma444 || settings.native444) && (name == "libx264" || name == "h264_amf" || name == "libx265" || name == "libaom-av1");
     }
 
     std::optional<EncodedVideoFrame> encode(AVFrame& input, bool refresh = false)
@@ -191,7 +191,7 @@ public:
             throw std::runtime_error("FFmpeg reordered the low-delay stream");
         const auto bytes = std::as_bytes(std::span(packet->data, packet->size));
         const bool key = packet->flags & AV_PKT_FLAG_KEY;
-        const bool independent = key && (settings.codec == VideoCodec::av1 ? hasIndependentAv1Picture(bytes)
+        const bool independent = key && (settings.codec == VideoCodec::av1 ? hasIndependentAv1Picture(bytes, settings.native444)
             : settings.codec == VideoCodec::hevc ? hasIndependentHevcPicture(bytes)
             : !supportsIndependentRefresh() || hasIndependentH264Picture(bytes));
         if (input.pts == 0 && !independent)
@@ -199,7 +199,7 @@ public:
         if ((refresh || key) && !independent) throw std::runtime_error("Missing independent refresh frame");
         EncodedVideoFrame frame{width, height, {}, refresh || key,
             hardware ? VideoEncoder::hardware : VideoEncoder::software, false, settings.codec};
-        frame.chroma444 = frame.nativeHevc444 = settings.nativeHevc444;
+        frame.chroma444 = frame.native444 = settings.native444;
         frame.bytes.assign(bytes.begin(), bytes.end());
         frame.encodeTimeUs = elapsedUs(start);
         frame.frameRate = settings.frameRate;

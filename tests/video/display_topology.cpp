@@ -65,6 +65,16 @@ extern "C" void checkDisplayTopology()
     original.makePrimary(output(1, 1), {1920, 1080}, 60000);
     original.makePrimary(output(1, 2), {2560, 1440}, 120000);
     original.modes[0].sourceMode.position.x = -1920;
+    std::array<std::byte, 65536> saved{};
+    original.save(saved);
+    auto resumed = DisplayTopology::load(saved);
+    expect(resumed.sameLayout(original), "Reopen both original outputs after a desktop worker handoff");
+    resumed.modes.front().sourceMode.position.x = 0;
+    expect(!resumed.sameLayout(DisplayTopology::load(saved)), "A new worker cannot overwrite the saved layout");
+    try {
+        DisplayTopology::load(std::span(saved).first(12));
+        throw std::logic_error("Do not accept a truncated display layout");
+    } catch (const std::runtime_error&) {}
     const auto device = output(2, 1);
     const DisplayResolution size{2026, 1140};
     VirtualDisplayMode mode{73500, 10, true, true};

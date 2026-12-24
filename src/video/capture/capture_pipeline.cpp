@@ -47,7 +47,7 @@ struct CapturePipeline::Impl {
         if (options_.encoder.regionalChroma && !options_.encoder.pairedChroma)
             throw std::invalid_argument("Regional chroma requires a paired encoder");
         if (fullChroma() && (options_.encoder.preference != EncoderPreference::hardware
-            || (options_.encoder.nativeHevc444 && (options_.encoder.pairedChroma || options_.encoder.codec != VideoCodec::hevc))))
+            || (options_.encoder.native444 && (options_.encoder.pairedChroma || options_.encoder.codec == VideoCodec::h264))))
             throw std::invalid_argument("Invalid 4:4:4 hardware pipeline settings");
         winrt::check_bool(static_cast<bool>(*wake_));
         if (options_.desktopSource == CaptureBackend::dxgi && !target_.output)
@@ -104,6 +104,14 @@ struct CapturePipeline::Impl {
         SetEvent(wake_->get());
     }
 
+    bool restoreLocalCursor()
+    {
+        if (!target_.output || !options_.authorizeDxgi) return false;
+        localCursor_ = true;
+        SetEvent(wake_->get());
+        return true;
+    }
+
     EncodeStage& output() { return encode_; }
     const EncodeStage& output() const { return encode_; }
 
@@ -151,8 +159,6 @@ private:
         std::optional<WgcPipelineSource> wgc;
         std::optional<DxgiPipelineSource> dxgi;
         if (isWgc) wgc.emplace(gpu_, monitor_, options_.localCursor, wake_);
-        if (target_.output) dxgi.emplace(gpu_, *target_.output.get(), options_.localCursor,
-            options_.allowDynamicResolution && !options_.enableAutoDrs);
 
         try {
             captureLoop(stop, wgc, dxgi);
@@ -171,6 +177,8 @@ private:
         auto lastSourceAt = Clock::now();
         auto nextTick = Clock::time_point::max();
         bool checkedIdleMotion = false;
+        std::optional<Clock::time_point> lostAt;
+        bool localCursor = options_.localCursor;
         std::uint64_t appliedRevision = 0;
         DisplayResolution desiredSize;
         bool lowestTier = false;
@@ -208,10 +216,62 @@ private:
                 if (next) sourceTime = wgc->sourceTime();
                 if (!wgc->ownsFrame()) retained.reset();
             }
-            if (dxgi) {
-                if (!dxgi->hasRetainedFrame()) retained.reset();
-                next = dxgi->acquire();
-                if (next) sourceTime = dxgi->sourceTime();
+            if (target_.output) {
+                try {
+                    if (!localCursor && localCursor_.load()) {
+                        // The unlocked desktop can restore controller-side cursor
+                        // rendering without reopening the encoder or GPU device.
+                        localCursor = true;
+                        if (dxgi) dxgi->excludeCursor();
+                        if (retained) retained->cursor = {};
+                    }
+                    if (!dxgi) {
+                        if (options_.authorizeDxgi && !options_.authorizeDxgi()) {
+                            const auto now = Clock::now();
+                            if (!lostAt) lostAt = now;
+                            if (now - *lostAt > 350ms) throw std::runtime_error("DXGI capture desktop unavailable");
+                            winrt::check_bool(WaitForSingleObject(wake_->get(), 3) != WAIT_FAILED);
+                            continue;
+                        }
+                        dxgi.emplace(gpu_, *target_.output.get(), localCursor,
+                            options_.allowDynamicResolution && !options_.enableAutoDrs);
+                        if (options_.observeDxgi) options_.observeDxgi({Clock::now()});
+                    }
+                    if (!dxgi->hasRetainedFrame()) retained.reset();
+                    next = dxgi->acquire();
+                    if (next) {
+                        const auto acquired = Clock::now();
+                        if (options_.authorizeDxgi && !options_.authorizeDxgi()) {
+                            // No unverified image may become an encoder reference.
+                            gpu_.wait(sourceFence_);
+                            retained.reset();
+                            next.reset();
+                            dxgi.reset();
+                            continue;
+                        }
+                        sourceTime = dxgi->sourceTime();
+                        if (sourceTime && dxgi->accumulatedFrames() && options_.observeDxgi)
+                            options_.observeDxgi({acquired, sourceTime->count(), dxgi->accumulatedFrames()});
+                    }
+                    lostAt.reset();
+                } catch (const winrt::hresult_error& error) {
+                    const auto hr = error.code().value;
+                    const auto now = Clock::now();
+                    if (!lostAt && options_.observeDxgi) options_.observeDxgi({now, 0, 0, hr});
+                    // A desktop switch can invalidate just the duplication. Drain GPU reads
+                    // before releasing its texture. Leave the encoder and its references alive.
+                    const bool changingDesktop = options_.authorizeDxgi && hr == E_ACCESSDENIED;
+                    const bool reopening = !dxgi && lostAt && (hr == E_ACCESSDENIED
+                        || hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE || hr == DXGI_ERROR_UNSUPPORTED);
+                    if (hr != DXGI_ERROR_ACCESS_LOST && !changingDesktop && !reopening) throw;
+                    if (!lostAt) lostAt = now;
+                    if (now - *lostAt > 350ms || FAILED(gpu_.device().GetDeviceRemovedReason())) throw;
+                    gpu_.wait(sourceFence_);
+                    retained.reset();
+                    dxgi.reset();
+                    winrt::check_bool(WaitForSingleObject(wake_->get(), 4) != WAIT_FAILED);
+                    continue;
+                }
             }
             const auto now = Clock::now();
             if (next) {
@@ -266,7 +326,7 @@ private:
         }
     }
 
-    bool fullChroma() const { return options_.encoder.pairedChroma || options_.encoder.nativeHevc444; }
+    bool fullChroma() const { return options_.encoder.pairedChroma || options_.encoder.native444; }
 
     void prepare(CaptureSourceFrame& source, DisplayResolution size, Clock::time_point capturedAt,
         bool fromSource, bool lowestTier, std::optional<std::chrono::microseconds> sourceTime,
@@ -335,6 +395,7 @@ private:
     // Device and GPU objects outlive both threads. Member declarations set destruction order.
     CapturePipelineOptions options_;
     std::atomic<int> frameRate_{options_.encoder.frameRate};
+    std::atomic_bool localCursor_{options_.localCursor};
     HMONITOR monitor_;
     DuplicationTarget target_;
     CaptureGpu gpu_;
@@ -384,6 +445,7 @@ void CapturePipeline::submitGpuFrame(DisplayResolution size, std::uint64_t seque
     impl_->submit(size, {}, sequence);
 }
 
+bool CapturePipeline::restoreLocalCursor() { return impl_->restoreLocalCursor(); }
 void CapturePipeline::setEncodedSize(DisplayResolution size) { impl_->setSize(size); }
 void CapturePipeline::setFrameRate(int frameRate) { impl_->setFrameRate(frameRate); }
 // Kept for existing callers. Static ROI no longer schedules an encoding pass.

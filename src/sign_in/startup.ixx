@@ -6,7 +6,9 @@ export namespace kivovik::startup {
 void configureLogon(bool enable, bool loopback);
 void configureHost(bool enable, bool loopback);
 bool startHost();
+std::wstring currentOwner();
 std::wstring preferencesDirectory();
+bool installedRuntime();
 }
 
 namespace kivovik::startup {

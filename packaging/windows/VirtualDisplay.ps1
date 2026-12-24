@@ -24,10 +24,6 @@ function Test-OtherDisplay([string]$Published) {
 }
 
 function Write-DisplayStatus {
-    if (Test-Path $driverRecord) {
-        Write-Output 'DisplayConfigured'
-        return
-    }
     $known = @(Get-DisplayDriver | Where-Object ProviderName -eq 'MikeTheTech' |
         Sort-Object { [version]$_.Version } -Descending)
     if ($known.Count -and [version]$known[0].Version -lt $targetVersion) {
@@ -88,23 +84,24 @@ function Backup-DisplayDriver($Drivers, [string]$PreviousPath) {
     Write-Output "Backup=$complete"
 }
 
+function Move-DisplayConfiguration {
+    if (!(Test-Path $driverRecord) -or !(Test-Path $displayKey)) { return }
+    if ((Get-ItemProperty $displayKey).VDDPATH -ne $oldDisplayPath) { return }
+    Initialize-InstallDirectory $displayRoot
+    Assert-Directory $oldDisplayPath
+    if (Test-Path $displayPath) { throw '新旧虚拟屏配置同时存在，未覆盖。' }
+    New-Item -Type Directory $displayPath | Out-Null
+    $xml = "$oldDisplayPath\vdd_settings.xml"
+    if (Test-Path $xml) { Copy-Item -LiteralPath $xml -Destination $displayPath }
+    Set-ItemProperty $displayKey VDDPATH $displayPath
+    if (Test-Path $xml) { Remove-Item -LiteralPath $xml }
+    Remove-EmptyDirectory $oldDisplayPath
+    if ($homeDir -ne "$env:ProgramFiles\Kivovik") { Remove-EmptyDirectory "$env:ProgramFiles\Kivovik" }
+}
+
 function Install-DisplayDriver([string]$Source, [switch]$Upgrade, [switch]$SwitchPath) {
+    if (Test-Path $driverRecord) { return }
     $current = if (Test-Path $displayKey) { (Get-ItemProperty $displayKey).VDDPATH }
-    if (Test-Path $driverRecord) {
-        if ($current -eq $displayPath) { return }
-        if ($current -ne $oldDisplayPath) { throw '驱动配置已从外部更改，保留现有配置。' }
-        Initialize-InstallDirectory $displayRoot
-        Assert-Directory $oldDisplayPath
-        if (Test-Path $displayPath) { throw '新旧虚拟屏配置同时存在，未覆盖。' }
-        New-Item -Type Directory $displayPath | Out-Null
-        $xml = "$oldDisplayPath\vdd_settings.xml"
-        if (Test-Path $xml) { Copy-Item -LiteralPath $xml -Destination $displayPath }
-        Set-ItemProperty $displayKey VDDPATH $displayPath
-        if (Test-Path $xml) { Remove-Item -LiteralPath $xml }
-        Remove-EmptyDirectory $oldDisplayPath
-        if ($homeDir -ne "$env:ProgramFiles\Kivovik") { Remove-EmptyDirectory "$env:ProgramFiles\Kivovik" }
-        return
-    }
     $drivers = @(Get-DisplayDriver)
     if ((Test-OtherDisplay) -or ($drivers | Where-Object ProviderName -ne 'MikeTheTech')) {
         throw '检测到其他 MttVDD 设备或未知驱动，未更改共享配置。'

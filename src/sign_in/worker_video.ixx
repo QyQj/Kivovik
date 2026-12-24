@@ -9,22 +9,27 @@ using namespace kivovik::host;
 
 export class WorkerVideo {
 public:
-    explicit WorkerVideo(DesktopExchange& exchange) : exchange(exchange), data(exchange.state()) {}
+    explicit WorkerVideo(DesktopExchange& exchange, CaptureBackend backend = CaptureBackend::dxgi,
+                         std::function<bool()> authorizeDxgi = {})
+        : exchange(exchange), data(exchange.state()), backend(backend), authorizeDxgi(std::move(authorizeDxgi)) {}
+
+    bool pipelined() const { return desktop.pipelineStats().has_value(); }
 
     Reply process(const Request& request)
     {
         Reply reply{};
         try {
-            if (request.operation == Operation::suspend) {
+            if (request.operation == Operation::suspend || request.operation == Operation::pause) {
                 desktop.suspendCapture();
                 desktop.setSettings({});
-                capabilities.reset();
-                data.presented = false;
+                if (request.operation == Operation::suspend) {
+                    capabilities.reset();
+                    data.presented = false;
+                }
                 return {.accepted = 1};
             }
             if (!capabilities) {
-                std::string diagnostics;
-                capabilities = desktop.capabilities(diagnostics, &data.encoders);
+                capabilities = desktop.capabilities(diagnostics, &data.encoders, backend);
             }
             if (request.operation == Operation::capabilities) return offer();
             if (request.operation == Operation::capture || request.operation == Operation::output) return capture(request);
@@ -39,19 +44,25 @@ public:
 private:
     DesktopExchange& exchange;
     DesktopData& data;
+    CaptureBackend backend;
+    std::function<bool()> authorizeDxgi;
     DesktopVideo desktop;
     std::optional<VideoCapabilities> capabilities;
+    std::string diagnostics;
 
     Reply offer()
     {
         const auto& caps = *capabilities;
         const auto count = std::min<std::size_t>(caps.resolutions.size(), maxModes);
         std::copy_n(caps.resolutions.begin(), count, data.modes.begin());
-        return {.accepted = 1, .payloadSize = std::uint32_t(count), .size = caps.display,
+        Reply reply{.accepted = 1, .payloadSize = std::uint32_t(count), .size = caps.display,
             .hardware = caps.hardwareCodecs, .software = caps.softwareCodecs, .paired = caps.paired444Codecs,
-            .dxgi = caps.canUseDxgi, .h264Roi = caps.canUseH264Roi, .hevcRoi = caps.canUseHevcRoi,
-            .nativeHevc = caps.nativeHevc444, .virtualDisplay = caps.canUseVirtualDisplay,
+            .dxgi = caps.canUseDxgi, .wgc = caps.canUseWgc,
+            .h264Roi = caps.canUseH264Roi, .hevcRoi = caps.canUseHevcRoi,
+            .native444Codecs = caps.native444Codecs, .virtualDisplay = caps.canUseVirtualDisplay,
             .localCursor = caps.canRenderLocalCursor && data.user};
+        std::copy_n(diagnostics.data(), std::min(diagnostics.size(), reply.error.size() - 1), reply.error.data());
+        return reply;
     }
 
     Reply capture(const Request& request)
@@ -68,13 +79,19 @@ private:
                 .codec = VideoCodec(request.codec), .preference = EncoderPreference(request.preference),
                 .localCursor = data.user && request.localCursor, .frameRate = request.frameRate, .chroma444 = request.chroma != 0,
                 .capture = CaptureBackend(request.captureBackend), .roiEnabled = request.roi != 0,
-                .nativeHevc444 = request.nativeHevc != 0};
+                .native444 = request.native444 != 0};
             if (!supportedVideoSettings(*capabilities, settings))
                 throw std::runtime_error("当前 Windows 桌面不支持当前画面设置。");
             rate = VideoCaptureRate{.bitrate = request.targetBitrate, .frameRate = request.captureRate,
                 .minQp = request.minQp, .pendingMs = request.pendingMs, .budget = request.budget,
                 .outputReady = [this] { exchange.signal(Signal::output); }, .retryHardware = request.retryHardware != 0,
                 .regionalChroma = request.regional != 0};
+            if (authorizeDxgi && backend == CaptureBackend::dxgi) {
+                rate.authorizeDxgi = authorizeDxgi;
+                rate.observeDxgi = [this](DxgiObservation sample) {
+                    if (!data.dxgi.push(sample)) ++data.skippedDxgi;
+                };
+            }
             settings.bitrate = rate.bitrate;
             desktop.setSettings(settings);
             if (request.refresh && !desktop.requestIndependentRefresh(request.recovery)) desktop.restartEncoder();
@@ -104,7 +121,7 @@ private:
         reply.slot = slot;
         reply.size = {frame->width, frame->height};
         reply.hardware = frame->encoder == VideoEncoder::hardware;
-        reply.nativeHevc = frame->nativeHevc444;
+        reply.native444Codecs = frame->native444 ? codecBit(frame->codec) : 0;
         reply.codec = std::to_underlying(frame->codec);
         reply.keyFrame = frame->keyFrame;
         reply.streamStart = frame->streamStart;

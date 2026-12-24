@@ -17,14 +17,15 @@ bool serviceRunning(ProcessId pid);
 bool startBroker(std::wstring_view ticket);
 std::wstring serviceSid();
 std::wstring ownerSid();
-std::wstring desktopAccess(bool user);
+std::wstring serviceAccess();
+std::wstring workerSection(std::wstring_view name, std::wstring_view channel);
 std::wstring sessionName(std::wstring_view ticket);
 
 // The listener creates one protected section for each authenticated connection.
 // Only the listener, stream and SYSTEM broker can modify its process assignments.
 class SharedRegion {
 public:
-    SharedRegion(std::wstring_view name, std::size_t bytes, bool create, bool user = false);
+    SharedRegion(std::wstring_view name, std::size_t bytes, bool create);
     ~SharedRegion();
     void* data() const;
 private:
@@ -36,6 +37,7 @@ enum class Desktop : std::uint32_t { waiting, signIn, user };
 enum class DisplayStatus : std::uint32_t { idle, requested, starting, running, restoring, restored, failed };
 
 struct DisplayRequest {
+    static constexpr std::uint64_t handoffTimeoutMs = 5000;
     DisplayResolution size{};
     VirtualDisplayMode mode{};
     std::atomic_bool release{};
@@ -50,7 +52,11 @@ struct Connection {
     std::atomic_bool closing{};
     std::atomic_uint64_t brokerTick{};
     std::atomic_uint32_t generation{};
-    std::atomic<ProcessId> worker{};
+    std::atomic<ProcessId> worker{}, userProcess{};
+    // A separate ticket is disclosed only to the signed-in tray, never the broker ticket.
+    std::array<wchar_t, 33> trayTicket{};
+    std::atomic_uint32_t trayGeneration{};
+    SessionEncoders prepared{};
     std::atomic<Desktop> desktop{};
     std::atomic_uint32_t session{};
     std::atomic_uint32_t restart{};

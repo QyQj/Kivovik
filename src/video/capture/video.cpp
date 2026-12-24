@@ -221,9 +221,11 @@ struct DesktopVideo::Impl {
         const bool displayChanged = settings.virtualDisplay != next.virtualDisplay || settings.display != next.display;
         if (displayChanged) switchDisplay(next);
 
+        const bool restoreCursor = pipeline && !settings.localCursor && next.localCursor
+            && next.capture == CaptureBackend::dxgi && !displayChanged && pipeline->restoreLocalCursor();
         const bool captureSettingsChanged = settings.capture != next.capture || displayChanged
-            || settings.localCursor != next.localCursor
-            || settings.chroma444 != next.chroma444 || settings.nativeHevc444 != next.nativeHevc444;
+            || (settings.localCursor != next.localCursor && !restoreCursor)
+            || settings.chroma444 != next.chroma444 || settings.native444 != next.native444;
         const bool frameRateChanged = settings.frameRate != next.frameRate;
         const bool pipelineReopen = captureSettingsChanged || settings.codec != next.codec || settings.preference != next.preference
             || settings.roiEnabled != next.roiEnabled;
@@ -264,6 +266,8 @@ struct DesktopVideo::Impl {
         const bool hardwareInput = hardware.has_value() || (hardwareSize.isEmpty() && settings.preference != EncoderPreference::software);
         const bool mayWait = graphics->size().isEmpty() || (!resendTexture && !refreshRequested);
         newImage = graphics->capture(mayWait, hardwareInput, pickup);
+        if (rate.observeDxgi && pickup && pickup->accumulatedFrames)
+            rate.observeDxgi({pickup->pickedAt, pickup->sourceUs, pickup->accumulatedFrames});
         if (!newImage) winrt::check_hresult(graphics->captureDeviceNative().GetDeviceRemovedReason());
         if (newImage) {
             capturedAt = {};
@@ -341,11 +345,12 @@ struct DesktopVideo::Impl {
                 pipeline.emplace(CapturePipelineOptions{
                     .encoder = {.frameRate = settings.frameRate, .bitrateBps = settings.bitrate,
                         .codec = settings.codec, .preference = settings.preference,
-                        .pairedChroma = settings.chroma444 && !settings.nativeHevc444, .nativeHevc444 = settings.nativeHevc444,
+                        .pairedChroma = settings.chroma444 && !settings.native444, .native444 = settings.native444,
                         .regionalChroma = rate.regionalChroma},
                     .desktopSource = settings.capture, .localCursor = settings.localCursor,
                     .allowDynamicResolution = true, .softwareFallback = softwareFallback, .enableRoi = settings.roiEnabled,
-                    .externallyScheduled = true, .enableAutoDrs = true, .outputReady = std::move(rate.outputReady)});
+                    .externallyScheduled = true, .enableAutoDrs = true, .outputReady = std::move(rate.outputReady),
+                    .observeDxgi = std::move(rate.observeDxgi), .authorizeDxgi = std::move(rate.authorizeDxgi)});
             });
         }
         auto output = pipeline->waitFrame(std::chrono::milliseconds(0));
@@ -366,7 +371,7 @@ struct DesktopVideo::Impl {
             output->streamStart, settings.codec};
         frame.chroma444 = settings.chroma444;
         frame.usedMainReference = result.usedMainReference;
-        frame.nativeHevc444 = settings.nativeHevc444;
+        frame.native444 = settings.native444;
         frame.sourceWidth = output->sourceSize.width;
         frame.sourceHeight = output->sourceSize.height;
         frame.drsAtLowestTier = output->drsAtLowestTier;
@@ -445,11 +450,15 @@ struct DesktopVideo::Impl {
                 return captureGraphics(pickup, error, rate);
             } catch (const winrt::hresult_error& failure) {
                 const bool dxgi = settings.capture == CaptureBackend::dxgi;
+                if (dxgi && rate.observeDxgi) rate.observeDxgi({Clock::now(), 0, 0, failure.code().value});
                 error = std::format("{} 0x{:08X}: {}", dxgi ? "DXGI Desktop Duplication" : "Windows Graphics Capture",
                                     static_cast<unsigned>(failure.code().value), winrt::to_string(failure.message()));
                 const bool reusableDevice = graphics && SUCCEEDED(graphics->captureDeviceNative().GetDeviceRemovedReason());
                 if (dxgi && failure.code().value == DXGI_ERROR_ACCESS_LOST && reusableDevice) {
+                    // The next request can reuse the device. A failed reply would
+                    // trigger a 500 ms capture backoff and revoke input on the peer.
                     reopenGraphics = true;
+                    error.clear();
                     return {};
                 }
                 tryGraphics = dxgi || settings.preference == EncoderPreference::hardware
@@ -490,14 +499,17 @@ int DesktopVideo::probeHardware(std::string_view stage)
     return probeVideoStage(stage);
 }
 
-VideoCapabilities DesktopVideo::capabilities(std::string& error, SessionEncoders* known)
+SessionEncoders DesktopVideo::preparedEncoders() { return encoderCache().prepared(); }
+
+VideoCapabilities DesktopVideo::capabilities(std::string& error, SessionEncoders* known,
+                                             std::optional<CaptureBackend> backend)
 {
     error.clear();
     auto caps = softwareEncoderCapabilities();
     caps.canUseVirtualDisplay = VirtualDisplayDevice::configured();
     caps.display = impl->display.resolution();
     caps.resolutions = impl->display.resolutions();
-    impl->tryGraphics = probeVideoHardware(caps, impl->path, error, known);
+    impl->tryGraphics = probeVideoHardware(caps, impl->path, error, known, backend);
     impl->hardwareStartupFailed = !impl->tryGraphics;
     impl->hardwareCodecs = caps.hardwareCodecs;
     if (!impl->tryGraphics) error += "; using GDI and FFmpeg software encoding";

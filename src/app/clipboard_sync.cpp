@@ -17,6 +17,7 @@ import std;
 import kivovik.session;
 import kivovik.clipboard_files;
 import :file_paste;
+import :host_file_drag;
 
 namespace kivovik {
 namespace {
@@ -66,6 +67,7 @@ struct ClipboardSync::Impl : QObject {
 
     void setSession(const SessionStatus& status)
     {
+        drag.update(status);
         const auto active = !status.signInDesktop && status.recovery == RecoveryStage::none ? status.clipboardSession : 0;
         if (active == session) return;
         session = active;
@@ -190,6 +192,7 @@ struct ClipboardSync::Impl : QObject {
     }
 
     SessionService& service;
+    HostFileDrag drag{service};
     FilePaste paste;
     std::vector<std::wstring> localFiles;
     bool directFiles = false;

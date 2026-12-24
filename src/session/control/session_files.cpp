@@ -18,8 +18,9 @@ import std;
 
 namespace kivovik {
 namespace {
-bool validDrop(FileTarget target, int x, int y)
+bool validDrop(FileTarget target, int x, int y, bool dragDownload)
 {
+    if (dragDownload) return target == FileTarget::drop && x == -1 && y == -1;
     if (target == FileTarget::drop) return x >= 0 && x <= 65535 && y >= 0 && y <= 65535;
     return (target == FileTarget::directory || target == FileTarget::foreground) && x == -1 && y == -1;
 }
@@ -33,17 +34,26 @@ FileListing listLocalFiles(const std::wstring& directory, bool openDesktop, bool
 bool Session::startFiles(FileRequest request)
 {
     auto& s = *impl;
+    const bool dragDownload = !request.dragId.empty();
+    if (dragDownload) {
+        const auto& drag = s.view.fileDrag;
+        if (!s.view.fileDragAvailable || request.operation != FileOperation::download
+            || request.clipboardRevision || request.localDirectory.empty() || drag.id != request.dragId
+            || drag.x >= 0 || !drag.count || s.awaitingDrag) return false;
+        request.names = {drag.firstName};
+        request.dragCount = drag.count;
+    }
     if (s.view.state != SessionState::controlling || s.view.signInDesktop || s.reconnect || s.transfer.busy()
         || request.operation > FileOperation::download || request.limitMbps < 1 || request.limitMbps > 1000
         || ((request.openDesktop || request.includeLocations) && request.operation != FileOperation::list)
         || (request.openDesktop && !request.remoteDirectory.empty())
-        || request.names.size() > 50000 || !validDrop(request.target, request.dropX, request.dropY)
+        || request.names.size() > 50000 || !validDrop(request.target, request.dropX, request.dropY, dragDownload)
         || (request.operation != FileOperation::list && request.names.empty())) return false;
     const bool direct = request.target != FileTarget::directory || request.clipboardRevision;
     if (direct) {
         if (!s.view.directFiles || !s.view.clipboardSession || s.view.recovery != RecoveryStage::none
             || !request.remoteDirectory.empty() || request.operation == FileOperation::list) return false;
-        if (request.operation == FileOperation::download) {
+        if (request.operation == FileOperation::download && !dragDownload) {
             if (!request.clipboardRevision || request.clipboardRevision != s.view.clipboardRevision
                 || request.target == FileTarget::drop) return false;
             if (request.target == FileTarget::foreground && request.localDirectory.empty()) return false;
@@ -51,6 +61,7 @@ bool Session::startFiles(FileRequest request)
     } else if (request.operation != FileOperation::list && request.remoteDirectory.empty()) return false;
     const auto id = secureRandom(16);
     if (id.isEmpty()) return false;
+    if (dragDownload) s.clearFileDrag();
     s.transfer.prepare(std::move(request), id);
     const auto& task = s.transfer.request;
     QJsonObject message{{"type", "fileOpen"}, {"id", s.hexField(id)}, {"op", int(task.operation)},
@@ -62,6 +73,7 @@ bool Session::startFiles(FileRequest request)
         message.insert("x", task.dropX);
         message.insert("y", task.dropY);
         message.insert("selection", qint64(task.clipboardRevision));
+        if (dragDownload) message.insert("drag", QString::fromStdString(task.dragId));
     }
     s.sendControl(std::move(message));
     return true;
@@ -92,6 +104,7 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
 {
     const auto id = decodeHex(message, "id", 16);
     if (id.isEmpty()) return false;
+    if (type == "fileDrag" || type == "fileDragOffer") return dragControl(type, message);
     if (type == "fileOpen" && incoming) {
         const int op = message.value("op").toInt(-1);
         const int limit = message.value("limit").toInt(-1);
@@ -119,14 +132,24 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
             const auto target = FileTarget(message.value("target").toInt(-1));
             const auto x = message.value("x").toInt(-2), y = message.value("y").toInt(-2);
             const auto revision = message.value("selection").toInteger(-1);
-            if (!view.directFiles || !view.clipboardSession || !validDrop(target, x, y)
+            const bool dragDownload = message.contains("drag");
+            if (!view.directFiles || !view.clipboardSession || !validDrop(target, x, y, dragDownload)
                 || operation == FileOperation::list || revision < 0) return false;
             const auto reject = [&](const char* reason) {
                 sendControl({{"type", "fileReject"}, {"id", hexField(id)}, {"reason", reason}, {"retained", 0}});
                 return true;
             };
             if (view.recovery != RecoveryStage::none) return reject("正在恢复远控连接。");
-            if (operation == FileOperation::upload) {
+            if (dragDownload) {
+                if (!view.fileDragAvailable || operation != FileOperation::download || revision
+                    || decodeHex(message, "drag", 16).isEmpty()) return false;
+                if (dragSources.empty() || message.value("drag").toString().toStdString() != view.fileDrag.id)
+                    return reject("拖动已结束，请重新拖动文件。");
+                request.names = std::move(dragSources);
+                request.dragId = view.fileDrag.id;
+                request.target = target;
+                clearFileDrag();
+            } else if (operation == FileOperation::upload) {
                 if (target == FileTarget::directory || revision) return false;
                 request.target = target;
                 request.dropX = x;
@@ -195,6 +218,11 @@ void session_detail::Context::openFilePort()
 void session_detail::Context::updateFiles(Clock::time_point now)
 {
     using namespace std::chrono_literals;
+    if (dragDeadline != Clock::time_point{} && now >= dragDeadline) {
+        if (incoming) clearFileDrag();
+        else endControllerDrag();
+        if (!transport) return;
+    }
     if (!transfer.progress || transfer.reported) return;
     if (transfer.destination.valid() && now < transfer.deadline) {
         if (transfer.destination.wait_for(0s) != std::future_status::ready) return;

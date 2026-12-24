@@ -18,21 +18,21 @@ namespace kivovik {
 namespace {
 // A stage may return its own flags only. An abnormal exit never contributes capabilities.
 constexpr DWORD stageOk = 0x100;
-constexpr DWORD dxgiFlag = 1, cursorFlag = 2, pairedFlag = 4, nativeFlag = 8, compatibilityFlag = 16;
+constexpr DWORD cursorFlag = 2, pairedFlag = 4, nativeFlag = 8, compatibilityFlag = 16;
 constexpr DWORD firstFramePending = 32, supportedFlag = 1;
 
-DWORD checkStage(std::string_view stage)
+DWORD checkStage(std::string_view stage, bool openOnly = false)
 {
-    if (stage == "capture") {
-        GraphicsDesktop graphics(VideoSettings{});
+    if (stage == "wgc" || stage == "dxgi") {
+        const auto backend = stage == "dxgi" ? CaptureBackend::dxgi : CaptureBackend::wgc;
+        GraphicsDesktop graphics(VideoSettings{.capture = backend});
         auto& device = graphics.captureDeviceNative();
         const auto path = hardwarePath(adapterVendor(device));
-        const auto target = duplicationTarget(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY));
         std::optional<CapturePickup> pickup = std::nullopt;
         // A still desktop need not deliver a picture just to test the encoders.
         constexpr bool mayWait = true, hardwareInput = true;
-        const bool ready = graphics.capture(mayWait, hardwareInput, pickup);
-        return stageOk | (ready ? 0 : firstFramePending) | (target.output ? dxgiFlag : 0)
+        const bool ready = openOnly || graphics.capture(mayWait, hardwareInput, pickup);
+        return stageOk | (ready ? 0 : firstFramePending)
             | (graphics.canHideCursor() ? cursorFlag : 0) | (canWriteNv12Planes(device) ? pairedFlag : 0)
             | (path == HardwarePath::nativeGpu ? nativeFlag : 0)
             | (path == HardwarePath::compatibility ? compatibilityFlag : 0);
@@ -51,7 +51,11 @@ std::optional<DWORD> runStage(std::string_view stage, DWORD timeoutMs, DWORD fla
 {
     const auto executable = QCoreApplication::applicationFilePath().toStdWString();
     auto command = L"\"" + executable + L"\" --probe-video-hardware " + std::wstring(stage.begin(), stage.end());
-    STARTUPINFOW startup = {sizeof(STARTUPINFOW)};
+    // Preserve the desktop explicitly assigned to the worker, including WinSta0\Winlogon.
+    STARTUPINFOW parent{sizeof(STARTUPINFOW)};
+    GetStartupInfoW(&parent);
+    STARTUPINFOW startup{sizeof(STARTUPINFOW)};
+    startup.lpDesktop = parent.lpDesktop;
     PROCESS_INFORMATION child = {};
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                         nullptr, nullptr, &startup, &child)) {
@@ -83,6 +87,7 @@ int probeVideoStage(std::string_view stage)
         return int(checkStage(stage));
     } catch (const winrt::hresult_error& error) {
         qWarning("D3D11 startup: %s", winrt::to_string(error.message()).c_str());
+        return error.code().value;
     } catch (const std::exception& error) {
         qWarning("Hardware startup: %s", error.what());
     }
@@ -105,8 +110,12 @@ bool checkEncoders(VideoCapabilities& caps, HardwarePath path, std::stop_token s
     if (supported("h264", 1200)) caps.hardwareCodecs |= codecBit(VideoCodec::h264);
     if (supported("hevc", 900)) caps.hardwareCodecs |= codecBit(VideoCodec::hevc);
     if (supported("av1", 900)) caps.hardwareCodecs |= codecBit(VideoCodec::av1);
-    if (path == HardwarePath::nativeGpu && (caps.hardwareCodecs & codecBit(VideoCodec::hevc)))
-        caps.nativeHevc444 = supported("hevc444", 900);
+    if (path == HardwarePath::nativeGpu) {
+        if ((caps.hardwareCodecs & codecBit(VideoCodec::hevc)) && supported("hevc444", 900))
+            caps.native444Codecs |= codecBit(VideoCodec::hevc);
+        if ((caps.hardwareCodecs & codecBit(VideoCodec::av1)) && supported("av1-444", 900))
+            caps.native444Codecs |= codecBit(VideoCodec::av1);
+    }
     if (path == HardwarePath::amf && (caps.hardwareCodecs & codecBit(VideoCodec::h264)))
         caps.canUseH264Roi = supported("roi", 900);
     if (path == HardwarePath::amf && (caps.hardwareCodecs & codecBit(VideoCodec::hevc)))
@@ -134,29 +143,55 @@ static std::uint64_t adapterId(HardwarePath expected)
     return std::bit_cast<std::uint64_t>(desc.AdapterLuid);
 }
 
-bool probeVideoHardware(VideoCapabilities& caps, HardwarePath& path, std::string& error, SessionEncoders* known)
+bool probeVideoHardware(VideoCapabilities& caps, HardwarePath& path, std::string& error, SessionEncoders* known,
+                        std::optional<CaptureBackend> backend)
 {
-    const auto capture = runStage("capture", 1500,
-        dxgiFlag | cursorFlag | pairedFlag | nativeFlag | compatibilityFlag | firstFramePending, error, 1);
-    if (!capture) return false;
-    path = *capture & nativeFlag ? HardwarePath::nativeGpu
-        : *capture & compatibilityFlag ? HardwarePath::compatibility : HardwarePath::amf;
-    caps.canUseDxgi = *capture & dxgiFlag;
-    caps.canRenderLocalCursor = *capture & cursorFlag;
-    if (*capture & firstFramePending) qInfo("WGC initialized, first frame still pending");
+    constexpr DWORD flags = cursorFlag | pairedFlag | nativeFlag | compatibilityFlag | firstFramePending;
+    // Independent processes share the same time budget even if one driver hangs.
+    std::string wgcError;
+    const auto checkWgc = [&] { return runStage("wgc", 1500, flags, wgcError, 1); };
+    std::future<std::optional<DWORD>> wgcCheck;
+    if (!backend) wgcCheck = std::async(std::launch::async, checkWgc);
+    std::optional<DWORD> dxgi;
+    if (backend == CaptureBackend::dxgi && known) {
+        // The worker's current thread can be on LockApp while its startup
+        // desktop is Winlogon. Check the actual target even with a cold cache.
+        try {
+            dxgi = checkStage("dxgi", true) & flags;
+        } catch (const std::exception&) {
+            // A device reset can race the desktop switch. Retry with the isolated check below.
+        } catch (const winrt::hresult_error&) {
+            // The isolated check records the final HRESULT.
+        }
+    }
+    if (!dxgi && backend != CaptureBackend::wgc) dxgi = runStage("dxgi", 1500, flags, error, 1);
+    const auto wgc = wgcCheck.valid() ? wgcCheck.get()
+        : backend == CaptureBackend::wgc ? checkWgc() : std::nullopt;
+    caps.canUseWgc = wgc.has_value();
+    caps.canUseDxgi = dxgi.has_value();
+    if (!wgcError.empty()) {
+        if (!error.empty()) error += "; ";
+        error += wgcError;
+    }
+    if (!dxgi && !wgc) return false;
+    const auto capture = dxgi ? *dxgi : *wgc;
+    path = capture & nativeFlag ? HardwarePath::nativeGpu
+        : capture & compatibilityFlag ? HardwarePath::compatibility : HardwarePath::amf;
+    caps.canRenderLocalCursor = !wgc || (*wgc & cursorFlag);
+    if (capture & firstFramePending) qInfo("Desktop capture initialized, first frame still pending");
 
     const auto adapter = known ? adapterId(path) : 0;
-    if (adapter && known->adapter == adapter && !(known->codecs & ~allVideoCodecs)) {
+    if (adapter && known->adapter == adapter && known->codecs && !(known->codecs & ~allVideoCodecs)) {
         caps.hardwareCodecs = known->codecs;
-        caps.nativeHevc444 = path == HardwarePath::nativeGpu && known->nativeHevc444
-            && (caps.hardwareCodecs & codecBit(VideoCodec::hevc));
+        caps.native444Codecs = path == HardwarePath::nativeGpu
+            ? known->native444Codecs & caps.hardwareCodecs & native444Formats : 0;
         caps.canUseH264Roi = path == HardwarePath::amf && known->h264Roi;
         caps.canUseHevcRoi = path == HardwarePath::amf && known->hevcRoi;
     } else {
         encoderCache().resolve(caps, path, checkEncoders);
-        if (known) *known = {adapter, caps.hardwareCodecs, caps.nativeHevc444, caps.canUseH264Roi, caps.canUseHevcRoi};
+        if (known) *known = {adapter, caps.hardwareCodecs, caps.native444Codecs, caps.canUseH264Roi, caps.canUseHevcRoi};
     }
-    if (*capture & pairedFlag) caps.paired444Codecs = caps.hardwareCodecs;
+    if (capture & pairedFlag) caps.paired444Codecs = caps.hardwareCodecs;
     return true;
 }
 }

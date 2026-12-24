@@ -14,6 +14,7 @@ import kivovik.congestion;
 import kivovik.session_display;
 import kivovik.host_ipc;
 import kivovik.desktop_exchange;
+import kivovik.user_exchange;
 import kivovik.sign_in;
 import :host_panel;
 import :stream_process;
@@ -41,6 +42,10 @@ inline constexpr int streamSessionVersion = 21;
 inline constexpr qsizetype mediaKeyBytes = 32;
 enum class Phase { hello, reveal, approval, authorization, offer, input, delegated };
 
+enum class HostChange { logon, logonAndHost, stopLogon, enable, disable, start, grant, revoke, forget };
+bool validPeerId(std::string_view id);
+void changeHost(HostChange change, bool loopback, std::string_view peer = {});
+
 namespace session_detail {
 struct Context : QObject {
     QSettings store;
@@ -67,6 +72,15 @@ struct Context : QObject {
     audio::Quality hostAudioTarget = audio::Quality::standard;
     bool peerClipboard = false;
     bool peerDirectFiles = false;
+    bool peerFileDrag = false;
+    std::vector<std::wstring> dragSources;
+    Clock::time_point dragDeadline{};
+    bool awaitingDrag = false;
+    bool discardDrag = false;
+    void endControllerDrag();
+    bool dragControl(const QString& type, const QJsonObject& message);
+    void clearFileDrag();
+    bool holdFileDrag(const QJsonObject& message);
     std::vector<std::wstring> clipboardSources;
     std::uint64_t nextClipboardSession = 1;
     std::optional<ClipboardContent> sendingClipboard;
@@ -83,8 +97,13 @@ struct Context : QObject {
     std::shared_ptr<host::ConnectionLink> link;
     std::shared_ptr<sign_in::SessionDisplay> sessionDisplay;
     sign_in::DesktopClient* desktopClient{};
-    std::uint32_t generation{};
+    std::uint32_t generation{}, sourceRevision{}, nextTray{};
+    std::shared_ptr<host::DesktopExchange> trayVideo;
+    bool trayReady{};
+    void updateTray(std::uint64_t now);
+    void detachTray();
     std::shared_ptr<host::DesktopExchange> exchange;
+    std::unique_ptr<host::UserExchange> userExchange;
     bool pendingDesktopRead{};
     QByteArray desktopFile;
     void updateDesktop();
@@ -171,7 +190,7 @@ struct Context : QObject {
     void enableBootListener();
     void disableBootListener();
     bool pairedControl() const;
-    bool syncBootDevices(bool provision);
+    bool savePairing(const QByteArray& id);
     SessionStatus view;
     Phase phase = Phase::hello;
     bool incoming = false;
@@ -226,7 +245,7 @@ struct Context : QObject {
     std::optional<HardwareDecoderCapabilities> displayDecoders{HardwareDecoderCapabilities{}};
     HardwareDecoderCapabilities hardwareDecoders;
     std::uint32_t peerDecoder444 = 0;
-    bool peerNativeHevc444 = false;
+    std::uint32_t peerNative444Codecs = 0;
     std::uint32_t peerRegional444Codecs = 0;
     MouseMode requestedMode = MouseMode::automatic;
     int stableModeSamples = 0;
@@ -305,7 +324,7 @@ struct Context : QObject {
     bool handleVideoControl(const QString& type, const QJsonObject& message);
     static void setHostTimerResolution(bool hosting);
     void finishVideoSettings(bool applied, std::wstring reason = {});
-    bool retryPairedHevc();
+    bool retryPaired444();
     void completeChromaSwitch();
 
     void configureCongestion(const VideoSettings& settings, Clock::time_point now);

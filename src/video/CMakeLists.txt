@@ -113,6 +113,7 @@ target_sources(kivovik_core
         codec/native/native_provider.cpp
         codec/native/nvenc_encoder.cpp
         codec/native/vpl_encoder.cpp
+        codec/native/vpl_av1_decoder.cpp
         codec/d3d11/d3d11va_decoder.cpp
         codec/d3d11/hevc444_decoder.cpp
         codec/software/codec_software_encoder.cpp

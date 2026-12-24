@@ -7,6 +7,14 @@ enum class FileOperation { list, upload, download };
 enum class FileTarget { directory, foreground, drop };
 enum class FileState { idle, connecting, running, paused, complete, cancelled, failed };
 
+struct FileDrag {
+    std::string id;
+    int x = -1, y = -1; // A drag leaving the remote desktop has no remote destination.
+    unsigned count = 0;
+    std::wstring firstName;
+    bool operator==(const FileDrag&) const = default;
+};
+
 struct FileRequest {
     FileOperation operation = FileOperation::list;
     // Absolute path on the host. An empty path lists drives unless the initial desktop was requested.
@@ -19,7 +27,9 @@ struct FileRequest {
     bool includeLocations = false;
     FileTarget target = FileTarget::directory;
     int dropX = -1, dropY = -1; // Primary display, normalized to 0..65535.
-    std::uint64_t clipboardRevision = 0; // Downloads use the host's current selection only.
+    std::uint64_t clipboardRevision = 0; // Paste uses the host's current clipboard selection.
+    std::string dragId;
+    unsigned dragCount = 0;
 };
 
 struct FileEntry {

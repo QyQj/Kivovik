@@ -19,10 +19,22 @@ using kivovik::DesktopVideo;
 int main(int argc, char** argv)
 {
     if (argc >= 2 && std::string_view(argv[1]) == "--probe-video-hardware")
-        return DesktopVideo::probeHardware(argc == 3 ? argv[2] : "capture");
+        return DesktopVideo::probeHardware(argc == 3 ? argv[2] : "wgc");
 
-    if (argc == 2 && std::string_view(argv[1]) == "--after-sign-in"
-        && !kivovik::sign_in::startAfterSignIn()) return 0;
+    if (argc >= 2 && std::string_view(argv[1]) == "--host-settings") {
+        QCoreApplication app(argc, argv);
+        try {
+            kivovik::applyHostSettings(std::span(argv + 2, argc - 2));
+            return 0;
+        } catch (const std::exception& error) {
+            const auto reason = QString::fromUtf8(error.what()).toStdWString();
+            MessageBoxW(nullptr, reason.c_str(), L"Kivovik · 系统设置", MB_ICONERROR);
+            return 1;
+        }
+    }
+
+    const bool background = argc == 2 && std::string_view(argv[1]) == "--after-sign-in";
+    if (background && !kivovik::sign_in::startAfterSignIn()) return 0;
 
     const auto instance = CreateMutexW(nullptr, FALSE, L"Global\\Kivovik.Application");
     const auto instanceError = GetLastError();
@@ -33,7 +45,7 @@ int main(int argc, char** argv)
     }
     const auto closeInstance = qScopeGuard([instance] { CloseHandle(instance); });
     if (instanceError == ERROR_ALREADY_EXISTS) {
-        restoreExistingInstance();
+        if (!background) restoreExistingInstance();
         return 0;
     }
 
@@ -52,7 +64,7 @@ int main(int argc, char** argv)
         const kivovik::SessionRuntime runtime(refresh);
         auto encoders = DesktopVideo::prepareEncoders(
             QStandardPaths::writableLocation(QStandardPaths::CacheLocation).toStdWString());
-        return runInterface();
+        return runInterface(background);
     } catch (const std::exception& error) {
         const auto message = QString::fromUtf8(error.what()).toStdWString();
         MessageBoxW(nullptr, message.c_str(), L"Kivovik · 回映", MB_ICONERROR);

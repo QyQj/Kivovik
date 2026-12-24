@@ -113,9 +113,9 @@ qt_add_executable(Kivovik WIN32
 )
 target_compile_definitions(Kivovik PRIVATE KIVOVIK_VERSION="${PROJECT_VERSION}")
 if(Qt6_VERSION VERSION_GREATER_EQUAL 6.11.1)
-    set_property(TARGET Kivovik PROPERTY QT_WINDOWS_APP_PROJECT_EXECUTION_LEVEL requireAdministrator)
+    set_property(TARGET Kivovik PROPERTY QT_WINDOWS_APP_PROJECT_EXECUTION_LEVEL asInvoker)
 else()
-    target_link_options(Kivovik PRIVATE "/MANIFESTUAC:level='requireAdministrator'")
+    target_link_options(Kivovik PRIVATE "/MANIFESTUAC:level='asInvoker'")
 endif()
 target_link_libraries(Kivovik PRIVATE kivovik_core Qt6::Quick Qt6::QuickControls2 user32 comctl32 shell32 d3d11)
 

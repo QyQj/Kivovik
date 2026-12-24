@@ -98,7 +98,16 @@ Item {
             canSelectChroma444: false, canUseAmfRoi: false,
             canRenderLocalCursor: true, canUseDxgi: false, canSelectVideoEncryption: true
         })
+        property bool fileDragAvailable: false
         property QtObject files: QtObject {
+            property var preview: []
+            property var dragEvents: []
+            function previewDrag(path, count, x, y) { preview = [path, count, x, y] }
+            function beginDragOut(x, y) {
+                dragEvents.push(bridge.capturing && x === 0 && y > 0 ? "begin" : "late")
+                return true
+            }
+            function finishDragOut(drop) { dragEvents.push(drop ? "drop" : "cancel") }
             property bool opening: false
             property string directNotice: ""
             property int limitMbps: 8
@@ -183,6 +192,10 @@ Item {
         function init() {
             bridge.connected = false
             bridge.controlling = false
+            bridge.fileDragAvailable = false
+            bridge.files.preview = []
+            bridge.files.dropped = []
+            bridge.files.dragEvents = []
             bridge.capturing = bridge.inputEngaged = false
             bridge.listening = bridge.refuseListening = false
             bridge.startupEnabled = bridge.startupPending = bridge.refuseStartup = false
@@ -498,6 +511,68 @@ Item {
             tryCompare(area, "confirming", false)
             tryCompare(area, "paths", [])
             compare(bridge.files.dropped, [paths[0], 65535, 0])
+        }
+        function test_liveFileDrop() {
+            connectAs(true)
+            bridge.fileDragAvailable = true
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
+            const area = findChild(remote, "remoteFileDrop")
+            verify(!!area)
+            tryVerify(() => area.enabled && area.width > 50 && area.height > 50)
+            const names = ["C:/example/文件.bin", "C:/example/资料"]
+            verify(!area.showPreview([""], 0, 0))
+            verify(area.showPreview(names, 0, area.height - 1))
+            compare(bridge.files.preview, [names[0], 2, 0, 65535])
+            compare(bridge.files.dropped, [])
+            area.position(area.width - 1, 0)
+            area.moved = true
+            tryCompare(bridge.files, "preview", [names[0], 2, 65535, 0])
+            area.stopPreview()
+            compare(bridge.files.preview, ["", 0, -1, -1])
+            compare(bridge.files.dropped, [])
+            verify(!area.prepare(names, area.width, 0, true))
+            verify(area.prepare(names, area.width - 1, 0, true))
+            compare(area.confirming, false)
+            compare(bridge.files.dropped, [names[0], 65535, 0])
+            verify(area.showPreview(names, 10, 10))
+            bridge.recoveryStage = "waiting"
+            tryCompare(area, "enabled", false)
+            compare(bridge.files.preview, ["", 0, -1, -1])
+            compare(area.previewCount, 0)
+        }
+        function test_dragOutOfVideo_data() {
+            return [{tag: "drop"}, {tag: "quick"}, {tag: "escape"}, {tag: "return"}, {tag: "busy"}, {tag: "legacy"}]
+        }
+        function test_dragOutOfVideo(data) {
+            connectAs(true)
+            tryCompare(remote, "active", true)
+            bridge.fileDragAvailable = data.tag !== "legacy"
+            bridge.desktopItem.implicitWidth = 1280
+            bridge.desktopItem.implicitHeight = 1024
+            const area = bridge.inputArea
+            tryVerify(() => area.enabled && area.width > 100)
+            waitForRendering(remote.contentItem)
+            mouseMove(area, 80, 80)
+            tryCompare(area, "pointerInVideo", true)
+            bridge.capturing = bridge.inputEngaged = true
+            bridge.files.busy = data.tag === "busy"
+            try {
+                mousePress(area, 80, 80)
+                if (data.tag !== "quick") mouseMove(area, 40, 80, 1, Qt.LeftButton)
+                compare(bridge.files.dragEvents, [])
+                mouseMove(area, -12, 80, 1, Qt.LeftButton)
+                const eligible = !bridge.files.busy && bridge.fileDragAvailable
+                compare(bridge.files.dragEvents, eligible ? ["begin"] : [])
+                compare(bridge.capturing, false)
+                if (data.tag === "escape") keyClick(Qt.Key_Escape)
+                if (data.tag === "return") mouseMove(area, 20, 80, 1, Qt.LeftButton)
+                mouseRelease(area, data.tag === "return" ? 20 : -12, 80)
+                compare(bridge.files.dragEvents, eligible ? ["begin", ["drop", "quick"].includes(data.tag) ? "drop" : "cancel"] : [])
+                compare(area.draggingOut, false)
+            } finally {
+                bridge.files.busy = false
+            }
         }
         function test_mouseAfterFocusChange() {
             connectAs(true)

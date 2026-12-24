@@ -77,7 +77,7 @@ void copyRuntime(const QDir& source, const QDir& target, bool root)
     const QStringList libraries{"Qt6*.dll", "avcodec-*.dll", "avutil-*.dll", "swresample-*.dll", "swscale-*.dll",
                                 "msvcp*.dll", "vcruntime*.dll", "concrt*.dll", "vccorlib*.dll",
                                 "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll"};
-    const QStringList applications{"Kivovik.exe", "KivovikService.exe", "KivovikStream.exe", "KivovikWorker.exe", "KivovikDisplay.exe"};
+    const QStringList applications{"Kivovik.exe", "KivovikService.exe", "KivovikStream.exe", "KivovikWorker.exe"};
     for (const auto& entry : source.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot)) {
         const auto name = entry.fileName();
         const auto destination = target.filePath(name);
@@ -109,6 +109,11 @@ std::wstring installedDirectory()
     return QDir::toNativeSeparators(programDirectory().absolutePath()).toStdWString();
 }
 
+bool installedRuntime()
+{
+    return QDir(QCoreApplication::applicationDirPath()) == programDirectory();
+}
+
 std::wstring preferencesDirectory()
 {
     const QDir program(QCoreApplication::applicationDirPath());
@@ -127,7 +132,7 @@ std::wstring preferencesDirectory()
 std::wstring installFiles()
 {
     const QDir source(QCoreApplication::applicationDirPath());
-    const QStringList required{"Kivovik.exe", "KivovikService.exe", "KivovikStream.exe", "KivovikWorker.exe", "KivovikDisplay.exe", "Qt6Core.dll", "Qt6Network.dll",
+    const QStringList required{"Kivovik.exe", "KivovikService.exe", "KivovikStream.exe", "KivovikWorker.exe", "Qt6Core.dll", "Qt6Network.dll",
                                "Qt6Gui.dll", "Qt6Qml.dll", "Qt6Quick.dll", "Qt6QuickControls2.dll",
                                "qml/QtQuick/Controls/FluentWinUI3/qmldir", "platforms/qwindows.dll", "tls/qschannelbackend.dll"};
     for (const auto& file : required)

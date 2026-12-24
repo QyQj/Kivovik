@@ -93,7 +93,7 @@ public:
         const auto& a = frames[0];
         const auto& b = frames[1];
         if (a.streamStart || a.keyFrame || a.ltrRecovery || a.bytes.empty() || b.bytes.empty()
-            || b.streamStart || a.codec != b.codec || a.chroma444 != b.chroma444 || a.nativeHevc444 != b.nativeHevc444
+            || b.streamStart || a.codec != b.codec || a.chroma444 != b.chroma444 || a.native444 != b.native444
             || a.width != b.width || a.height != b.height || a.frameRate != b.frameRate) {
             wasBehind = false;
             return {};

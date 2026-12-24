@@ -13,6 +13,7 @@ import std;
 import kivovik.app;
 import kivovik.session;
 import kivovik.shell_drop;
+import kivovik.drag_out;
 import kivovik.file_window_device;
 import kivovik.file_pane_data;
 
@@ -105,6 +106,23 @@ public:
         });
     }
 
+    Q_INVOKABLE void previewDrag(const QString& path, int count, int x, int y)
+    {
+        FileDrag preview;
+        if (count > 0 && !busy()) {
+            preview.x = x;
+            preview.y = y;
+            preview.count = unsigned(count);
+            preview.firstName = QFileInfo(path).fileName().toStdWString();
+        }
+        service.post([session = view.clipboardSession, preview = std::move(preview)](Session& current) mutable {
+            current.previewFileDrag(session, std::move(preview));
+        });
+    }
+
+    Q_INVOKABLE bool beginDragOut(int x, int y) { return !busy() && dragOut.begin(x, y); }
+    Q_INVOKABLE void finishDragOut(bool drop) { dragOut.finish(drop && !busy()); }
+
     Q_INVOKABLE void dropFiles(const QStringList& paths, int x, int y)
     {
         FileRequest next{.operation = FileOperation::upload, .target = FileTarget::drop, .dropX = x, .dropY = y};
@@ -121,9 +139,10 @@ public:
             emit taskChanged();
             return;
         }
-        if (next.operation == FileOperation::download && next.target == FileTarget::foreground
-            && next.localDirectory.empty()) {
-            directNotice = tr("请粘贴到本机桌面或资源管理器中的可写目录。");
+        if (next.operation == FileOperation::download && next.localDirectory.empty()) {
+            directNotice = next.target == FileTarget::drop
+                ? tr("获取放置目录失败或超时，请拖到本机桌面或资源管理器的可写目录。")
+                : tr("获取粘贴目录失败或超时，请在本机桌面或资源管理器的可写目录中重试。");
             noticeTimer.start(5000);
             emit taskChanged();
             return;
@@ -134,6 +153,7 @@ public:
 
     Q_INVOKABLE void reset()
     {
+        dragOut.cancel();
         ++serial;
         timer.stop();
         noticeTimer.stop();
@@ -222,6 +242,7 @@ signals:
 private:
     SessionService& service;
     const SessionStatus& view;
+    DragOut dragOut{service, view, [this](FileRequest request) { direct(std::move(request)); }};
     QTimer timer, noticeTimer;
     QString directNotice;
     int limitMbps = 8;
@@ -259,7 +280,9 @@ private:
             if (trace == s.status().traceId) accepted = s.startFiles(next);
         });
         if (next.target != FileTarget::directory) {
-            directNotice = accepted ? tr("正在连接文件通道…") : tr("无法开始传输，请检查剪贴板和目标目录。");
+            directNotice = accepted ? tr("正在连接文件通道…")
+                : next.target == FileTarget::drop ? tr("无法开始传输，请检查放置位置并重新拖动。")
+                : tr("无法开始传输，请检查剪贴板和目标目录。");
             if (accepted) noticeTimer.stop();
             else noticeTimer.start(5000);
         }

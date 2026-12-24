@@ -8,9 +8,11 @@ module;
 module kivovik.session;
 
 import :state;
+import :stream_log;
 import :identity;
 import kivovik.host_ipc;
 import kivovik.desktop_exchange;
+import kivovik.user_exchange;
 import kivovik.session_display;
 import kivovik.sign_in;
 import kivovik.stream_transport;
@@ -24,7 +26,7 @@ QJsonObject session_detail::Context::describePeer() const
     return {{"local", localAddress().toString()}, {"peer", peerAddress().toString()},
             {"certificate", QString::fromLatin1(peerCertificate().toDer().toBase64())},
             {"name", QString::fromStdWString(view.peerName)}, {"clipboard", peerClipboard},
-            {"directFiles", peerDirectFiles}, {"audio", view.audioSupported}, {"adaptive", view.adaptiveAudio},
+            {"directFiles", peerDirectFiles}, {"fileDrag", peerFileDrag}, {"audio", view.audioSupported}, {"adaptive", view.adaptiveAudio},
             {"clock", peerAudioClock}, {"revision", qint64(view.clipboardRevision)}};
 }
 
@@ -45,6 +47,7 @@ bool session_detail::Context::readPeer(const QJsonObject& info)
     view.peerName = info.value("name").toString().toStdWString();
     peerClipboard = info.value("clipboard").toBool();
     peerDirectFiles = peerClipboard && info.value("directFiles").toBool();
+    peerFileDrag = peerDirectFiles && info.value("fileDrag").toBool();
     view.clipboardRevision = info.value("revision").toInteger();
     view.audioSupported = peerSystemAudio = info.value("audio").toBool();
     view.audioSharing = true;
@@ -85,7 +88,7 @@ void Session::attachStream(sign_in::DesktopClient& client)
 }
 
 std::shared_ptr<sign_in::SessionDisplay> Session::sessionDisplay() const { return impl->sessionDisplay; }
-std::uint32_t Session::desktopGeneration() const { return impl->generation; }
+std::uint32_t Session::desktopGeneration() const { return impl->sourceRevision; }
 
 void session_detail::Context::resetSource()
 {
@@ -102,12 +105,69 @@ void session_detail::Context::resetSource()
     ltrMarks = {};
     confirmedFrameId = 0;
     lastCursorHandle = std::numeric_limits<std::uintptr_t>::max();
+    stopAudio(false);
+}
+
+void session_detail::Context::detachTray()
+{
+    link->state().trayGeneration = 0;
+    if (userExchange) userExchange->state().closing = true;
+    if (trayVideo) trayVideo->close();
+    userExchange.reset();
+    trayVideo.reset();
+    if (std::exchange(trayReady, false)) {
+        desktopClient->setTray({});
+        ++sourceRevision;
+    }
+    if (receivingClipboard) ignoreClipboardItem = true;
     if (!desktopFile.isEmpty()) {
         sendControl({{"type", "fileCancel"}, {"id", QString::fromLatin1(desktopFile)}});
         desktopFile.clear();
     }
-    stopAudio(false);
-    if (receivingClipboard) ignoreClipboardItem = true;
+}
+
+void session_detail::Context::updateTray(std::uint64_t now)
+{
+    auto& state = link->state();
+    const auto pid = state.userProcess.load();
+    if (userExchange && (userExchange->state().process != pid || userExchange->state().closing))
+        detachTray();
+    if (!pid) return;
+    if (!userExchange) {
+        try {
+            const auto name = std::format(L"{}.{}", state.trayTicket.data(), ++nextTray);
+            userExchange = std::make_unique<host::UserExchange>(name, true);
+            auto& channel = userExchange->state();
+            channel.session = exchange->state().session;
+            channel.tick = now;
+            channel.process = pid;
+            const auto descriptor = QJsonDocument(describePeer()).toJson(QJsonDocument::Compact);
+            if (!sendToWorker(descriptor)) throw std::runtime_error("无法发送托盘会话参数。");
+            trayVideo = std::make_shared<host::DesktopExchange>(name, true, true);
+            auto& video = trayVideo->state();
+            video.stream = GetCurrentProcessId();
+            video.session = channel.session;
+            video.user = true;
+            video.tick = now;
+            video.worker = pid;
+            // Publish only after both mappings and the peer descriptor are ready.
+            state.trayGeneration = nextTray;
+        } catch (const std::exception& error) {
+            qWarning("Cannot create tray channel: %s", error.what());
+            detachTray();
+            return;
+        }
+    }
+    userExchange->state().tick = now;
+    auto& video = trayVideo->state();
+    video.tick = now;
+    const bool ready = video.ready && !video.closing;
+    if (ready != trayReady && (!ready || !requestedVideo)) {
+        trayReady = ready;
+        desktopClient->setTray(ready ? trayVideo : nullptr);
+        ++sourceRevision;
+    }
+    if (phase == Phase::input) readWorker();
 }
 
 void session_detail::Context::updateStream()
@@ -123,22 +183,20 @@ void session_detail::Context::updateStream()
     if (epoch != generation) {
         if (exchange) exchange->close();
         exchange.reset();
+        detachTray();
+        ++sourceRevision;
         generation = epoch;
         if (phase == Phase::input) resetSource();
         const auto pid = state.worker.load();
         if (pid && state.session && state.desktop != host::Desktop::waiting) {
             try {
                 const bool user = state.desktop == host::Desktop::user;
-                exchange = std::make_shared<host::DesktopExchange>(link->workerName(epoch), true, user);
+                exchange = std::make_shared<host::DesktopExchange>(link->workerName(epoch), true);
                 auto& data = exchange->state();
                 data.stream = GetCurrentProcessId();
                 data.user = user;
                 data.session = state.session.load();
                 data.tick = now;
-                if (user) {
-                    const auto descriptor = QJsonDocument(describePeer()).toJson(QJsonDocument::Compact);
-                    if (!sendToWorker(descriptor)) throw std::runtime_error("无法发送桌面会话参数。");
-                }
                 data.worker = pid;
             } catch (const std::exception& error) {
                 finish(QString::fromUtf8(error.what()).toStdWString());
@@ -151,8 +209,48 @@ void session_detail::Context::updateStream()
     if (exchange) {
         auto& data = exchange->state();
         data.tick = now;
+        if (!data.user && host::canResumeUserDesktop(state.desktop, data.target,
+                state.session == data.session && state.worker == data.worker.load() && state.generation == epoch, data.closing)) {
+            // Invalidate old requests and input before exposing ordinary-desktop
+            // features. A fresh independent frame resumes the existing grant.
+            if (phase == Phase::input) resetSource();
+            data.presented = false;
+            data.user = true;
+            desktopClient->switchTo(exchange, epoch);
+            ++sourceRevision;
+            recordStreamEvent(true, view.traceId, {{"event", "desktop_unlocked"},
+                {"generation", int(generation)}, {"atUs", udpTimings ? udpTimings->us(Clock::now()) : -1}});
+        }
+        host::DesktopNotice notice;
+        while (data.desktops.pop(notice)) {
+            const auto name = notice.target == host::DesktopTarget::winlogon ? "Winlogon"
+                : notice.target == host::DesktopTarget::none ? "Unavailable" : "Default";
+            const auto us = udpTimings ? udpTimings->us(notice.changed) : -1;
+            recordStreamEvent(true, view.traceId, {{"event", "capture_desktop"},
+                {"desktop", name}, {"signIn", notice.target != host::DesktopTarget::user}, {"atUs", us}, {"error", int(notice.error)},
+                {"ready", data.ready.load()}, {"generation", int(generation)}});
+        }
+        DxgiObservation sample;
+        while (data.dxgi.pop(sample)) {
+            const auto us = udpTimings ? udpTimings->us(sample.acquired) : -1;
+            if (sample.presentUs) {
+                if (udpTimings) udpTimings->add("dxgi_image", us, sample.presentUs, sample.accumulated, generation);
+            } else {
+                recordStreamEvent(true, view.traceId, {{"event", "dxgi_duplication"}, {"atUs", us},
+                    {"generation", int(generation)}, {"result", qint64(std::uint32_t(sample.result))}});
+            }
+        }
+        if (const auto skipped = data.skippedDxgi.exchange(0))
+            recordStreamEvent(true, view.traceId, {{"event", "dxgi_skipped"}, {"count", int(skipped)}});
+        if (const auto error = data.playbackError.exchange(0))
+            recordStreamEvent(true, view.traceId, {{"event", "desktop_input_error"},
+                {"generation", int(generation)}, {"signIn", !data.user}, {"error", int(error)}});
         if (data.closing) state.restart = generation;
-        if (data.user && !data.closing && phase == Phase::input) readWorker();
+        if (data.user && !data.closing) updateTray(now);
+        if (pendingDesktopRead && !userExchange) {
+            pendingDesktopRead = false;
+            readControl();
+        }
         if (!transport) return;
     }
     if (!state.traceReady && !view.traceId.empty()) {

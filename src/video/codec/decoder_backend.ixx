@@ -46,5 +46,6 @@ public:
 
 [[nodiscard]] std::unique_ptr<VideoDecoderBackend> makeSoftwareDecoder(VideoCodec codec);
 [[nodiscard]] std::unique_ptr<VideoDecoderBackend> makeNativeHevc444Decoder(void* d3d11DisplayDevice);
+[[nodiscard]] std::unique_ptr<VideoDecoderBackend> makeNativeAv1HighDecoder(void* d3d11DisplayDevice);
 [[nodiscard]] std::unique_ptr<VideoDecoderBackend> makeD3d11vaDecoder(VideoCodec codec, void* d3d11DisplayDevice);
 }

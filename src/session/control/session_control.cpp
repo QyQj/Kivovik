@@ -8,7 +8,7 @@ module;
 module kivovik.session;
 
 import :state;
-import kivovik.desktop_exchange;
+import kivovik.user_exchange;
 import :host_panel;
 import :stream_process;
 import :listener;
@@ -137,6 +137,7 @@ void session_detail::Context::encrypted()
     hello.insert("paired", store.contains(peerGroup() + "name"));
     hello.insert("clipboard", 1);
     hello.insert("directFiles", 1);
+    hello.insert("fileDrag", 1);
     if (soundDevices) {
         hello.insert("systemAudio", 1);
         hello.insert("audioRecovery", 1);
@@ -159,7 +160,7 @@ void session_detail::Context::readControl()
             stream->readControl();
             return;
         }
-        if (inStream() && exchange && exchange->state().user && exchange->state().toUser.pending() >= 120) {
+        if (inStream() && userExchange && userExchange->state().toUser.pending() >= 120) {
             pendingDesktopRead = true;
             return;
         }
@@ -274,6 +275,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         peerHasPairing = message.value("paired").toBool(true);
         peerClipboard = message.value("clipboard").toInt() == 1;
         peerDirectFiles = peerClipboard && message.value("directFiles").toInt() == 1;
+        peerFileDrag = peerDirectFiles && message.value("fileDrag").toInt() == 1;
         peerSystemAudio = message.value("systemAudio").toInt() == 1;
         view.audioSupported = soundDevices && peerSystemAudio;
         view.adaptiveAudio = view.audioSupported && message.value("audioRecovery").toInt() == 1;
@@ -390,8 +392,10 @@ void session_detail::Context::checkApprovals()
         return;
     }
     if (!revoked && !onService()) {
+        const bool known = store.contains(peerGroup() + "name");
         store.setValue(peerGroup() + "name", QString::fromStdWString(view.peerName));
-        if (!persist()) {
+        if (!(known ? persist() : savePairing(remoteId))) {
+            if (!known) store.remove(peerGroup().chopped(1));
             deny(L"无法保存配对设备。");
             return;
         }

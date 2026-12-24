@@ -8,6 +8,7 @@ import std;
 import :d3d11_encoder;
 import :dirty_roi;
 import :ffmpeg_encoder;
+import :frame_payload;
 import :gpu_chroma444;
 
 namespace {
@@ -28,7 +29,7 @@ static_assert([] {
             return false;
     }
     const VideoSettings native{.codec = VideoCodec::hevc, .preference = EncoderPreference::hardware,
-        .chroma444 = true, .nativeHevc444 = true};
+        .chroma444 = true, .native444 = true};
     return !useCapturePipeline(native, hardwarePath(0x1002)) && useCapturePipeline(native, hardwarePath(0x10de))
         && useCapturePipeline(native, hardwarePath(0x8086));
 }(), "Use the shared pipeline for registered GPUs and restrict native HEVC 4:4:4 to NVIDIA and Intel");
@@ -285,7 +286,7 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec)
         requireGpu(identical, "Match every RGBA pixel from the legacy and regional shaders");
         return std::pair{maximumError, double(totalError) / (width * height * 3)};
     };
-    if (codec == VideoCodec::hevc) {
+    if (codec == VideoCodec::hevc || codec == VideoCodec::av1) {
         GpuChroma444 gpu(*device.Get());
         // Use padded surfaces and alternating chroma even on machines with neither CUDA nor QSV.
         D3D11_TEXTURE2D_DESC ayuvDesc = desc;
@@ -325,23 +326,30 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec)
         const auto planar = gpu.presentPlanes(*buffer.Get(), width, height);
         requireGpu(planar && planar != packed && compare(planar).first <= 3, "Display pitched YUV444P on the GPU");
 
-        VideoSettings reference{.codec = VideoCodec::hevc, .preference = EncoderPreference::hardware,
-                                .chroma444 = true, .nativeHevc444 = true};
+        VideoSettings reference{.codec = codec, .preference = EncoderPreference::hardware,
+                                .chroma444 = true, .native444 = true};
         const auto full = SoftwareVideoEncoder(width, height, reference).encode(pixels);
-        const auto sub = SoftwareVideoEncoder(width, height, {.codec = VideoCodec::hevc}).encode(pixels);
-        requireGpu(full && sub && hevcHasFullChroma(full->bytesWithoutFiller()) && !hevcHasFullChroma(sub->bytesWithoutFiller()),
-                   "Identify HEVC 4:4:4 from the bitstream without decoding to CPU pixels");
-        if (availableHardwareVideoDecoders().nativeHevc444) {
+        const auto sub = SoftwareVideoEncoder(width, height, {.codec = codec}).encode(pixels);
+        requireGpu(full && sub && hasFullChroma(codec, full->bytesWithoutFiller()) && !hasFullChroma(codec, sub->bytesWithoutFiller()),
+                   "Identify native 4:4:4 from the bitstream without decoding to CPU pixels");
+        if (codec == VideoCodec::av1) {
+            const auto high = native444DecoderSample(codec, true);
+            requireGpu(hasIndependentAv1Picture(high.bytes, true) && !hasIndependentAv1Picture(high.bytes)
+                       && hasIndependentAv1Picture(sub->bytes) && !hasIndependentAv1Picture(sub->bytes, true)
+                       && !hasIndependentAv1Picture(native444DecoderSample(codec, false).bytes, true),
+                       "Keep AV1 High refreshes separate from Main and predicted pictures");
+        }
+        if (availableHardwareVideoDecoders(device.Get()).native444Codecs & codecBit(codec)) {
             auto sample = *full;
             sample.encoder = VideoEncoder::hardware;
             const auto image = VideoDecoder(device.Get()).decode(sample);
             requireGpu(image && image->hardwareDecoded && !image->pixels && image->d3d11RgbaTexture
                        && compare(image->d3d11RgbaTexture).second < 18,
-                       "Decode native HEVC into a full-color D3D11 texture on the display adapter");
-            std::cout << "Native HEVC GPU decoder color check passed.\n";
+                       "Decode native 4:4:4 into a full-color D3D11 texture on the display adapter");
+            std::cout << "Native GPU decoder color check passed.\n";
         }
         std::cout << "Native 4:4:4 GPU " << (hasAyuv ? "AYUV" : "V/U/Y/A shader layout (AYUV unavailable)")
-                  << ", pitched YUV444P and HEVC format checks passed.\n";
+                  << ", pitched YUV444P and bitstream format checks passed.\n";
     }
     // A map-free refresh still has to seed history on the regional path.
     Chroma444Compositor regional(*device.Get(), true);

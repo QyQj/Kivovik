@@ -15,6 +15,7 @@ target_sources(kivovik_core
         service/stream_process.cpp
         service/capture_worker.cpp
         service/desktop_source.cpp
+        service/tray_video.cpp
         service/service_loop.cpp
     PRIVATE
         session.cpp
@@ -24,8 +25,10 @@ target_sources(kivovik_core
         control/session_clipboard.cpp
         control/session_control.cpp
         control/session_files.cpp
+        control/session_file_drag.cpp
         control/session_input.cpp
         control/session_permissions.cpp
+        control/host_settings.cpp
         control/session_stream.cpp
         control/session_host.cpp
         control/session_desktop.cpp

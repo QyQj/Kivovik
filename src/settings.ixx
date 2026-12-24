@@ -9,14 +9,15 @@ import std;
 
 namespace kivovik {
 
-export QSettings openClientPreferences(const QString& directory)
+export QSettings openClientPreferences(const QString& directory, const QString& userDirectory = {})
 {
-    const QDir folder(directory);
+    const QDir original(directory);
+    const QDir folder(userDirectory.isEmpty() ? directory : userDirectory);
     const auto current = folder.filePath(QStringLiteral("Kivovik.ini"));
     if (!QFile::exists(current)) {
-        const auto previous = folder.filePath(QStringLiteral("EjyRDP.ini"));
-        if (QFile::exists(previous) && !QFile::copy(previous, current))
-            throw std::runtime_error("无法导入同目录的旧版设置，请检查 Kivovik.ini 的写入权限。");
+        const auto previous = original.filePath(original.exists("Kivovik.ini") ? "Kivovik.ini" : "EjyRDP.ini");
+        if (QFile::exists(previous) && (!folder.mkpath(".") || !QFile::copy(previous, current)))
+            throw std::runtime_error("无法导入旧版设置，请检查 Kivovik.ini 的写入权限。");
     }
     return QSettings(current, QSettings::IniFormat);
 }

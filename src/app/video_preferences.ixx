@@ -61,7 +61,9 @@ export QVariantMap videoOptionsFor(const SessionStatus& view)
             {"refreshMilliHz", mode.refreshMilliHz}, {"bitsPerChannel", mode.bitsPerChannel}, {"hdr", mode.hdr},
             {"resolutions", std::move(resolutions)}, {"codecs", std::move(codecs)},
             {"display", resolutionName(settings.display)}, {"codec", static_cast<int>(settings.codec)},
-            {"capture", std::to_underlying(settings.capture)}, {"canUseDxgi", view.videoCapabilities && view.videoCapabilities->canUseDxgi},
+            {"capture", std::to_underlying(settings.capture)},
+            {"canUseDxgi", view.videoCapabilities && view.videoCapabilities->canUseDxgi},
+            {"canUseWgc", view.videoCapabilities && view.videoCapabilities->canUseWgc},
             {"chroma444", settings.chroma444}, {"canSelectChroma444", !oddSize && view.videoCapabilities
                 && (view.videoCapabilities->chroma444Codecs() & codecBit(settings.codec))},
             {"preference", settings.preference == EncoderPreference::software ? 2 : 0}, {"bitrateMbps", settings.bitrate / 1'000'000},
@@ -147,7 +149,7 @@ export VideoPreferences readVideoPreferences(const QSettings& preferences)
 {
     VideoSettings settings;
     settings.localCursor = preferences.value("input/localCursor", true).toBool();
-    const int capture = preferences.value("video/capture", std::to_underlying(CaptureBackend::dxgi)).toInt();
+    const int capture = preferences.value("video/capture", std::to_underlying(settings.capture)).toInt();
     if (capture >= 0 && capture <= std::to_underlying(CaptureBackend::dxgi))
         settings.capture = static_cast<CaptureBackend>(capture);
     const int frameRate = preferences.value("video/frameRate", settings.frameRate).toInt();

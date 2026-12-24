@@ -23,6 +23,7 @@ import kivovik.session_display;
 import kivovik.sign_in;
 import kivovik.host_ipc;
 import kivovik.desktop_exchange;
+import kivovik.user_exchange;
 import :host_panel;
 import :stream_process;
 
@@ -64,8 +65,7 @@ session_detail::Context::~Context() { finish({}); }
 bool session_detail::Context::persist()
 {
     store.sync();
-    if (store.status() != QSettings::NoError) return false;
-    return !bootListening() || syncBootDevices(false);
+    return store.status() == QSettings::NoError;
 }
 
 void session_detail::Context::finish(std::wstring message, bool graceful)
@@ -82,6 +82,8 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     if (onService()) panel->needsGrant = false;
     stream.reset();
     if (exchange) exchange->close();
+    if (trayVideo) trayVideo->close();
+    if (userExchange) userExchange->state().closing = true;
     if (sessionDisplay) {
         sessionDisplay->cancel();
         sessionDisplay.reset();
@@ -96,7 +98,9 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     audioRetryDelay = {};
     peerAudioClock = false;
     audioRetryAt = {};
-    peerClipboard = peerDirectFiles = false;
+    peerClipboard = peerDirectFiles = peerFileDrag = false;
+    awaitingDrag = false;
+    clearFileDrag();
     clipboardSources.clear();
     sendingClipboard.reset();
     receivingClipboard.reset();
@@ -194,7 +198,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     outstandingVideoPing = 0;
     peerDecoderFormats = codecBit(VideoCodec::h264);
     peerDecoder444 = 0;
-    peerNativeHevc444 = false;
+    peerNative444Codecs = 0;
     peerRegional444Codecs = 0;
     revertingChroma = false;
     peerLocalCursor = recheckDecoder = explicitVideoRequest = false;

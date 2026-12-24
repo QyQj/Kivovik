@@ -9,8 +9,8 @@ namespace kivovik::tests {
 void checkPasteDirectory()
 {
     using namespace std::string_view_literals;
-    const auto pump = [](auto condition) {
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
+    const auto pump = [](auto condition, std::chrono::seconds timeout = 2s) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (!condition() && std::chrono::steady_clock::now() < deadline) {
             QCoreApplication::processEvents();
             std::this_thread::sleep_for(2ms);
@@ -59,5 +59,34 @@ void checkPasteDirectory()
         if (scenario == "replace") expected.push_back(L"73");
         require(transfers == expected, "Only a current paste can start a transfer");
     }
+
+    PasteDirectory directory;
+    auto blocked = std::make_shared<std::binary_semaphore>(0);
+    auto started = std::make_shared<std::atomic_bool>();
+    auto attempts = std::make_shared<std::atomic_int>();
+    std::vector<std::wstring> replies;
+    const auto complete = [&](std::wstring path) {
+        replies.push_back(std::this_thread::get_id() == ui ? path : L"wrong thread");
+    };
+    const auto retry = [attempts](auto pinned) {
+        ++*attempts;
+        return std::to_wstring(pinned);
+    };
+    directory.request(42, [=](auto) {
+        *started = true;
+        return std::wstring(blocked->try_acquire_for(12s) ? L"stale" : L"timeout");
+    }, [] { return true; }, [&](std::wstring) { replies.push_back(L"replaced"); });
+    pump([&] { return started->load(); });
+    const auto requested = std::chrono::steady_clock::now();
+    directory.request(73, retry, [] { return true; }, complete);
+    pump([&] { return !replies.empty(); }, 7s);
+    require(std::chrono::steady_clock::now() - requested >= 4s
+            && replies == std::vector<std::wstring>{L""} && !*attempts,
+            "Report the current deadline once without starting another blocked worker");
+    directory.request(81, retry, [] { return true; }, complete);
+    blocked->release();
+    pump([&] { return replies.size() >= 2; });
+    require(replies == std::vector<std::wstring>{L"", L"81"} && *attempts == 1,
+            "Retry after timeout ignores both the stale result and the expired replacement");
 }
 }

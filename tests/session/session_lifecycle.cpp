@@ -303,13 +303,11 @@ void checkInputRejection()
     static_assert(mouseModeForPointer(MouseMode::desktop, hidden, MouseMode::game) == MouseMode::desktop);
 
     std::vector<InputKind> submitted;
-    std::promise<void> dragEnded, rightPressed, turnApplied;
+    std::promise<void> dragEnded, turnApplied;
     Session controller(L"rejection-controller");
     Session host(L"rejection-host", [&](InputEvent event) {
         submitted.push_back(event.kind);
         if (event.kind == InputKind::buttonUp && submitted.size() == 7) dragEnded.set_value();
-        if (event.kind == InputKind::buttonDown && event.x == std::to_underlying(MouseButton::right))
-            rightPressed.set_value();
         if (event.kind == InputKind::cursorDelta) turnApplied.set_value();
         return event.kind != InputKind::relativeMove;
     }, AuthorizationPolicy::explicitApproval);
@@ -352,7 +350,6 @@ void checkInputRejection()
     require(controller.status().cursorTurnAvailable && controller.status().mode == MouseMode::game,
             "Confirm cursor playback support and game mode");
     controller.sendInput({InputKind::buttonDown, std::to_underlying(MouseButton::right)});
-    require(rightPressed.get_future().wait_for(1s) == std::future_status::ready, "Hold right before the turn");
     controller.sendInput({InputKind::relativeMove, 27, -9});
     require(turnApplied.get_future().wait_for(1s) == std::future_status::ready, "Negotiate cursor playback over TLS");
     controller.releaseInput();

@@ -49,9 +49,9 @@ bool activeOwner(DWORD session)
 }
 }
 
-bool allowedDisplaySession(std::uint32_t session)
+bool displayConsole(std::uint32_t session)
 {
-    if (!bootEnabled() || WTSGetActiveConsoleSessionId() != session) return false;
+    if (!session || WTSGetActiveConsoleSessionId() != session) return false;
     const auto state = stateOf(session);
     return state == SessionState::welcome || ((state == SessionState::locked || state == SessionState::unlocked)
         && ownerSession(session));

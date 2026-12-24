@@ -49,14 +49,14 @@ public:
 
     EncoderBackendCaps caps() const noexcept override
     {
-        return {.inputMemory = config_.nativeHevc444 ? EncoderInputMemory::GpuD3d11Rgb : EncoderInputMemory::GpuD3d11Nv12,
+        return {.inputMemory = config_.native444 ? EncoderInputMemory::GpuD3d11Rgb : EncoderInputMemory::GpuD3d11Nv12,
             .supportsLiveBitrate = true};
     }
 
     std::optional<EncodeFrameResult> encode(const EncodeFrameInput& input, const EncodeFrameParams& params,
         std::span<std::byte> destination) override
     {
-        auto* texture = static_cast<ID3D11Texture2D*>(config_.nativeHevc444
+        auto* texture = static_cast<ID3D11Texture2D*>(config_.native444
             ? input.gpuD3d11RgbTexture : input.gpuD3d11Nv12Texture);
         if (!texture || destination.empty()) return {};
         const auto start = std::chrono::steady_clock::now();
@@ -97,7 +97,9 @@ public:
                 stream.DataLength, destination.size()));
         ++sequence_;
         std::memcpy(destination.data(), stream.Data + stream.DataOffset, stream.DataLength);
-        const bool key = independentPicture(config_.codec, destination.first(stream.DataLength));
+        const auto bytes = destination.first(stream.DataLength);
+        const bool key = config_.codec == VideoCodec::av1 && config_.native444
+            ? hasIndependentAv1Picture(bytes, true) : independentPicture(config_.codec, bytes);
         if (force && !key) throw std::runtime_error("oneVPL did not return an independent picture");
         const auto elapsed = std::chrono::steady_clock::now() - start;
         return EncodeFrameResult{.payloadBytes = stream.DataLength, .isKeyFrame = key, .isHardware = true,
@@ -122,8 +124,8 @@ private:
         info.FrameRateExtN = config_.pictureRate();
         info.FrameRateExtD = 1;
         info.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
-        info.FourCC = config_.nativeHevc444 ? MFX_FOURCC_AYUV : MFX_FOURCC_NV12;
-        info.ChromaFormat = config_.nativeHevc444 ? MFX_CHROMAFORMAT_YUV444 : MFX_CHROMAFORMAT_YUV420;
+        info.FourCC = config_.native444 ? MFX_FOURCC_AYUV : MFX_FOURCC_NV12;
+        info.ChromaFormat = config_.native444 ? MFX_CHROMAFORMAT_YUV444 : MFX_CHROMAFORMAT_YUV420;
         info.BitDepthLuma = info.BitDepthChroma = 8;
         info.CropW = static_cast<mfxU16>(config_.width);
         info.CropH = static_cast<mfxU16>(config_.height);
@@ -144,20 +146,20 @@ private:
             codec.CodecProfile = MFX_PROFILE_AVC_HIGH;
         } else if (config_.codec == VideoCodec::hevc) {
             codec.CodecId = MFX_CODEC_HEVC;
-            codec.CodecProfile = config_.nativeHevc444 ? MFX_PROFILE_HEVC_REXT : MFX_PROFILE_HEVC_MAIN;
+            codec.CodecProfile = config_.native444 ? MFX_PROFILE_HEVC_REXT : MFX_PROFILE_HEVC_MAIN;
             hevc_.PicWidthInLumaSamples = (info.CropW + 7) & ~7;
             hevc_.PicHeightInLumaSamples = (info.CropH + 7) & ~7;
             extensions_[video_.NumExtParam++] = &hevc_.Header;
-            if (config_.nativeHevc444) converter_.emplace(*device_.Get());
         } else {
             codec.CodecId = MFX_CODEC_AV1;
-            codec.CodecProfile = MFX_PROFILE_AV1_MAIN;
+            codec.CodecProfile = config_.native444 ? MFX_PROFILE_AV1_HIGH : MFX_PROFILE_AV1_MAIN;
             av1_.WriteIVFHeaders = MFX_CODINGOPTION_OFF;
             resolution_.FrameWidth = info.CropW;
             resolution_.FrameHeight = info.CropH;
             extensions_[video_.NumExtParam++] = &av1_.Header;
             extensions_[video_.NumExtParam++] = &resolution_.Header;
         }
+        if (config_.native444) converter_.emplace(*device_.Get());
     }
 
     void initialize()
@@ -181,6 +183,9 @@ private:
     {
         mfxVideoParam actual{};
         checkVpl(MFXVideoENCODE_GetVideoParam(session_.get(), &actual), "read encoder settings");
+        if (config_.native444 && config_.codec == VideoCodec::av1
+            && (actual.mfx.CodecProfile != MFX_PROFILE_AV1_HIGH || actual.mfx.FrameInfo.ChromaFormat != MFX_CHROMAFORMAT_YUV444))
+            throw std::runtime_error("Intel did not accept AV1 High 4:4:4");
         if (actual.mfx.FrameInfo.FourCC != video_.mfx.FrameInfo.FourCC || actual.mfx.GopRefDist > 1
             || actual.mfx.FrameInfo.CropW != config_.width || actual.mfx.FrameInfo.CropH != config_.height
             || actual.mfx.RateControlMethod != MFX_RATECONTROL_CBR)
