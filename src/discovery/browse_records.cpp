@@ -21,12 +21,18 @@ std::wstring dnsKey(std::wstring_view name)
     return result;
 }
 
+bool validDeviceId(std::wstring_view id)
+{
+    return id.size() == 64 && std::ranges::all_of(id, [](wchar_t c) {
+        return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+    });
+}
+
 std::expected<ResolvedDevice, std::string> resolvedDevice(DWORD ip, WORD port, std::wstring_view version,
                                                          std::wstring_view id)
 {
-    if (version != std::to_wstring(protocolVersion) || id.size() != 64 || !std::ranges::all_of(id, [](wchar_t c) {
-        return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
-    })) return std::unexpected("设备公告的协议版本或设备标识无效。");
+    if (version != std::to_wstring(protocolVersion) || !validDeviceId(id))
+        return std::unexpected("设备公告的协议版本或设备标识无效。");
     char ipv4[INET_ADDRSTRLEN]{};
     IN_ADDR address{};
     address.S_un.S_addr = ip;
@@ -41,7 +47,7 @@ class BrowseRecords {
         std::wstring name, host, version, id;
         WORD port{};
         DWORD address{};
-        Time ptrUntil{}, srvUntil{}, txtUntil{}, addressUntil{};
+        Time announced{}, ptrUntil{}, srvUntil{}, txtUntil{}, addressUntil{};
     };
     std::map<std::wstring, Entry> entries;
 
@@ -62,6 +68,7 @@ public:
             else if (entries.contains(key) || entries.size() < 256) {
                 auto& entry = entries[key];
                 entry.name = std::move(name);
+                entry.announced = now;
                 entry.ptrUntil = now + std::chrono::seconds(r->dwTtl);
             }
         }
@@ -110,13 +117,37 @@ public:
         return resolvedDevice(e.address, e.port, e.version, e.id);
     }
 
-    std::vector<NearbyDevice> nearby(std::wstring_view self, Time now) const
+    std::vector<NearbyDevice> nearby(std::wstring_view selfId, Time now) const
     {
-        const auto ownKey = dnsKey(self);
+        const auto ownTag = L"[" + std::wstring(selfId.substr(0, 8)) + L"]";
+        std::map<std::wstring_view, const Entry*> byId, pending;
+        std::set<std::wstring_view> identifiedNames;
+        for (const auto& [key, entry] : entries) {
+            if (entry.ptrUntil <= now) continue;
+            // Windows may suffix the instance on re-registration and deliver PTR before TXT.
+            const auto label = std::wstring_view(key).substr(0, key.find(L'.'));
+            const auto tag = label.rfind(L'[');
+            const auto name = tag != label.npos && label.substr(tag).size() >= 10 && label[tag + 9] == L']'
+                ? label.substr(0, tag + 10) : label;
+            const bool identified = entry.txtUntil > now && validDeviceId(entry.id);
+            if (identified) {
+                identifiedNames.insert(name);
+                if (entry.id == selfId) continue;
+            } else if (name.ends_with(ownTag)) {
+                continue;
+            }
+            auto& selected = identified ? byId[entry.id] : pending[name];
+            if (!selected || selected->announced < entry.announced) selected = &entry;
+        }
+
         std::vector<NearbyDevice> devices;
-        for (const auto& [key, entry] : entries)
-            if (key != ownKey && entry.ptrUntil > now)
-                devices.push_back({entry.name, entry.name.substr(0, entry.name.find(L'.'))});
+        const auto append = [&](const Entry& entry) {
+            devices.push_back({entry.name, entry.name.substr(0, entry.name.find(L'.'))});
+        };
+        for (const auto& [id, entry] : byId) append(*entry);
+        for (const auto& [name, entry] : pending)
+            if (!identifiedNames.contains(name)) append(*entry);
+        std::ranges::sort(devices, {}, &NearbyDevice::displayName);
         return devices;
     }
 };

@@ -167,7 +167,9 @@ struct Context : QObject {
     AuthorizationPolicy authorizationPolicy;
     bool managesBoot = false;
     bool loopback = false;
-    bool startupEnabled() const;
+    bool bootListening() const;
+    void enableBootListener();
+    void disableBootListener();
     bool pairedControl() const;
     bool syncBootDevices(bool provision);
     SessionStatus view;

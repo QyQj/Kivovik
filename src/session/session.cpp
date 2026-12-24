@@ -65,7 +65,7 @@ bool session_detail::Context::persist()
 {
     store.sync();
     if (store.status() != QSettings::NoError) return false;
-    return !startupEnabled() || syncBootDevices(false);
+    return !bootListening() || syncBootDevices(false);
 }
 
 void session_detail::Context::finish(std::wstring message, bool graceful)
@@ -269,30 +269,30 @@ const std::string& Session::deviceId() const { return impl->localId; }
 bool Session::setListening(bool enabled, std::uint16_t port, ListenScope scope)
 {
     if (impl->inStream() || impl->inDesktop()) return false;
-    if (impl->view.listenEnabled == enabled) {
-        // A detached UI can still own an active machine listener.
-        if (!enabled && startupEnabled()) return setStartup(false);
-        return true;
-    }
-    const auto address = scope == ListenScope::loopback ? QHostAddress::LocalHost : QHostAddress::AnyIPv4;
-    if (enabled && port == sessionPort && startupEnabled()) {
-        try {
-            impl->attachPanel();
-        } catch (const std::exception& error) {
-            impl->view.message = QString::fromUtf8(error.what()).toStdWString();
+    // A detached UI can still own an active machine listener.
+    const bool stopService = !enabled && impl->bootListening();
+    if (!stopService && impl->view.listenEnabled == enabled) return true;
+    impl->loopback = scope == ListenScope::loopback;
+    const auto address = impl->loopback ? QHostAddress::LocalHost : QHostAddress::AnyIPv4;
+    try {
+        if (stopService) {
+            impl->disableBootListener();
+        } else if (enabled && port == sessionPort && startupEnabled()) {
+            impl->enableBootListener();
+        } else if (enabled && !impl->listener.listen(address, port)) {
+            impl->view.message = impl->listener.errorString().toStdWString();
             return false;
         }
-    } else if (enabled && !impl->listener.listen(address, port)) {
-        impl->view.message = impl->listener.errorString().toStdWString();
+    } catch (const std::exception& error) {
+        impl->view.message = QString::fromUtf8(error.what()).toStdWString();
         return false;
     }
-    impl->loopback = scope == ListenScope::loopback;
+    if (impl->view.state == SessionState::idle) impl->view.message.clear();
     impl->view.listenEnabled = enabled;
     setAudioSharing(enabled);
     if (!enabled) {
         impl->listener.close();
         if (impl->incoming && impl->transport) impl->endByUser(L"已停止接受本机控制。");
-        if (startupEnabled() && !setStartup(false)) return false;
     }
     return true;
 }

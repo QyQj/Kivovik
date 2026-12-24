@@ -180,7 +180,7 @@ std::vector<NearbyDevice> Discovery::nearby() const
 {
     auto& state = *impl->announcements;
     std::scoped_lock lock(state.mutex);
-    return state.records.nearby(impl->name, Clock::now());
+    return state.records.nearby(impl->id, Clock::now());
 }
 
 bool Discovery::resolve(std::wstring serviceName)
@@ -225,6 +225,8 @@ std::optional<std::expected<ResolvedDevice, std::string>> Discovery::takeResolve
         impl->stopResolve();
         if (!result) return std::unexpected("解析附近设备超时，可尝试手填 IPv4 地址。");
     }
+    if (result && *result && std::ranges::equal((*result)->deviceId, impl->id))
+        return std::unexpected("不能从附近设备连接本机。");
     return result;
 }
 

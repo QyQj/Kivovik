@@ -60,6 +60,13 @@ bool allowedDisplaySession(std::uint32_t session)
 bool registeredUser(void* token) { return ownerToken(token); }
 
 bool bootEnabled() { return flag(L"Enabled"); }
+
+bool startAfterSignIn()
+{
+    // Older installations used Enabled for both the listener and the logon task.
+    return bootOwner() && (flag(L"LogonEnabled") || bootEnabled());
+}
+
 bool localConnectionsOnly() { return flag(L"Loopback"); }
 
 bool bootOwner()

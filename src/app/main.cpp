@@ -22,7 +22,7 @@ int main(int argc, char** argv)
         return DesktopVideo::probeHardware(argc == 3 ? argv[2] : "capture");
 
     if (argc == 2 && std::string_view(argv[1]) == "--after-sign-in"
-        && (!kivovik::sign_in::bootOwner() || !kivovik::sign_in::bootEnabled())) return 0;
+        && !kivovik::sign_in::startAfterSignIn()) return 0;
 
     const auto instance = CreateMutexW(nullptr, FALSE, L"Global\\Kivovik.Application");
     const auto instanceError = GetLastError();

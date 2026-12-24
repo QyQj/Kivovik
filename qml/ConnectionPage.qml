@@ -53,8 +53,8 @@ ScrollView {
                 text: page.bridge.startupPending ? qsTr("正在配置…") : qsTr("开机自启")
                 enabled: !page.bridge.busy && !page.bridge.startupPending
                 checked: page.bridge.startupEnabled
-                Accessible.description: qsTr("开启后，已配对设备可从 Windows 登录界面开始远控。")
-                ToolTip.text: qsTr("自动开启本机被控，允许已配对且未撤销的设备在 Windows 登录前连接。")
+                Accessible.description: ToolTip.text
+                ToolTip.text: qsTr("登录 Windows 后自动启动。只有同时开启“允许本机被控制”，已授权的设备才能在登录前连接。")
                 ToolTip.visible: hovered || visualFocus
                 onToggled: {
                     page.bridge.setStartup(checked)

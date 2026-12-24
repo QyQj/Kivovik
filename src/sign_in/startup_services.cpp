@@ -87,7 +87,8 @@ void allowScreenRequests(SC_HANDLE service, PSID sid)
 void installProfile(PSID sid, const std::wstring& owner, bool local)
 {
     // Machine DPAPI requires a separate protected ACL. Only the dedicated listener may read it.
-    const auto acl = std::format(L"D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;{})", sidString(sid));
+    std::wstring acl = L"D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
+    if (sid) acl += std::format(L"(A;CI;KR;;;{})", sidString(sid));
     PSECURITY_DESCRIPTOR security{};
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &security, nullptr))
         failed("初始化开机权限失败");
@@ -121,17 +122,35 @@ void changeStart(SC_HANDLE service, DWORD mode)
 }
 }
 
-void configure(bool enable, bool loopback)
+void configureLogon(bool enable, bool loopback)
 {
-    const Service manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE), CloseServiceHandle);
-    if (!manager) failed("管理开机程序需要管理员权限");
     const auto owner = currentOwner();
     if (!enable) {
-        if (!sign_in::bootOwner()) return;
+        if (sign_in::bootOwner()) setLogonStart(false, owner, installedDirectory());
+        return;
+    }
+    HKEY profile{};
+    const auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, host::settingsKey, 0, KEY_QUERY_VALUE, &profile);
+    if (status == ERROR_SUCCESS) {
+        RegCloseKey(profile);
+        if (!sign_in::bootOwner()) throw std::runtime_error("本机开机访问由另一 Windows 帐户管理。");
+    } else if (status != ERROR_FILE_NOT_FOUND) {
+        failed("无法查询开机配置", status);
+    }
+    const auto directory = installFiles();
+    installProfile(nullptr, owner, loopback);
+    setLogonStart(true, owner, directory);
+}
+
+void configureHost(bool enable, bool loopback)
+{
+    if (!sign_in::bootOwner()) throw std::runtime_error("本机开机访问由另一 Windows 帐户管理。");
+    const Service manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE), CloseServiceHandle);
+    if (!manager) failed("管理开机程序需要管理员权限");
+    if (!enable) {
         const Service boot(OpenServiceW(manager.get(), host::serviceName, SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS), CloseServiceHandle);
         if (boot) changeStart(boot.get(), SERVICE_DISABLED);
         else if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST) failed("停用开机服务失败");
-        setLogonStart(false, owner, installedDirectory());
         // The listener also exits on Enabled=0. It may already be stopping when SCM receives our request.
         for (unsigned retry = 0; boot; ++retry) {
             SERVICE_STATUS current{};
@@ -147,15 +166,7 @@ void configure(bool enable, bool loopback)
         }
         return;
     }
-    HKEY profile{};
-    const auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, host::settingsKey, 0, KEY_QUERY_VALUE, &profile);
-    if (status == ERROR_SUCCESS) {
-        RegCloseKey(profile);
-        if (!sign_in::bootOwner()) throw std::runtime_error("本机开机访问由另一 Windows 帐户管理。");
-    } else if (status != ERROR_FILE_NOT_FOUND) {
-        failed("无法查询开机配置", status);
-    }
-    const auto directory = installFiles();
+    const auto directory = installedDirectory();
     const auto boot = install(manager.get(), directory, true);
     const auto screen = install(manager.get(), directory, false);
     alignas(DWORD) BYTE sid[SECURITY_MAX_SID_SIZE]{};
@@ -164,9 +175,8 @@ void configure(bool enable, bool loopback)
     SID_NAME_USE use{};
     if (!LookupAccountNameW(nullptr, account, sid, &length, domain, &domainLength, &use))
         failed("读取开机服务帐户失败");
-    installProfile(sid, owner, loopback);
+    installProfile(sid, currentOwner(), loopback);
     allowScreenRequests(screen.get(), sid);
-    setLogonStart(true, owner, directory);
     changeStart(boot.get(), SERVICE_AUTO_START);
 }
 

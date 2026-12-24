@@ -17,7 +17,8 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
     wchar_t host[] = L"Host.local.";
     std::wstring version = L"v=" + std::to_wstring(protocolVersion);
     wchar_t invalidVersion[] = L"v=0";
-    std::wstring id = L"id=" + std::wstring(64, L'a');
+    const std::wstring selfId = L"12345678" + std::wstring(56, L'a');
+    std::wstring id = L"id=" + selfId;
     DNS_RECORDW ptr{}, srv{}, txt{}, a{};
     ptr.wType = DNS_TYPE_PTR;
     ptr.pName = type;
@@ -43,13 +44,49 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
     records.update(&ptr, now);
     if (records.resolve(service, now) || records.nearby(L"other", now).size() != 1)
         throw std::runtime_error("Browse PTR alone must remain visible and require resolution");
+    wchar_t alias[] = L"Host [12345678] (2)._ejyrdp._tcp.local.";
+    wchar_t another[] = L"HOST [12345678]-3._EJYRDP._TCP.LOCAL";
+    for (auto* instance : {alias, another}) {
+        ptr.Data.PTR.pNameHost = instance;
+        records.update(&ptr, now);
+        if (!records.nearby(selfId, now).empty() || records.nearby(L"other", now).size() != 1)
+            throw std::runtime_error("Hide local aliases and collapse repeated PTRs before TXT arrives");
+    }
     a.pNext = &txt;
     txt.pNext = &srv;
     records.update(&a, now);
     const auto device = records.resolve(L"HOST [12345678]._EJYRDP._TCP.LOCAL", now);
     if (!device || !*device || (*device)->endpoint.ipv4 != "127.0.0.1" || (*device)->endpoint.port != 47980
-        || (*device)->deviceId != std::string(64, 'a') || !records.nearby(service, now).empty())
+        || (*device)->deviceId != std::string(selfId.begin(), selfId.end()) || !records.nearby(selfId, now).empty())
         throw std::runtime_error("Use the advertised host, port and identity on click");
+    const auto partial = records.nearby(L"other", now);
+    if (partial.size() != 1 || partial.front().serviceName != L"Host [12345678]._ejyrdp._tcp.local")
+        throw std::runtime_error("Keep the identified service when another alias only has PTR");
+    ptr.dwTtl = 0;
+    for (auto* instance : {alias, another}) {
+        ptr.Data.PTR.pNameHost = instance;
+        records.update(&ptr, now);
+    }
+    ptr.dwTtl = 4500;
+    wchar_t renamed[] = L"Other name [87654321]._ejyrdp._tcp.local";
+    ptr.Data.PTR.pNameHost = renamed;
+    txt.pName = renamed;
+    txt.pNext = nullptr;
+    ptr.pNext = &txt;
+    records.update(&ptr, now + 1s);
+    const auto peers = records.nearby(L"other", now + 1s);
+    if (!records.nearby(selfId, now + 1s).empty() || peers.size() != 1 || peers.front().serviceName != renamed)
+        throw std::runtime_error("Merge aliases by full identity and use the latest announcement");
+    id.back() = L'b';
+    records.update(&txt, now + 2s);
+    if (records.nearby(selfId, now + 2s).size() != 1 || records.nearby(L"other", now + 2s).size() != 2)
+        throw std::runtime_error("Keep different full identities that share a short identifier");
+    id.back() = L'a';
+    ptr.pNext = nullptr;
+    ptr.dwTtl = 0;
+    records.update(&ptr, now + 3s);
+    ptr.Data.PTR.pNameHost = service;
+    txt.pName = service;
     if (records.resolve(service, now + 60s))
         throw std::runtime_error("A long-lived PTR must not extend the IPv4 address lifetime");
     txt.Data.TXT.pStringArray[0] = invalidVersion;

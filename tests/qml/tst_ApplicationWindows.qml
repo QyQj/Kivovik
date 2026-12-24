@@ -37,12 +37,8 @@ Item {
         property bool listening: false
         property bool startupEnabled: false
         property bool startupPending: false
-        function setStartup(value) {
-            if (!refuseListening) {
-                startupEnabled = value
-                if (value) listening = true
-            }
-        }
+        function setStartup(value) { if (!refuseStartup) startupEnabled = value }
+        property bool refuseStartup: false
         property bool refuseListening: false
         function setListening(value) { if (!refuseListening) listening = value }
         property bool audioPlaying: false
@@ -189,6 +185,7 @@ Item {
             bridge.controlling = false
             bridge.capturing = bridge.inputEngaged = false
             bridge.listening = bridge.refuseListening = false
+            bridge.startupEnabled = bridge.startupPending = bridge.refuseStartup = false
             bridge.statusText = ""
             bridge.desktopItem.implicitWidth = bridge.desktopItem.implicitHeight = 0
             bridge.desktopMessage = ""
@@ -242,19 +239,28 @@ Item {
         function test_startupOnConnectionPage() {
             const control = findChild(main, "startupSwitch")
             const listening = findChild(main, "listenSwitch")
-            verify(!!control)
-            bridge.listening = false
-            bridge.refuseListening = true
+            verify(!!control && !!listening)
+            verify(control.Accessible.description.includes("只有同时开启"))
+            bridge.refuseStartup = true
             mouseClick(control)
             tryCompare(control, "checked", false)
-            bridge.refuseListening = false
+            bridge.refuseStartup = false
             mouseClick(control)
             tryCompare(control, "checked", true)
-            tryCompare(listening, "checked", true)
+            compare(listening.checked, false)
             bridge.startupPending = true
             tryCompare(listening, "enabled", false)
             tryCompare(control, "enabled", false)
             bridge.startupPending = false
+            for (let i = 0; i < 3; ++i) {
+                mouseClick(listening)
+                tryCompare(listening, "checked", true)
+                mouseClick(listening)
+                tryCompare(listening, "checked", false)
+                compare(control.checked, true)
+            }
+            mouseClick(listening)
+            tryCompare(listening, "checked", true)
             mouseClick(control)
             tryCompare(control, "checked", false)
             compare(bridge.listening, true)

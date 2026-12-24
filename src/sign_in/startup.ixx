@@ -3,7 +3,8 @@ export module kivovik.startup;
 import std;
 
 export namespace kivovik::startup {
-void configure(bool enable, bool loopback);
+void configureLogon(bool enable, bool loopback);
+void configureHost(bool enable, bool loopback);
 bool startHost();
 std::wstring preferencesDirectory();
 }

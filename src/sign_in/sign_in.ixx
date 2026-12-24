@@ -13,6 +13,7 @@ enum class SessionState { unavailable, unlocked, locked, disconnected, welcome }
 bool bootOwner();
 bool registeredUser(void* token);
 bool bootEnabled();
+bool startAfterSignIn();
 bool localConnectionsOnly();
 std::optional<std::uint32_t> bootTarget();
 bool allowedDisplaySession(std::uint32_t session);

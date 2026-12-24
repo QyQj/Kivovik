@@ -68,7 +68,7 @@ struct DesktopClient::Impl {
     {
         const auto active = current.load();
         if (!active || active->state().closing) {
-            if (!link) throw std::runtime_error("Windows 已锁定。请在被控机开启开机自启。");
+            if (!link) throw std::runtime_error("Windows 已锁定。请在被控机同时开启“开机自启”和“允许本机被控制”。");
             throw std::runtime_error("正在等待 Windows 桌面就绪…");
         }
         if (capture == active && offer) return *offer;

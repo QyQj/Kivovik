@@ -18,12 +18,12 @@ std::vector<TrustedDevice> Session::trustedDevices() const
 {
     std::vector<TrustedDevice> devices;
     auto& store = impl->store;
-    const bool startup = startupEnabled();
+    const bool allowPaired = impl->bootListening();
     store.beginGroup("peers");
     for (const auto& id : store.childGroups()) {
         const auto name = store.value(id + "/name").toString();
         if (!name.isEmpty())
-            devices.push_back({id.toStdString(), name.toStdWString(), store.value(id + "/" + desktopPermission, startup).toBool()});
+            devices.push_back({id.toStdString(), name.toStdWString(), store.value(id + "/" + desktopPermission, allowPaired).toBool()});
     }
     store.endGroup();
     return devices;
@@ -60,19 +60,19 @@ void Session::forget(std::string_view deviceId)
     }
 }
 
-bool session_detail::Context::startupEnabled() const
+bool session_detail::Context::bootListening() const
 {
     return managesBoot && sign_in::bootOwner() && sign_in::bootEnabled();
 }
 
-bool Session::startupEnabled() const { return impl->startupEnabled(); }
+bool Session::startupEnabled() const { return impl->managesBoot && sign_in::startAfterSignIn(); }
 
 bool session_detail::Context::pairedControl() const
 {
     const auto grant = store.value(peerGroup() + desktopPermission);
     if (grant.isValid()) return grant.toBool();
     // Pairing as a controller creates a name without a grant. Explicit revocation above always wins.
-    return store.contains(peerGroup() + "name") && startupEnabled();
+    return store.contains(peerGroup() + "name") && bootListening();
 }
 
 bool session_detail::Context::syncBootDevices(bool provision)
@@ -104,51 +104,77 @@ bool session_detail::Context::syncBootDevices(bool provision)
     return true;
 }
 
+void session_detail::Context::disableBootListener()
+{
+    QSettings boot(bootProfilePath(), QSettings::NativeFormat);
+    boot.setFallbacksEnabled(false);
+    // Preserve the logon task when upgrading a profile that only had Enabled.
+    boot.setValue("LogonEnabled", 1);
+    boot.setValue("Enabled", 0);
+    boot.sync();
+    if (boot.status() != QSettings::NoError || sign_in::bootEnabled())
+        throw std::runtime_error("无法停用开机访问，请检查 Windows 服务权限。");
+    panel.reset();
+    view.listenEnabled = listener.isListening();
+    boot.remove("peers");
+    boot.remove("identity");
+    boot.sync();
+    startup::configureHost(false, loopback);
+    if (boot.status() != QSettings::NoError) throw std::runtime_error("无法清除开机设备身份或配对记录。");
+}
+
+void session_detail::Context::enableBootListener()
+{
+    if (bootListening()) {
+        attachPanel();
+        return;
+    }
+    startup::configureHost(true, loopback);
+    try {
+        if (!syncBootDevices(true)) throw std::runtime_error("无法保存开机设备身份或配对记录。");
+        QSettings boot(bootProfilePath(), QSettings::NativeFormat);
+        boot.setValue("Enabled", 1);
+        boot.sync();
+        if (boot.status() != QSettings::NoError || !bootListening())
+            throw std::runtime_error("无法启用开机访问，请检查 Windows 服务权限。");
+        listener.close();
+        attachPanel();
+    } catch (...) {
+        disableBootListener();
+        throw;
+    }
+}
+
 bool Session::setStartup(bool enabled)
 {
-    if (!impl->managesBoot || (enabled && (!impl->view.listenEnabled || impl->view.state != SessionState::idle)))
-        return false;
+    if (!impl->managesBoot || (enabled && impl->view.state != SessionState::idle)) return false;
+    if (enabled == startupEnabled()) return true;
+    const bool listening = impl->view.listenEnabled;
+    const auto scope = impl->loopback ? ListenScope::loopback : ListenScope::lan;
     try {
-        if (enabled && startupEnabled()) return true;
-        if (enabled) startup::configure(true, impl->loopback);
-        if (!sign_in::bootOwner()) return !enabled;
+        if (!enabled && impl->bootListening()) impl->disableBootListener();
+        startup::configureLogon(enabled, impl->loopback);
         QSettings boot(bootProfilePath(), QSettings::NativeFormat);
-        boot.setFallbacksEnabled(false);
-        boot.setValue("Enabled", 0);
-        boot.sync();
-        if (boot.status() != QSettings::NoError || sign_in::bootEnabled())
-            throw std::runtime_error("无法更新开机访问，请检查 Windows 服务权限。");
-        if (enabled) {
-            if (!impl->syncBootDevices(true)) throw std::runtime_error("无法保存开机设备身份或配对记录。");
-            boot.setValue("Enabled", 1);
-        } else {
-            impl->panel.reset();
-            boot.remove("peers");
-            boot.remove("identity");
-            startup::configure(false, impl->loopback);
-        }
+        boot.setValue("LogonEnabled", enabled ? 1 : 0);
         boot.sync();
         if (boot.status() != QSettings::NoError || startupEnabled() != enabled)
-            throw std::runtime_error("无法保存开机配置。");
-        if (enabled) {
-            impl->listener.close();
+            throw std::runtime_error("无法保存开机自启配置。");
+        if (enabled && listening) {
             try {
-                impl->attachPanel();
+                impl->enableBootListener();
             } catch (...) {
-                boot.setValue("Enabled", 0);
-                boot.remove("peers");
-                boot.remove("identity");
+                startup::configureLogon(false, impl->loopback);
+                boot.setValue("LogonEnabled", 0);
                 boot.sync();
-                startup::configure(false, impl->loopback);
-                impl->view.listenEnabled = false;
-                setListening(true, sessionPort, impl->loopback ? ListenScope::loopback : ListenScope::lan);
+                if (!impl->view.listenEnabled && !setListening(true, sessionPort, scope)) return false;
                 throw;
             }
-        } else if (impl->view.listenEnabled) {
-            impl->view.listenEnabled = false;
-            if (!setListening(true, sessionPort, impl->loopback ? ListenScope::loopback : ListenScope::lan)) return false;
+        } else if (!enabled && listening && !setListening(true, sessionPort, scope)) {
+            return false;
         }
-        impl->view.message = enabled ? L"已开启开机自启，已配对的设备可在 Windows 登录时连接。" : L"已关闭开机自启。";
+        if (!enabled) impl->view.message = L"已关闭开机自启。";
+        else if (listening) impl->view.message = L"已开启开机自启，已授权的设备可在 Windows 登录前连接。";
+        else impl->view.message = L"登录 Windows 后将自动启动，未开启本机被控。";
         return true;
     } catch (const std::exception& error) {
         impl->view.message = QString::fromUtf8(error.what()).toStdWString();

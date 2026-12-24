@@ -131,7 +131,7 @@ public:
         bool validSpeed = false;
         const int speedPercent = preferences.value("input/gameMouseSpeedPercent", 100).toInt(&validSpeed);
         if (validSpeed) input.setGameMouseSpeedPercent(speedPercent);
-        if (startup || preferences.value("host/allowControl").toBool()) setListening(true);
+        if (startup ? sign_in::bootEnabled() : preferences.value("host/allowControl").toBool()) setListening(true);
     }
 
     ~AppBridge() override
@@ -320,53 +320,12 @@ public:
 
     Q_INVOKABLE void setListening(bool enabled)
     {
-        localMessage.clear();
-        bool changed = false;
-        view = session.call([&](Session& current) {
-            changed = current.setListening(enabled, sessionPort, loopback ? ListenScope::loopback : ListenScope::lan);
-            startup = current.startupEnabled();
-        });
-        if (changed) {
-            preferences.setValue("host/allowControl", enabled);
-            syncPreferences();
-            if (enabled && !startup && !loopback && !discovery.publish(sessionPort))
-                discoveryMessage = QStringLiteral("无法发布附近设备公告。仍可用 IPv4 地址连接。");
-            if (!enabled) {
-                discovery.unpublish();
-                discoveryMessage.clear();
-            }
-        }
-        refreshStatus();
-        emit devicesChanged();
+        if (!installing) configureHost(HostSetting::listening, enabled);
     }
 
     Q_INVOKABLE void setStartup(bool enabled)
     {
-        if (installing || busy() || enabled == startup) return;
-        const bool enableControl = enabled && !listening();
-        if (enableControl) {
-            setListening(true);
-            if (!listening()) return;
-        }
-        installing = true;
-        localMessage.clear();
-        refreshStatus();
-        session.post([this, enabled, enableControl](Session& current) {
-            const bool applied = current.setStartup(enabled);
-            const bool active = current.startupEnabled();
-            const auto message = QString::fromStdWString(current.status().message);
-            QMetaObject::invokeMethod(this, [this, applied, active, message, enableControl] {
-                installing = false;
-                startup = active;
-                if (startup) discovery.unpublish();
-                else if (applied && listening() && !loopback && !discovery.publish(sessionPort))
-                    discoveryMessage = QStringLiteral("无法发布附近设备公告。仍可用 IPv4 地址连接。");
-                if (!applied && enableControl) setListening(false);
-                localMessage = message;
-                refreshStatus();
-                refreshDevices();
-            }, Qt::QueuedConnection);
-        });
+        if (!busy() && enabled != startup) configureHost(HostSetting::startup, enabled);
     }
 
     Q_INVOKABLE void connectAddress(QString ipv4)
@@ -619,7 +578,7 @@ private:
     std::optional<std::pair<VideoSettings, VideoPreferenceChange>> pendingPreferences;
     bool applyInitialPreferences = false;
     const bool loopback = sign_in::bootOwner() && sign_in::localConnectionsOnly();
-    bool startup = sign_in::bootOwner() && sign_in::bootEnabled();
+    bool startup = sign_in::startAfterSignIn();
     bool installing = false;
     QSettings preferences = openClientPreferences(QString::fromStdWString(startup::preferencesDirectory()));
     const QString savedAddress = preferences.value("connection/address").toString();
@@ -665,6 +624,45 @@ private:
         view = session.call([settings](Session& current) { current.requestVideoSettings(settings); });
         if (view.videoSettingsPending) pendingPreferences.emplace(before, change);
         refreshStatus();
+    }
+
+    enum class HostSetting { listening, startup };
+
+    void configureHost(HostSetting setting, bool enabled)
+    {
+        installing = true;
+        localMessage.clear();
+        // Withdraw the desktop announcement before the service takes over the same DNS-SD name.
+        if (setting == HostSetting::startup && enabled) discovery.unpublish();
+        refreshStatus();
+        const auto scope = loopback ? ListenScope::loopback : ListenScope::lan;
+        session.post([this, setting, enabled, scope](Session& current) {
+            const bool applied = setting == HostSetting::startup
+                ? current.setStartup(enabled)
+                : current.setListening(enabled, sessionPort, scope);
+            const bool active = current.startupEnabled();
+            const bool accepting = current.status().listenEnabled;
+            const auto message = QString::fromStdWString(current.status().message);
+            QMetaObject::invokeMethod(this, [this, applied, active, accepting, message] {
+                installing = false;
+                startup = active;
+                view.listenEnabled = accepting;
+                localMessage = message;
+                if (applied && preferences.value("host/allowControl").toBool() != accepting) {
+                    preferences.setValue("host/allowControl", accepting);
+                    syncPreferences();
+                }
+                if (!accepting || startup) {
+                    discovery.unpublish();
+                    discoveryMessage.clear();
+                } else if (!loopback && !discovery.publish(sessionPort)) {
+                    discoveryMessage = QStringLiteral("无法发布附近设备公告。仍可用 IPv4 地址连接。");
+                }
+                refreshStatus();
+                refreshDevices();
+                emit devicesChanged();
+            }, Qt::QueuedConnection);
+        });
     }
 
     void syncPreferences()
