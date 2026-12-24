@@ -18,11 +18,23 @@ namespace kivovik::startup {
 namespace {
 QDir programDirectory()
 {
+    wchar_t installed[32768]{};
+    DWORD bytes = sizeof(installed);
+    const auto result = RegGetValueW(HKEY_LOCAL_MACHINE, LR"(SOFTWARE\Kivovik)", L"InstallDirectory",
+                                     RRF_RT_REG_SZ, nullptr, installed, &bytes);
+    if (result == ERROR_SUCCESS) {
+        const QDir directory(QString::fromWCharArray(installed));
+        if (!directory.isAbsolute()) throw std::runtime_error("安装目录无效，请重新安装 Kivovik。");
+        return directory;
+    }
+    if (result != ERROR_FILE_NOT_FOUND && result != ERROR_PATH_NOT_FOUND)
+        throw std::runtime_error("无法读取 Kivovik 安装目录。");
+
     PWSTR path{};
     if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, nullptr, &path)))
         throw std::runtime_error("找不到 Program Files。");
     const auto freePath = qScopeGuard([&] { CoTaskMemFree(path); });
-    return QDir(QDir(QString::fromWCharArray(path)).filePath("Kivovik.Startup"));
+    return QDir(QDir(QString::fromWCharArray(path)).filePath("Kivovik"));
 }
 
 bool protectedDirectory(const std::wstring& path)
@@ -137,7 +149,7 @@ std::wstring installFiles()
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), security, FALSE};
     const bool created = CreateDirectoryW(directory.c_str(), &attributes);
     if (!created && GetLastError() != ERROR_ALREADY_EXISTS)
-        throw std::runtime_error("无法安装到 Program Files，请以管理员身份打开 Kivovik。");
+        throw std::runtime_error("无法创建开机程序目录，请检查安装路径并以管理员身份打开 Kivovik。");
     requireRealDirectory(target.absolutePath());
     if (!created && ((source != target && !sign_in::bootOwner()) || !protectedDirectory(directory)))
         throw std::runtime_error("开机程序目录的归属或写入权限异常，已停止更新。");

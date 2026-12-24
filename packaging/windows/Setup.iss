@@ -5,8 +5,10 @@ AppVersion={#Version}
 AppPublisher=QyQj
 AppPublisherURL=https://github.com/QyQj/Kivovik
 AppUpdatesURL=https://github.com/QyQj/Kivovik/releases
-DefaultDirName={commonpf64}\Kivovik.Startup
-DisableDirPage=yes
+DefaultDirName={code:DefaultDirectory}
+DisableDirPage=no
+AllowNetworkDrive=no
+AllowUNCPath=no
 UsePreviousAppDir=no
 DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\Kivovik.exe
@@ -35,32 +37,58 @@ Name: "zh"; MessagesFile: "compiler:Default.isl,{#Chinese}"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "virtualdisplay"; Description: "安装虚拟屏驱动 MttVDD 26.12.3（可选，已有驱动请勿勾选）"; Flags: unchecked
+Name: "virtualdisplay"; Description: "启用虚拟屏（安装或复用 MttVDD 26.12.3，旧版升级另行确认）"; Flags: unchecked
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
+[Registry]
+Root: HKLM64; Subkey: "Software\Kivovik"; ValueType: string; ValueName: "InstallDirectory"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+
+[InstallDelete]
+Type: files; Name: "{commonprograms}\Kivovik\Kivovik - 检查更新.lnk"
+
 [Files]
+Source: "Upgrade.ps1"; Flags: dontcopy
+Source: "VirtualDisplay.ps1"; Flags: dontcopy
+Source: "{#Stage}-RuntimeFiles.txt"; DestName: "RuntimeFiles.txt"; Flags: dontcopy
 Source: "VirtualDisplay.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Driver}\MttVDD.inf"; DestDir: "{tmp}\MttVDD"; Tasks: virtualdisplay; Flags: deleteafterinstall
-Source: "{#Driver}\MttVDD.cat"; DestDir: "{tmp}\MttVDD"; Tasks: virtualdisplay; Flags: deleteafterinstall
-Source: "{#Driver}\MttVDD.dll"; DestDir: "{tmp}\MttVDD"; Tasks: virtualdisplay; Flags: deleteafterinstall
+Source: "{#Driver}\MttVDD.inf"; DestDir: "{tmp}\MttVDD"; Flags: deleteafterinstall
+Source: "{#Driver}\MttVDD.cat"; DestDir: "{tmp}\MttVDD"; Flags: deleteafterinstall
+Source: "{#Driver}\MttVDD.dll"; DestDir: "{tmp}\MttVDD"; Flags: deleteafterinstall
 Source: "{#Driver}\LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "MttVDD.txt"; Flags: ignoreversion
 Source: "Maintenance.ps1"; Flags: dontcopy
 Source: "Maintenance.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "Update.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{commonprograms}\Kivovik\Kivovik"; Filename: "{app}\Kivovik.exe"
-Name: "{commonprograms}\Kivovik\Kivovik - 检查更新"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\Update.ps1"""; IconFilename: "{app}\Kivovik.exe"; WorkingDir: "{app}"
 Name: "{commondesktop}\Kivovik"; Filename: "{app}\Kivovik.exe"; Tasks: desktopicon
 
 [UninstallDelete]
+Type: dirifempty; Name: "{commonprograms}\Kivovik"
 Type: dirifempty; Name: "{app}"
 
 [Code]
 var
   RestartForCleanup: Boolean;
   HostRunning: Boolean;
+  LegacyInstall, DisplayConfigured, UpgradeDriver, KeepDriver: Boolean;
+  EnableDisplay, ExternalConfig, UsePrivatePath, DisplayUnavailable: Boolean;
+  PreviousDirectory, OldDriver, BackupDirectory: String;
+
+function InitializeSetup: Boolean;
+begin
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
+    'InstallLocation', PreviousDirectory) then
+    PreviousDirectory := RemoveBackslashUnlessRoot(PreviousDirectory);
+  Result := True;
+end;
+
+function DefaultDirectory(Param: String): String;
+begin
+  Result := ExpandConstant('{commonpf64}\Kivovik');
+  if (PreviousDirectory <> '') and (CompareText(PreviousDirectory, Result + '.Startup') <> 0) then
+    Result := PreviousDirectory;
+end;
 
 function Maintenance(Script, Action: String): Boolean;
 var
@@ -69,8 +97,16 @@ var
   I: Integer;
   Params: String;
 begin
-  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" ' + Action;
-  if Action = 'Driver' then Params := Params + ' "' + ExpandConstant('{tmp}\MttVDD') + '"';
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' + Script + '" ' + Action;
+  Params := Params + ' -InstallDir "' + ExpandConstant('{app}') + '"';
+  if PreviousDirectory <> '' then Params := Params + ' -Previous "' + PreviousDirectory + '"';
+  if (Action = 'Prepare') or (Action = 'Migrate') then Params := Params + ' -PackageVersion "{#Version}"';
+  if KeepDriver then Params := Params + ' -KeepDriver';
+  if Action = 'Driver' then begin
+    Params := Params + ' -Source "' + ExpandConstant('{tmp}\MttVDD') + '"';
+    if UpgradeDriver then Params := Params + ' -UpgradeDriver';
+    if UsePrivatePath then Params := Params + ' -UsePrivatePath';
+  end;
   Result := ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     Params,
     ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, Output);
@@ -80,32 +116,76 @@ begin
     Result := Result and (Code = 0);
   for I := 0 to GetArrayLength(Output.StdOut) - 1 do begin
     Log(Output.StdOut[I]);
+    if Copy(Output.StdOut[I], 1, 12) = 'OlderDriver=' then OldDriver := Copy(Output.StdOut[I], 13, MaxInt);
+    if Copy(Output.StdOut[I], 1, 7) = 'Backup=' then BackupDirectory := Copy(Output.StdOut[I], 8, MaxInt);
+    if Output.StdOut[I] = 'DisplayConfigured' then DisplayConfigured := True;
+    if Output.StdOut[I] = 'ExternalConfig' then ExternalConfig := True;
+    if Pos('DisplayUnavailable=', Output.StdOut[I]) = 1 then DisplayUnavailable := True;
+    if Output.StdOut[I] = 'LegacyInstall' then LegacyInstall := True;
     if Output.StdOut[I] = 'HostRunning' then HostRunning := True;
     if Output.StdOut[I] = 'DisplayShared' then
       SuppressibleMsgBox('已保留其他设备正在使用或已变更的虚拟屏驱动和配置。', mbInformation, MB_OK, IDOK);
   end;
   for I := 0 to GetArrayLength(Output.StdErr) - 1 do Log(Output.StdErr[I]);
-  if not Result and (GetArrayLength(Output.StdErr) > 0) then
-    SuppressibleMsgBox(Output.StdErr[0], mbError, MB_OK, IDOK);
+  if not Result and (GetArrayLength(Output.StdErr) > 0) then begin
+    if Action = 'Driver' then
+      SuppressibleMsgBox('主程序已安装，虚拟屏设置未完成。' + #13#10 + Output.StdErr[0], mbError, MB_OK, IDOK)
+    else
+      SuppressibleMsgBox(Output.StdErr[0], mbError, MB_OK, IDOK);
+  end else if not Result and (Action = 'Driver') then
+    SuppressibleMsgBox('主程序已安装，无法运行虚拟屏安装脚本。', mbError, MB_OK, IDOK);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   OldVersion, NewVersion: Int64;
 begin
-  if CompareText(ExpandConstant('{app}'), ExpandConstant('{commonpf64}\Kivovik.Startup')) <> 0 then
-  begin
-    Result := 'Kivovik requires its protected Program Files directory.';
-    Exit;
-  end;
+  OldDriver := '';
+  DisplayConfigured := False;
+  UpgradeDriver := False;
+  UsePrivatePath := False;
+  ExternalConfig := False;
+  DisplayUnavailable := False;
+  EnableDisplay := False;
+  LegacyInstall := False;
   if GetPackedVersion(ExpandConstant('{app}\Kivovik.exe'), OldVersion) and
     StrToVersion('{#Version}.0', NewVersion) and (ComparePackedVersion(OldVersion, NewVersion) > 0) then
   begin
     Result := 'A newer version of Kivovik is already installed.';
     Exit;
   end;
+  ExtractTemporaryFile('VirtualDisplay.ps1');
+  ExtractTemporaryFile('Upgrade.ps1');
+  ExtractTemporaryFile('RuntimeFiles.txt');
   ExtractTemporaryFile('Maintenance.ps1');
-  if not Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Prepare') then Result := '请退出 Kivovik 并检查服务及目录权限后重试。';
+  if not Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Prepare') then begin
+    Result := '请退出 Kivovik 并检查服务及目录权限后重试。';
+    Exit;
+  end;
+  if DisplayUnavailable then begin
+    SuppressibleMsgBox('无法检查已安装的 MttVDD 版本。本次仅安装主程序，保留现有驱动和配置。', mbInformation, MB_OK, IDOK);
+    Exit;
+  end;
+  EnableDisplay := DisplayConfigured or WizardIsTaskSelected('virtualdisplay');
+  if OldDriver <> '' then begin
+    if WizardSilent then
+      UpgradeDriver := ExpandConstant('{param:UPGRADEVDD|0}') = '1'
+    else
+      UpgradeDriver := MsgBox('检测到 MttVDD ' + OldDriver + '，是否升级到 26.12.3.103？' + #13#10#13#10 +
+        '先将旧驱动和配置备份至 ' + ExpandConstant('{commonappdata}\Kivovik\Backups') +
+        '，再添加新版驱动。原驱动包保留。' + #13#10 +
+        'MttVDD 的全机配置路径将指向 Kivovik 独立目录。选择“否”不更改驱动和配置。',
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    EnableDisplay := UpgradeDriver;
+  end else if EnableDisplay and ExternalConfig then begin
+    if WizardSilent then
+      UsePrivatePath := ExpandConstant('{param:PRIVATEVDD|0}') = '1'
+    else
+      UsePrivatePath := MsgBox('MttVDD 已指定其他配置目录。是否切换到 Kivovik 的独立目录？' + #13#10 +
+        '原文件保留，卸载时恢复原路径。此设置影响全机，请勿与依赖原配置的软件同时使用。' + #13#10 +
+        '选择“否”将跳过虚拟屏设置。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    EnableDisplay := UsePrivatePath;
+  end;
 end;
 
 procedure ResumeHost;
@@ -120,10 +200,12 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
+    if LegacyInstall and not Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Migrate') then
+      RaiseException('旧版安装迁移未完成，请检查服务与程序目录后重新运行安装包。');
+    if EnableDisplay then Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Driver');
     ResumeHost;
-    if WizardIsTaskSelected('virtualdisplay') then
-      if not Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Driver') then
-        SuppressibleMsgBox('主程序已安装，虚拟屏驱动未安装。请检查现有配置和 Windows 发布者信任。', mbError, MB_OK, IDOK);
+    if (BackupDirectory <> '') and not WizardSilent then
+      MsgBox('旧驱动和配置已备份到 ' + BackupDirectory + '。卸载时将保留备份。', mbInformation, MB_OK);
   end;
 end;
 
@@ -140,9 +222,16 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Action: String;
+  Added: Cardinal;
 begin
   if CurUninstallStep = usUninstall then begin
     Action := 'Remove';
+    KeepDriver := ExpandConstant('{param:KEEPVDD|0}') = '1';
+    if not UninstallSilent and RegKeyExists(HKLM64, 'SOFTWARE\Kivovik.Setup') and
+       (not RegQueryDWordValue(HKLM64, 'SOFTWARE\Kivovik.Setup', 'Added', Added) or (Added <> 0)) then
+      KeepDriver := MsgBox('是否同时卸载由 Kivovik 添加的 MttVDD 虚拟屏驱动？' + #13#10 +
+        '选“否”保留驱动。原有驱动、其他设备使用的驱动和升级备份都会保留。',
+        mbConfirmation, MB_YESNO) = IDNO;
     if not UninstallSilent then
       if MsgBox('同时删除当前账户的配对身份（含便携版及旧版 EjyRDP 共用的配对）、安装目录下的设置、日志和本机缓存吗？' + #13#10 +
         '选“否”保留这些数据。开机访问授权始终移除。', mbConfirmation, MB_YESNO) = IDNO then

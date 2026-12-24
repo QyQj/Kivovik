@@ -8,13 +8,13 @@
 
 ## 安装、更新与卸载
 
-从 [GitHub Releases](https://github.com/QyQj/Kivovik/releases/latest) 下载 `Kivovik-版本号-windows-x64-setup.exe`。安装时需要管理员权限。安装目录固定为 `%ProgramFiles%\Kivovik.Startup`，主程序与开机服务使用同一套文件。安装器不会主动开启远程访问和开机自启。
+从 [GitHub Releases](https://github.com/QyQj/Kivovik/releases/latest) 下载 `Kivovik-版本号-windows-x64-setup.exe`。安装时需要管理员权限。默认安装到 `%ProgramFiles%\Kivovik`，可在向导中选择本地固定磁盘上的独立目录。升级默认使用原目录，也可以重新选择位置。请勿选择磁盘根目录、网络盘、目录链接、旧目录的子目录或普通用户可替换的服务目录。主程序与开机服务使用同一套文件。安装器不会主动开启远程访问和开机自启。
 
-- **虚拟屏**　首次使用可勾选安装 MttVDD 26.12.3。Windows 必须信任驱动发布者，安装器不会导入证书。已有驱动、设备或配置时会保留原状，请按[虚拟屏说明](#虚拟屏与隐私模式)核对。驱动安装失败不影响普通串流。
-- **更新**　从开始菜单打开「Kivovik → Kivovik - 检查更新」。确认后会从本仓库最新正式版下载 x64 安装包，检查大小、产品名和版本，再请求管理员权限。也可手动下载覆盖安装。先断开远控并从托盘退出程序。安装期间服务会暂停，升级保留配对与自启设置。
+- **虚拟屏**　首次使用可勾选安装或复用 MttVDD 26.12.3。Windows 必须信任驱动发布者，安装器不会导入证书。检测到旧版会单独询问，拒绝升级不会更改现有驱动或配置。检测到其他设备使用驱动时跳过变更。驱动安装失败不影响普通串流。
+- **更新**　右键单击托盘图标，选择「检查更新」。主程序只查询 GitHub 最新正式版版本号。发现新版后，确认即可在默认浏览器打开官方发布页，自行下载并运行 x64 安装包。先断开远控并从托盘退出程序。安装期间服务会暂停，升级保留配对与自启设置。从 0.6.0 升级时会迁移旧的 `Kivovik.Startup` 目录中的设置和日志，更新服务与登录任务路径，移除旧版更新快捷方式和脚本。
 - **卸载**　在 Windows「设置 → 应用 → 已安装的应用」中卸载。程序会检查服务和任务的启动路径，移除登录任务、两项服务、机器配对副本、程序和快捷方式。若 Windows 仍占用专用服务账户配置，请按提示重启。一次性任务会在下次开机时清理该配置并移除自身。
 - **清除数据**　默认删除执行卸载的账户下的 `%APPDATA%\Kivovik\default.ini` 和旧版 `%APPDATA%\EjyRDP\default.ini`、编码与渲染缓存、安装目录中的 `Kivovik.ini` 和串流日志。便携版共用这些配对，清除后需要重新配对。卸载时选「否」可保留，静默卸载默认清除。其他账户的文件、外部便携目录及用户传输的文件不在清理范围内。
-- **驱动归属**　仅移除安装器新增且仍匹配的驱动包和专用设置。发现其他设备使用、配置路径改变或驱动已更换，会保留共用资源。
+- **驱动归属**　卸载时可单独选择是否移除安装器新增的驱动包。选择保留驱动仍会清理 Kivovik 专用配置并恢复原配置路径。不会移除安装前已有的驱动包。发现其他设备使用、配置路径改变或驱动已更换，会保留共用资源。
 
 ## Features
 
@@ -88,7 +88,7 @@ AMD AMF 的 H.264、HEVC 和 AV1 在目标码率变化时直接更新编码器�
 4. 登录画面始终加密，光标随画面传输。文件、剪贴板和系统声音仅在普通桌面可用。锁屏会取消传输中的文件，解锁后可重新发起。登录前后均可在「控制中心 → 虚拟屏与隐私」请求切屏。开机时新建虚拟屏需要可用的本地控制台。Windows 拒绝切换时会显示原因并保留原画面。
 5. 即使退出托盘程序或注销 Windows，已启用的远程连接服务也会继续监听。断开微软远程桌面后，可以连接本地控制台的登录界面或开启自启的用户桌面。若 Windows 仅保留了已断开的 RDP 会话，程序会提示正在等待桌面就绪并保留连接。它不会强制迁移 RDP 会话或打开其他用户的桌面。
 
-**安装与停用**　开关会将程序和运行库安装到 `%ProgramFiles%\Kivovik.Startup`。每台电脑由一个 Windows 帐户管理，机器级 DPAPI 和受限注册表权限保护开机用的设备身份。登录任务 `Kivovik - Desktop` 仅启动界面，沿用原程序目录中可用的 `Kivovik.ini`。
+**安装与停用**　安装版直接使用所选目录中的程序和运行库。未安装时，便携版开启自启会将运行文件复制到 `%ProgramFiles%\Kivovik`。每台电脑由一个 Windows 帐户管理，机器级 DPAPI 和受限注册表权限保护开机用的设备身份。登录任务 `Kivovik - Desktop` 仅启动界面，沿用原程序目录中可用的 `Kivovik.ini`。
 
 | 进程 | 启动时间与职责 |
 | --- | --- |
@@ -103,26 +103,16 @@ AMD AMF 的 H.264、HEVC 和 AV1 在目标码率变化时直接更新编码器�
 
 ### 虚拟屏与隐私模式
 
-使用 [Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3) 的 x64 驱动文件。它使用全机共享的配置位置。如果本机已有 MttVDD 配置或设备，请保留原配置，不要直接覆盖。首次安装时在包含 `MttVDD.inf` 和同包驱动文件的目录打开管理员 PowerShell。只将驱动加入驱动程序存储，设备由 Kivovik 在会话中创建。
+安装时勾选虚拟屏可安装或复用 [Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3)。Kivovik 创建临时显示设备，交由 Windows 选择匹配的驱动包。
 
-```powershell
-$ErrorActionPreference = 'Stop'
-$key = 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver'
-$dir = Join-Path $env:ProgramFiles 'Kivovik\VirtualDisplay'
-if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $dir)) {
-    throw '已存在虚拟屏配置，请先核对。'
-}
-pnputil.exe /add-driver .\MttVDD.inf
-if ($LASTEXITCODE -ne 0) { throw '驱动未加入 Windows 驱动程序存储，请检查驱动签名和发布者。' }
-New-Item -ItemType Directory -Path $dir | Out-Null
-New-Item -Path $key -Force | Out-Null
-New-ItemProperty -LiteralPath $key -Name VDDPATH -Value $dir -PropertyType String
-```
+- **独立配置**　Kivovik 只写 `%ProgramData%\Kivovik\VirtualDisplay\vdd_settings.xml`。MttVDD [从全机共享的 `VDDPATH` 读取目录](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/26.12.3/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp#L2481-L2511)，同一时间只能指定一个位置。已有其他配置路径、无需升级驱动时，勾选虚拟屏后仍须确认切换，原文件不变。请勿与依赖不同配置的虚拟屏软件同时使用。旧版安装器管理的配置会迁移到新目录。
+- **升级备份**　同意升级后，安装器先将旧版驱动包、版本清单、原路径、已有的驱动注册表设置及原目录下的 XML 备份到 `%ProgramData%\Kivovik\Backups\MttVDD-日期时间`。未指定原路径时检查 `C:\VirtualDisplayDriver`。备份失败不安装新版。带 `.partial` 后缀的目录为未完成的备份。旧包留在驱动程序存储中，原 XML 不覆盖，备份在卸载后保留。
+- **静默安装**　用 `/DIR="D:\Apps\Kivovik"` 指定位置，`/TASKS=virtualdisplay` 选择虚拟屏。静默安装默认不升级旧驱动，显式传入 `/UPGRADEVDD=1` 才会升级。已有外部配置且无需升级时，需同时传入 `/TASKS=virtualdisplay /PRIVATEVDD=1` 才会切换配置目录。静默卸载默认移除符合条件的自有驱动，`/KEEPVDD=1` 保留驱动。
 
 - 确认 Windows 信任该驱动的发布者，保留驱动签名检查。重新连接后，在「控制中心 → 虚拟屏与隐私」输入宽高和刷新率，选择 SDR 8 位、SDR 10 位或 HDR 10 位。HDR 需要支持该功能的 Windows、显卡和驱动。**这些选项控制 Windows 输出，网络视频仍为 SDR 8 位。**
 - 宽高均为 48–8192，像素总数不超过 8192 × 4320。奇数尺寸要求当前格式支持软件编码，保留 Windows 输出尺寸，串流画面向下取偶数。可输入 1–1000 Hz，最多三位小数。显示刷新率与串流 FPS 上限独立。Windows 和驱动决定可用组合。例如，MttVDD 26.12.3.103 的[像素时钟计算](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/26.12.3/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp#L4190-L4208)在 3840 × 2160 的 59.94 和 119.88 Hz 模式下会溢出，程序会在切屏前拒绝请求。可改用 60 Hz。驱动创建显示器成功后，仍需 Windows 接受实际显示模式和色彩设置。
 - 虚拟屏会成为主屏。勾选「隐私模式」后，程序先确认虚拟屏可用，再停用其他显示输出。**请等到显示已启用隐私模式再处理敏感内容**。其他显示器失去桌面信号，电源状态由硬件决定。进入用户桌面时沿用当前会话已经确认的虚拟屏。选择「恢复原屏幕」或断开时尝试恢复原布局，桌面可能重新可见。重新连接需重新启用隐私模式。程序检测到隐私输出失效时会断开会话。
-- 若要停用，先恢复原屏幕并断开，移除仅由上述步骤创建的 `VDDPATH` 值和 `VirtualDisplay\vdd_settings.xml`。如需删除驱动，请在 Windows 驱动程序存储中核对安装时的发布名称，确保其他软件未使用该驱动。
+- **停用与恢复**　先选择「恢复原屏幕」并断开连接。卸载时选择删除 Kivovik 新增的驱动包，可继续使用系统中保留的原驱动。若有其他设备使用，安装器会保留共用的驱动和配置。需要恢复旧版文件时，请先核对备份中的 `drivers.csv` 和 `original-path.txt`，避免覆盖其他程序后来修改的配置。
 
 ## 首次连接
 

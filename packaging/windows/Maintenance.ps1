@@ -1,8 +1,20 @@
 ﻿#Requires -RunAsAdministrator
-param([Parameter(Mandatory)][ValidateSet('Prepare','Resume','Remove','Keep','Driver')][string]$Action, [string]$Source)
+param(
+    [Parameter(Mandatory)][ValidateSet('Prepare','Resume','Remove','Keep','Driver','Migrate')][string]$Action,
+    [Parameter(Mandatory)][string]$InstallDir,
+    [string]$Previous,
+    [string]$Source,
+    [version]$PackageVersion,
+    [switch]$UpgradeDriver,
+    [switch]$UsePrivatePath,
+    [switch]$KeepDriver
+)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$homeDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Kivovik.Startup'
+$homeDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+$legacyDir = if ($Previous) { [IO.Path]::GetFullPath($Previous).TrimEnd('\') } else { "$env:ProgramFiles\Kivovik.Startup" }
+$upgrade = $Action -in 'Prepare','Migrate','Resume' -and $legacyDir -ne $homeDir -and
+    (Test-Path -LiteralPath "$legacyDir\Kivovik.exe")
 $bootKey = 'HKLM:\SOFTWARE\KivovikService'
 function Assert-Directory([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force
@@ -10,23 +22,72 @@ function Assert-Directory([string]$Path) {
         throw "Unsafe directory: $Path"
     }
 }
-function Initialize-InstallDirectory {
-    if (!(Test-Path -LiteralPath $homeDir)) {
+function Assert-InstallPath {
+    if ($homeDir -notmatch '^[a-z]:\\.+' -or $homeDir -match '[\[\]"]' -or
+        [IO.DriveInfo]::new($homeDir.Substring(0,3)).DriveType -ne 'Fixed') {
+        throw '请选择本地固定磁盘上的独立安装目录。'
+    }
+    $data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Kivovik'
+    foreach ($other in @($data) + @(if ($upgrade) { $legacyDir })) {
+        if ($homeDir -eq $other -or $homeDir.StartsWith("$other\",'OrdinalIgnoreCase') -or
+            $other.StartsWith("$homeDir\",'OrdinalIgnoreCase')) { throw '安装目录不能与数据目录或旧版目录重叠。' }
+    }
+    $trusted = 'S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    for ($parent = [IO.Directory]::GetParent($homeDir); $parent; $parent = $parent.Parent) {
+        if (!$parent.Exists) { continue }
+        Assert-Directory $parent.FullName
+        $acl = Get-Acl -LiteralPath $parent.FullName
+        if ($parent.Parent -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+            throw "请选择由管理员管理的上级目录。$parent"
+        }
+        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -ne 'Allow' -or ($rule.PropagationFlags -band 2)) { continue }
+            if ($rule.IdentityReference.Value -in $trusted) { continue }
+            # A writable parent must not allow another user to replace the service directory.
+            $mask = if ($parent.Parent) { 0xD0040 } else { 0x40 }
+            if ([int]$rule.FileSystemRights -band $mask) { throw "上级目录允许非管理员替换服务目录，请选择其他位置。$parent" }
+        }
+    }
+    if (!(Test-Path -LiteralPath $homeDir)) { return }
+    Assert-Directory $homeDir
+    if (Test-Path -LiteralPath "$homeDir\Kivovik.exe" -PathType Leaf) {
+        if ((Get-Item -LiteralPath "$homeDir\Kivovik.exe").VersionInfo.ProductName -eq 'Kivovik') { return }
+    }
+    $unexpected = Get-ChildItem -LiteralPath $homeDir -Force |
+        Where-Object Name -NotIn 'VirtualDisplay','Kivovik.ini','logs' | Select-Object -First 1
+    if ($unexpected) { throw '所选目录包含其他文件，请选择空目录或原 Kivovik 安装目录。' }
+}
+function Initialize-InstallDirectory([string]$Path) {
+    if (Test-Path -LiteralPath $Path) {
+        Assert-Directory $Path
+        if ($Path -eq $homeDir -and $Action -eq 'Prepare' -and
+            !(Get-ChildItem -LiteralPath $Path -Force | Where-Object Name -ne 'VirtualDisplay')) {
+            # 0.6.0 used this parent only for its virtual display configuration.
+            if (Test-Path "$Path\VirtualDisplay") { Assert-Directory "$Path\VirtualDisplay" }
+            $acl = Get-Acl -LiteralPath $Path
+            if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-18','S-1-5-32-544') {
+                throw "Unexpected owner: $Path"
+            }
+            $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;SU)',
+                [Security.AccessControl.AccessControlSections]::Access)
+            Set-Acl -LiteralPath $Path -AclObject $acl
+        }
+    } else {
         $acl = New-Object Security.AccessControl.DirectorySecurity
         $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;SU)')
-        [void][IO.Directory]::CreateDirectory($homeDir, $acl)
+        [void][IO.Directory]::CreateDirectory($Path, $acl)
     }
-    Assert-Directory $homeDir
+    Assert-Directory $Path
     if (![Environment]::Is64BitProcess) { throw 'Use 64-bit Windows PowerShell.' }
-    $acl = Get-Acl -LiteralPath $homeDir
+    $acl = Get-Acl -LiteralPath $Path
     $owners = 'S-1-5-18','S-1-5-32-544'
     if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $owners) {
-        throw "Unexpected owner or inherited permissions: $homeDir"
+        throw "Unexpected owner or inherited permissions: $Path"
     }
     foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
         if ($rule.AccessControlType -ne 'Allow' -or
             ($rule.IdentityReference.Value -notin $owners -and ([int]$rule.FileSystemRights -band (-bnot 0x1200a9)))) {
-            throw "Unexpected write permission: $homeDir"
+            throw "Unexpected write permission: $Path"
         }
     }
 }
@@ -35,7 +96,9 @@ function Get-ManagedServices {
         $service = Get-CimInstance Win32_Service -Filter "Name='$name'"
         if (!$service) { continue }
         $account = if ($name -eq 'KivovikService') { 'NT SERVICE\KivovikService' } else { 'LocalSystem' }
-        if ($service.StartName -ne $account -or $service.PathName -ne ('"{0}\{1}.exe"' -f $homeDir,$name)) {
+        $paths = @('"{0}\{1}.exe"' -f $homeDir,$name)
+        if ($upgrade) { $paths += '"{0}\{1}.exe"' -f $legacyDir,$name }
+        if ($service.StartName -ne $account -or $service.PathName -notin $paths) {
             throw "Service belongs to a different installation: $name"
         }
         $service
@@ -48,7 +111,9 @@ function Get-LogonFolder {
     foreach ($task in $folder.GetTasks(1)) {
         if ($task.Name -ne 'Kivovik - Desktop') { continue }
         $actions = $task.Definition.Actions
-        if ($actions.Count -ne 1 -or $actions.Item(1).Path -ne "$homeDir\Kivovik.exe" -or
+        $paths = @("$homeDir\Kivovik.exe")
+        if ($upgrade) { $paths += "$legacyDir\Kivovik.exe" }
+        if ($actions.Count -ne 1 -or $actions.Item(1).Path -notin $paths -or
             $actions.Item(1).Arguments -ne '--after-sign-in') {
             throw 'Unexpected Kivovik - Desktop task.'
         }
@@ -168,10 +233,16 @@ function Remove-Host($Services,$Folder) {
     }
 }
 try {
-    Initialize-InstallDirectory
+    if ($Action -eq 'Prepare') { Assert-InstallPath }
+    if ($upgrade) { Initialize-InstallDirectory $legacyDir }
+    if ($Action -ne 'Prepare') { Initialize-InstallDirectory $homeDir }
     if ($Action -eq 'Driver') {
         . "$PSScriptRoot\VirtualDisplay.ps1"
-        Install-DisplayDriver $Source
+        $existingRoot = Test-Path -LiteralPath $displayRoot
+        try { Install-DisplayDriver $Source -Upgrade:$UpgradeDriver -SwitchPath:$UsePrivatePath }
+        finally {
+            if (!$existingRoot -and (Test-Path -LiteralPath $displayRoot)) { Remove-EmptyDirectory $displayRoot }
+        }
         exit 0
     }
     $services = @(Get-ManagedServices)
@@ -182,13 +253,30 @@ try {
         exit 0
     }
     $folder = Get-LogonFolder
+    if ($upgrade -and $Action -ne 'Resume') {
+        . "$PSScriptRoot\Upgrade.ps1"
+        if ($Action -eq 'Prepare') {
+            Test-LegacyLayout
+            Write-Output 'LegacyInstall'
+        } else {
+            Move-LegacyInstall $services $folder
+            exit 0
+        }
+    }
+    if ($Action -eq 'Migrate') { throw '旧版程序目录在安装过程中已更改。' }
+    if ($Action -eq 'Prepare') {
+        . "$PSScriptRoot\VirtualDisplay.ps1"
+        try { Write-DisplayStatus }
+        catch { Write-Output "DisplayUnavailable=$($_.Exception.Message)" }
+        Initialize-InstallDirectory $homeDir
+    }
     if ($Action -eq 'Prepare' -and ($services | Where-Object {
         $_.Name -eq 'KivovikService' -and $_.State -eq 'Running'
     })) { Write-Output 'HostRunning' }
     Stop-HostProcesses $services
     if ($Action -in 'Remove','Keep') {
         . "$PSScriptRoot\VirtualDisplay.ps1"
-        Remove-DisplayDriver
+        Remove-DisplayDriver -KeepPackage:$KeepDriver
         Remove-Host $services $folder
         if ($Action -eq 'Remove') { Remove-ClientData }
         $local = "$env:SystemRoot\ServiceProfiles\KivovikService\AppData\Local"

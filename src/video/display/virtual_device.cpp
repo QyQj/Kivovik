@@ -22,7 +22,7 @@ constexpr auto settingsKey = L"SOFTWARE\\MikeTheTech\\VirtualDisplayDriver";
 std::wstring privateDriverDirectory()
 {
     PWSTR path = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &path))) return {};
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &path))) return {};
     const auto release = qScopeGuard([&] { CoTaskMemFree(path); });
     return std::wstring(path) + L"\\Kivovik\\VirtualDisplay";
 }

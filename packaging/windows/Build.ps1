@@ -50,6 +50,9 @@ foreach ($file in 'qml\QtQuick\Controls\FluentWinUI3\qmldir','tls\qschannelbacke
 }
 $Driver = (Resolve-Path $Driver).Path
 if (!(Select-String -Path "$Driver\MttVDD.inf" -SimpleMatch '26.12.3.103')) { throw 'Use MttVDD 26.12.3 x64.' }
+Get-ChildItem -LiteralPath $stage -File -Recurse |
+    ForEach-Object { $_.FullName.Substring($stage.Length + 1) } |
+    Set-Content -LiteralPath "$stage-RuntimeFiles.txt" -Encoding UTF8
 $argsForCompiler = @("/DDriver=$Driver","/DStage=$stage","/DVersion=$version","/DOutput=$Output")
 if ($Chinese) { $argsForCompiler += "/DChinese=$((Resolve-Path $Chinese).Path)" }
 & $ISCC @argsForCompiler "$PSScriptRoot\Setup.iss"

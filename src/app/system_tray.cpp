@@ -1,6 +1,12 @@
 #include <windows.h>
 #include <shellapi.h>
+#include <QDesktopServices>
 #include <QGuiApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QVersionNumber>
 #include <QIcon>
 #include <QImage>
 #include <QPainter>
@@ -126,12 +132,54 @@ private:
         if (std::exchange(registered, ok) != ok) emit availableChanged();
     }
 
+    QNetworkAccessManager* updates = nullptr;
+    bool checking = false;
+
+    void checkForUpdate()
+    {
+        if (checking) return;
+        if (!updates) updates = new QNetworkAccessManager(this);
+        QNetworkRequest request(QUrl(QStringLiteral("https://api.github.com/repos/QyQj/Kivovik/releases/latest")));
+        request.setRawHeader("User-Agent", "Kivovik/" + QCoreApplication::applicationVersion().toUtf8());
+        request.setTransferTimeout(15000);
+        checking = true;
+        auto* reply = updates->get(request);
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            reply->deleteLater();
+            checking = false;
+            if (quitting) return;
+            const auto release = QJsonDocument::fromJson(reply->readAll()).object();
+            const auto tag = release.value("tag_name").toString();
+            const auto latest = QVersionNumber::fromString(tag.mid(1));
+            const auto current = QCoreApplication::applicationVersion();
+            QString message;
+            if (reply->error() != QNetworkReply::NoError || release.value("draft").toBool(true)
+                || release.value("prerelease").toBool(true) || latest.segmentCount() != 3
+                || tag != QStringLiteral("v") + latest.toString()) {
+                message = QStringLiteral("无法获取最新版本。是否在浏览器中打开 GitHub 发布页？");
+            } else if (latest <= QVersionNumber::fromString(current)) {
+                const auto status = QStringLiteral("当前版本 %1 已是最新版本。").arg(current);
+                MessageBoxW(icon.hWnd, status.toStdWString().c_str(), L"Kivovik · 检查更新", MB_OK | MB_ICONINFORMATION);
+                return;
+            } else {
+                message = QStringLiteral("当前版本 %1，发现新版本 %2。是否在浏览器中打开 GitHub 发布页下载？"
+                                         "\n\n安装前请先断开连接并从托盘退出 Kivovik。").arg(current, tag);
+            }
+            if (MessageBoxW(icon.hWnd, message.toStdWString().c_str(), L"Kivovik · 检查更新",
+                            MB_YESNO | MB_ICONQUESTION) == IDYES
+                && !QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/QyQj/Kivovik/releases/latest"))))
+                MessageBoxW(icon.hWnd, L"无法打开浏览器，请访问 github.com/QyQj/Kivovik/releases。", L"Kivovik", MB_ICONERROR);
+        });
+    }
+
     void menu()
     {
         const auto popup = CreatePopupMenu();
         if (!popup) return;
         AppendMenuW(popup, MF_STRING, 1, L"打开主窗口");
         AppendMenuW(popup, MF_STRING | (connected ? MF_ENABLED : MF_GRAYED), 2, L"断开连接");
+        AppendMenuW(popup, MF_STRING | (checking ? MF_GRAYED : MF_ENABLED), 4,
+                    checking ? L"正在检查更新…" : L"检查更新");
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup, MF_STRING, 3, L"退出 Kivovik");
         POINT point{};
@@ -144,6 +192,7 @@ private:
         if (command == 1) emit restoreRequested();
         if (command == 2 && connected) emit disconnectRequested();
         if (command == 3) quit();
+        if (command == 4) checkForUpdate();
     }
 
     static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
