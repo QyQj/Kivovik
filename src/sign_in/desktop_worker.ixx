@@ -48,7 +48,9 @@ void playInput(std::stop_token stop, DesktopExchange& exchange)
         const auto id = data.inputId.load();
         if (data.closing || id == data.appliedId) continue;
         auto event = data.input;
-        const bool turn = event.kind == InputKind::cursorDelta;
+        std::optional<GameTurnMode> turn;
+        if (event.kind == InputKind::cursorDelta) turn = GameTurnMode::controllerCurve;
+        if (event.kind == InputKind::rawTurn) turn = GameTurnMode::raw;
         if (turn) event.kind = InputKind::relativeMove;
         const auto target = desktop.inputTarget();
         const bool switching = !data.presented || (data.user
@@ -60,12 +62,13 @@ void playInput(std::stop_token stop, DesktopExchange& exchange)
             previous = target;
         }
         SetLastError(ERROR_SUCCESS);
-        data.accepted = switching || playback.apply(event, turn && data.user);
+        data.accepted = switching || playback.apply(event, data.user ? turn : std::nullopt);
         if (!data.accepted) {
             const auto error = GetLastError();
             if (!desktop.stillActive() || data.closing || !data.presented) data.accepted = true;
             else data.playbackError = error ? error : ERROR_GEN_FAILURE;
         }
+        data.injection = switching || !data.user ? MouseInjection{} : playback.lastInjection();
         data.appliedId = id;
         exchange.signal(Signal::applied);
     }

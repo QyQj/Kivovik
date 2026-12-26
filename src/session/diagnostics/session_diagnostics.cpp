@@ -70,7 +70,12 @@ void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emp
     sample.insert("transport", "ejystream-v2");
     sample.insert("inputCaptured", s.incoming ? s.remoteCaptured : s.view.capture == CaptureState::captured);
     if (s.incoming) {
-        if (s.remoteCaptured) sample.insert("cursorTurn", s.cursorTurn);
+        if (s.remoteCaptured) {
+            sample.insert("cursorTurn", s.hostTurn == GameTurnMode::controllerCurve);
+            sample.insert("rawTurn", s.hostTurn == GameTurnMode::raw);
+            std::unique_lock lock(s.playbackMutex, std::try_to_lock);
+            if (lock && s.mouseTimings) s.mouseTimings->flush();
+        }
         const int playbackUs = s.maxInputPlaybackUs.exchange(-1);
         if (playbackUs >= 0) sample.insert("inputPlaybackMaxUs", playbackUs);
     } else {
@@ -80,6 +85,7 @@ void Session::sampleStream(std::string_view hostState, int captureAgeMs, int emp
         if (queueUs >= 0) sample.insert("inputQueueMaxUs", queueUs);
     }
     sample.insert("roiEnabled", s.view.videoSettings.roiEnabled);
+    sample.insert("allowEncodeSkipping", s.view.videoSettings.allowEncodeSkipping);
     sample.insert("packetLossPercent", s.view.videoPacketLossPercent ? QJsonValue(*s.view.videoPacketLossPercent) : QJsonValue());
     if (s.view.audioActive) {
         sample.insert("audioStream", int(s.audioSequence));

@@ -14,6 +14,7 @@ module;
 export module kivovik.session:stream_log;
 import std;
 import kivovik.startup;
+import kivovik.input;
 
 namespace kivovik {
 export QString streamLogFolder()
@@ -47,7 +48,7 @@ public:
     StreamLogWriter() { thread.setMaxThreadCount(1); }
 
     template<class MakeLine>
-    void append(bool host, bool udp, MakeLine makeLine)
+    void append(bool host, const char* suffix, MakeLine makeLine)
     {
         // A slow disk must neither block streaming nor accumulate an unbounded backlog.
         if (pending.fetch_add(1) >= 128) {
@@ -55,14 +56,14 @@ public:
             ++dropped;
             return;
         }
-        thread.start([this, host, udp, makeLine = std::move(makeLine)] {
+        thread.start([this, host, suffix, makeLine = std::move(makeLine)] {
             const auto completed = qScopeGuard([this] { --pending; });
             if (!QDir().mkpath(directory)) {
                 qWarning() << "Cannot create stream log folder" << directory;
                 return;
             }
             const auto path = directory + (host ? QStringLiteral("/host") : QStringLiteral("/controller"))
-                + (udp ? QStringLiteral("-udp.jsonl") : QStringLiteral(".jsonl"));
+                + QLatin1StringView(suffix) + QStringLiteral(".jsonl");
             QFile file(path);
             auto line = makeLine();
             const auto lost = dropped.load();
@@ -98,7 +99,7 @@ export QJsonObject displayRefreshSettings() { return displayRefresh; }
 export void startStreamLogs(QJsonObject display)
 {
     displayRefresh = std::move(display);
-    writers = std::make_unique<StreamLogWriter[]>(2);
+    writers = std::make_unique<StreamLogWriter[]>(4);
 }
 
 export void stopStreamLogs()
@@ -113,10 +114,69 @@ export void recordStreamEvent(bool host, const std::string& id, QJsonObject even
     if (!writers) return;
     event.insert("time", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
     event.insert("session", QString::fromStdString(id));
-    writers[0].append(host, false, [event = std::move(event)] {
+    writers[0].append(host, "", [event = std::move(event)] {
         return QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n';
     });
 }
+
+void appendMousePackets(bool host, std::function<QByteArray()> makeLines)
+{
+    if (writers) writers[3].append(host, host ? "-mouse-wire" : "-mouse", std::move(makeLines));
+}
+
+export class MouseTimingLog {
+    using Clock = std::chrono::steady_clock;
+    struct Row {
+        MouseInjection move;
+        qint64 dtUs, queueUs, toSendUs, totalUs;
+        std::uint32_t generation, rxSeq;
+    };
+    QString session;
+    Clock::time_point previous{};
+    std::vector<Row> rows;
+
+public:
+    explicit MouseTimingLog(const std::string& id) : session(QString::fromStdString(id)) {}
+    ~MouseTimingLog() { flush(); }
+    MouseTimingLog(const MouseTimingLog&) = delete;
+    MouseTimingLog& operator=(const MouseTimingLog&) = delete;
+
+    void add(const MouseInjection& move, const ReceivedInput& event, Clock::time_point start, Clock::time_point end)
+    {
+        constexpr auto us = std::chrono::microseconds(1);
+        rows.push_back({move, previous == Clock::time_point{} ? -1 : (move.started - previous) / us,
+                        (start - event.queuedAt) / us, (move.started - start) / us, (end - start) / us,
+                        event.modeGeneration, event.rxSeq});
+        previous = move.started;
+        if (rows.size() >= 128 || previous - rows.front().move.started >= std::chrono::milliseconds(250)) flush();
+    }
+
+    void flush()
+    {
+        if (rows.empty()) return;
+        if (!writers) {
+            rows.clear();
+            return;
+        }
+        const auto now = Clock::now();
+        const auto utc = QDateTime::currentMSecsSinceEpoch();
+        writers[2].append(true, "-mouse", [data = std::exchange(rows, {}), id = session, now, utc] {
+            QByteArray lines;
+            for (const auto& row : data) {
+                const auto& m = row.move;
+                const auto kind = m.kind == InputKind::rawTurn ? "raw" :
+                    m.kind == InputKind::cursorDelta ? "cursor" : "relative";
+                QJsonObject item{{"session", id}, {"kind", kind}, {"dx", m.dx}, {"dy", m.dy},
+                    {"utcUs", utc * 1000 - (now - m.started) / std::chrono::microseconds(1)},
+                    {"generation", qint64(row.generation)}, {"rxSeq", qint64(row.rxSeq)},
+                    {"dtUs", row.dtUs}, {"queueUs", row.queueUs}, {"toSendUs", row.toSendUs},
+                    {"costUs", m.costUs}, {"totalUs", row.totalUs}, {"count", int(m.count)}, {"sent", int(m.sent)}};
+                lines += QJsonDocument(item).toJson(QJsonDocument::Compact) + '\n';
+            }
+            return lines;
+        });
+    }
+};
 
 // Local times are relative to trace start. The last take field echoes a peer packet timestamp.
 export class UdpTimingLog {
@@ -166,7 +226,7 @@ private:
     {
         if (rows.empty()) return;
         if (!writers) return;
-        writers[1].append(host, true, [data = std::exchange(rows, {}), id = session, serial = ++batch] {
+        writers[1].append(host, "-udp", [data = std::exchange(rows, {}), id = session, serial = ++batch] {
             QJsonArray records;
             for (const auto& row : data) {
                 QJsonArray item{QString::fromLatin1(row.event)};

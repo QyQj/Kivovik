@@ -52,7 +52,7 @@ MotionDatagram packMotionPacket(std::uint32_t channel, const MotionFields& field
 MotionFields unpackMotionPacket(std::span<const std::byte> data)
 {
     std::array<std::uint32_t, 6> words{};
-    std::memcpy(words.data(), data.data(), words.size() * sizeof(std::uint32_t));
+    std::memcpy(words.data(), data.data(), data.size());
     return {ntohl(words[1]), ntohl(words[2]), ntohl(words[3]), ntohl(words[4]), ntohl(words[5])};
 }
 
@@ -84,7 +84,7 @@ std::uint32_t clockLowBits()
 }
 
 struct InputLink::Impl {
-    using Handler = std::function<void(InputEvent)>;
+    using Handler = std::function<void(ReceivedInput)>;
     stream::PacketProtection protection;
     Lane mouse{ikcp_create(0, this), ikcp_release};
     Lane keys{ikcp_create(1, this), ikcp_release};
@@ -96,7 +96,15 @@ struct InputLink::Impl {
     std::atomic<std::uint16_t> peerPort{};
     std::atomic<bool> stopping{}, failed{}, activeTimer{};
     std::mutex queueMutex;
-    std::deque<InputEvent> outbound, inbound;
+    const bool hostSide;
+    std::condition_variable playbackReady;
+    struct Outgoing {
+        InputEvent event;
+        RawMouseSample raw;
+    };
+    std::deque<Outgoing> outbound;
+    MousePacketHandler trace;
+    std::deque<ReceivedInput> inbound;
     Clock::time_point queuedAt{};
     std::atomic<int> maxQueueWaitUs{-1};
     bool queuedRightDown = false; // Protected by queueMutex, may be ahead of the worker.
@@ -124,17 +132,19 @@ struct InputLink::Impl {
     std::uint32_t rxRelGen = 0;
     std::uint32_t rxRelCumX = 0;
     std::uint32_t rxRelCumY = 0;
-    std::jthread worker;
+    std::jthread worker, playback;
     std::mutex joinMutex;
     static inline thread_local Impl* currentWorker = nullptr;
 
     Impl(const stream::SessionKeys& secret, bool host)
-        : protection(host ? secret.inputH2C : secret.inputC2H, host ? secret.inputC2H : secret.inputH2C) {}
+        : protection(host ? secret.inputH2C : secret.inputC2H, host ? secret.inputC2H : secret.inputH2C),
+          hostSide(host) {}
 
     ~Impl()
     {
         // Only callback-initiated destruction can leave the last reference on the worker itself.
         if (worker.joinable()) worker.detach();
+        if (playback.joinable()) playback.detach();
         if (socket != INVALID_SOCKET) closesocket(socket);
         if (rxEvent != WSA_INVALID_EVENT) WSACloseEvent(rxEvent);
         if (wakeEvent) CloseHandle(wakeEvent);
@@ -179,7 +189,7 @@ struct InputLink::Impl {
         return ntohs(local.sin_port);
     }
 
-    bool transmit(std::span<const std::byte> payload)
+    bool transmit(std::span<const std::byte> payload, int* sendError = nullptr)
     {
         auto destination = peer;
         destination.sin_port = htons(peerPort.load());
@@ -190,6 +200,7 @@ struct InputLink::Impl {
             if (sendto(socket, reinterpret_cast<const char*>(packet.data()), static_cast<int>(bytes), 0,
                        reinterpret_cast<const sockaddr*>(&destination), sizeof(destination)) != SOCKET_ERROR) return true;
             const int error = WSAGetLastError();
+            if (sendError) *sendError = error;
             if (error == WSAEWOULDBLOCK || error == WSAENOBUFS) return true; // KCP retries edges. Motion has a cumulative value or a final repeat.
         }
         failed = true;
@@ -230,28 +241,50 @@ struct InputLink::Impl {
         return !used || link.transmit(std::span(redundant).first(used)) ? 0 : -1;
     }
 
-    void deliver(std::optional<InputEvent> event = {})
+    void runPlayback()
     {
-        if (event && event->modeGeneration < firstGeneration) return;
+        currentWorker = this;
+        SetThreadDescription(GetCurrentThread(), L"InputPlayback");
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        std::unique_lock lock(queueMutex);
+        for (;;) {
+            playbackReady.wait(lock, [&] { return stopping || failed || (handler && !inbound.empty()); });
+            if (stopping || failed) return;
+            auto receive = handler;
+            const auto event = inbound.front();
+            inbound.pop_front();
+            lock.unlock();
+            if (event.modeGeneration >= firstGeneration) receive(event);
+            lock.lock();
+        }
+    }
+
+    void deliver(std::optional<InputEvent> event = {}, std::uint32_t rxSeq = 0)
+    {
+        if (hostSide && !event) return;
         Handler receive;
-        std::deque<InputEvent> cached;
+        std::deque<ReceivedInput> cached;
         {
             std::lock_guard lock(queueMutex);
-            receive = handler;
-            if (!receive) {
-                if (event && !rxRightDown && !inbound.empty() && supersedesPosition(*event, inbound.back()))
-                    inbound.back() = *event;
-                else if (event && inbound.size() < maxQueuedEvents) inbound.push_back(*event);
-                else if (event) failed = true;
+            if (event && event->modeGeneration < firstGeneration) return;
+            if (hostSide || !handler) {
+                if (!event) return;
+                const ReceivedInput item{*event, Clock::now(), rxSeq};
+                if (!rxRightDown && !inbound.empty() && supersedesPosition(*event, inbound.back()))
+                    inbound.back() = item;
+                else if (inbound.size() < maxQueuedEvents) inbound.push_back(item);
+                else failed = true;
+                if (handler) playbackReady.notify_one();
                 return;
             }
+            receive = handler;
             cached.swap(inbound);
         }
         for (auto prior : cached) {
             if (stopping) return;
             if (prior.modeGeneration >= firstGeneration) receive(prior);
         }
-        if (event && !stopping) receive(*event);
+        if (event && !stopping) receive({*event, Clock::now()});
     }
 
     void deliverRelative(const MotionFields& fields)
@@ -280,7 +313,7 @@ struct InputLink::Impl {
             const auto stepY = std::clamp(dy, -maxRelativeMoveCounts, maxRelativeMoveCounts);
             dx -= stepX;
             dy -= stepY;
-            deliver(InputEvent{InputKind::relativeMove, stepX, stepY, fields.modeGeneration});
+            deliver(InputEvent{InputKind::relativeMove, stepX, stepY, fields.modeGeneration}, fields.seq);
         } while ((dx != 0 || dy != 0) && !stopping && !failed);
     }
 
@@ -363,6 +396,7 @@ struct InputLink::Impl {
             if (channel == relativeMouseChannel) {
                 if (opened->payload.size() != sizeof(MotionDatagram)) continue;
                 const auto fields = unpackMotionPacket(opened->payload);
+                if (trace) trace({MousePacket::Stage::rx, Clock::now(), fields.modeGeneration, fields.seq});
                 if (fields.modeGeneration < firstGeneration) continue;
                 flushPosition();
                 receiveRelative(fields);
@@ -375,8 +409,8 @@ struct InputLink::Impl {
             while (!stopping && !failed && ikcp_peeksize(lane) >= 0) {
                 TurnPayload fields{};
                 const int length = ikcp_recv(lane, reinterpret_cast<char*>(fields.data()), sizeof(fields));
-                if (length != sizeof(Payload) && length != sizeof(PositionedPayload)
-                    && !(cursorTurnFences && length == sizeof(TurnPayload))) {
+                const bool turnPayload = cursorTurnFences && length == sizeof(TurnPayload);
+                if (length != sizeof(Payload) && length != sizeof(PositionedPayload) && !turnPayload) {
                     failed = true;
                     return;
                 }
@@ -391,9 +425,10 @@ struct InputLink::Impl {
                     if (!channel) queuePosition(rxPositions.afterMouseMessage());
                     continue;
                 }
-                if (length == sizeof(TurnPayload)) {
+                if (turnPayload) {
                     if (!rightEdge(event)) continue;
                     flushPosition();
+                    if (trace) trace({MousePacket::Stage::fence, Clock::now(), ntohl(fields[5]), ntohl(fields[4])});
                     deliverRelative({ntohl(fields[4]), ntohl(fields[5]), ntohl(fields[6]), ntohl(fields[7])});
                 } else if (length == sizeof(PositionedPayload)) {
                     if (keyboard(kind) || movement(kind)) continue;
@@ -416,7 +451,7 @@ struct InputLink::Impl {
 
     void sendQueued()
     {
-        std::deque<InputEvent> events;
+        std::deque<Outgoing> events;
         {
             std::lock_guard lock(queueMutex);
             if (outbound.empty()) return;
@@ -425,9 +460,14 @@ struct InputLink::Impl {
             if (waitUs > maxQueueWaitUs.load(std::memory_order_relaxed))
                 maxQueueWaitUs.store(waitUs, std::memory_order_relaxed);
         }
-        for (auto event : events) {
+        for (const auto& [event, raw] : events) {
             if (stopping || failed) break;
             if (event.kind == InputKind::relativeMove) {
+                // Preserve sub-count and coalesced reports in diagnostics without sending an empty move.
+                if (raw.captured != Clock::time_point{} && !event.x && !event.y) {
+                    if (trace) trace({MousePacket::Stage::raw, raw.captured, event.modeGeneration, 0, 0, 0, raw});
+                    continue;
+                }
                 if (!hasTxRel || event.modeGeneration != txRelGen) {
                     hasTxRel = true;
                     txRelGen = event.modeGeneration;
@@ -440,7 +480,11 @@ struct InputLink::Impl {
                 lastPosition.reset();
                 pendingRepeat = packMotionPacket(relativeMouseChannel,
                     {txRelSeq, txRelGen, txRelCumX, txRelCumY, txRightEdges});
-                if (!transmit(*pendingRepeat)) break;
+                const auto at = Clock::now();
+                int error = 0;
+                const bool ok = transmit(*pendingRepeat, &error);
+                if (trace) trace({MousePacket::Stage::tx, at, txRelGen, txRelSeq, event.x, event.y, raw, error});
+                if (!ok) break;
                 repeatDue = Clock::now() + tailRepeatDelay;
                 continue;
             }
@@ -490,6 +534,8 @@ struct InputLink::Impl {
             }
             ikcp_update(lane, clockLowBits<std::chrono::milliseconds>());
             ikcp_flush(lane);
+            if (trace && length == sizeof(TurnPayload))
+                trace({MousePacket::Stage::fence, Clock::now(), txRelGen, txRelSeq});
         }
     }
 
@@ -502,7 +548,11 @@ struct InputLink::Impl {
             if (steadyNow >= repeatDue) {
                 const auto repeat = *pendingRepeat;
                 pendingRepeat.reset();
-                transmit(repeat);
+                int error = 0;
+                const auto at = Clock::now();
+                transmit(repeat, &error);
+                if (trace && repeat.front() == std::byte{relativeMouseChannel})
+                    trace({MousePacket::Stage::repeat, at, txRelGen, txRelSeq, 0, 0, {}, error});
             } else {
                 const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                     (repeatDue - steadyNow) + std::chrono::microseconds(999)).count();
@@ -563,11 +613,12 @@ InputLink::InputLink() = default;
 InputLink::~InputLink() { close(); }
 
 std::uint16_t InputLink::open(std::string_view localIpv4, std::string_view peerIpv4,
-                             const InputMasterKey& keys, bool host)
+                             const InputMasterKey& keys, bool host, MousePacketHandler trace)
 {
     close();
     try {
         auto link = std::make_shared<Impl>(stream::deriveSessionKeys(std::as_bytes(std::span(keys))), host);
+        link->trace = std::move(trace);
         const auto port = link->bindSocket(localIpv4, peerIpv4);
         if (!port) return 0;
         link->worker = std::jthread([link] { link->run(); });
@@ -587,12 +638,22 @@ void InputLink::setPeerPort(std::uint16_t port, bool desktopPositions, bool curs
     }
 }
 
-void InputLink::setReceiveHandler(std::function<void(InputEvent)> receive)
+void InputLink::setReceiveHandler(std::function<void(ReceivedInput)> receive)
 {
     if (auto link = impl.load()) {
         std::lock_guard lock(link->queueMutex);
+        if (link->stopping) return;
         link->handler = std::move(receive);
-        SetEvent(link->wakeEvent);
+        if (link->hostSide) {
+            if (!link->playback.joinable()) {
+                try {
+                    link->playback = std::jthread([link] { link->runPlayback(); });
+                } catch (const std::system_error&) {
+                    link->failed = true;
+                }
+            }
+            link->playbackReady.notify_one();
+        } else SetEvent(link->wakeEvent);
     }
 }
 
@@ -631,29 +692,34 @@ void InputLink::close()
 {
     auto link = impl.load();
     if (!link) return;
-    link->stopping = true;
+    {
+        std::lock_guard lock(link->queueMutex);
+        link->stopping = true;
+    }
+    link->playbackReady.notify_one();
     SetEvent(link->wakeEvent);
     if (Impl::currentWorker == link.get()) return;
     std::lock_guard lock(link->joinMutex);
     if (link->worker.joinable()) link->worker.join();
+    if (link->playback.joinable()) link->playback.join();
     auto expected = link;
     impl.compare_exchange_strong(expected, {});
 }
 
-bool InputLink::send(InputEvent event)
+bool InputLink::send(InputEvent event, RawMouseSample raw)
 {
     auto link = impl.load();
     if (!link || event.kind < InputKind::absoluteMove || event.kind > InputKind::wheel) return false;
     std::lock_guard lock(link->queueMutex);
     auto& queue = link->outbound;
     if (link->stopping || link->failed || !link->peerPort) return false;
-    if (!link->queuedRightDown && !queue.empty() && supersedesPosition(event, queue.back())) {
-        queue.back() = event;
+    if (!link->queuedRightDown && !queue.empty() && supersedesPosition(event, queue.back().event)) {
+        queue.back().event = event;
         return true; // The worker already has a wake event for this position.
     }
     if (queue.size() >= maxQueuedEvents) return false;
     if (queue.empty()) link->queuedAt = Clock::now();
-    queue.push_back(event);
+    queue.push_back({event, raw});
     trackRightButton(event, link->queuedRightDown);
     link->activeTimer = true;
     SetEvent(link->wakeEvent);
@@ -664,7 +730,7 @@ bool InputLink::service(const std::function<void(InputEvent)>& receive)
 {
     auto link = impl.load();
     if (!link) return true;
-    std::deque<InputEvent> cached;
+    std::deque<ReceivedInput> cached;
     {
         std::lock_guard lock(link->queueMutex);
         if (receive && !link->handler) cached.swap(link->inbound);

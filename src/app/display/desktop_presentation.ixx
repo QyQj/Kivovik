@@ -35,6 +35,7 @@ public:
     const QString& stats() const;
     const CodecLoad& codecLoad() const;
 
+    void setFrameSkipping(bool allowDecode, bool allowRender);
     void resetVideo();
     void decodeDesktop(EncodedVideoFrame frame);
     void sampleDesktopStats(std::string_view surfaceCursor);

@@ -70,6 +70,40 @@ void checkLostDiscreteCopy(const InputMasterKey& keys)
               << worst.count() << " us, " << extraUdpBytes / edges.size() << " extra UDP payload bytes/event.\n";
 }
 
+void checkAsyncPlayback(const InputMasterKey& keys)
+{
+    std::promise<void> entered, resume, replied, released;
+    auto gate = resume.get_future();
+    std::vector<InputKind> seen;
+    InputLink controller, host;
+    const auto from = controller.open("127.0.0.1", "127.0.0.1", keys, false);
+    const auto to = host.open("127.0.0.1", "127.0.0.1", keys, true);
+    require(from && to, "Open asynchronous playback loopback");
+    controller.setPeerPort(to, false, true);
+    host.setPeerPort(from, false, true);
+    controller.setReceiveHandler([&](InputEvent) { replied.set_value(); });
+    host.setReceiveHandler([&](InputEvent event) {
+        seen.push_back(event.kind);
+        if (event.kind == InputKind::buttonDown) {
+            entered.set_value();
+            gate.wait_for(2s);
+        }
+        if (event.kind == InputKind::buttonUp) released.set_value();
+    });
+    constexpr auto right = std::to_underlying(MouseButton::right);
+    require(controller.send({InputKind::buttonDown, right}) && entered.get_future().wait_for(1s) == std::future_status::ready,
+            "Block the first host playback callback");
+    const bool responsive = controller.send({InputKind::relativeMove, -9, 7})
+        && controller.send({InputKind::buttonUp, right}) && host.send({InputKind::wheel, 120})
+        && replied.get_future().wait_for(500ms) == std::future_status::ready;
+    resume.set_value();
+    require(responsive, "Keep servicing the host socket while Windows playback is blocked");
+    require(released.get_future().wait_for(1s) == std::future_status::ready, "Drain pending mouse events");
+    host.close();
+    require(seen == std::vector{InputKind::buttonDown, InputKind::relativeMove, InputKind::buttonUp},
+            "Keep the movement between the button edges");
+}
+
 void checkBlockedInputThread(const InputMasterKey& keys)
 {
     std::promise<void> workerEntered, batchQueued;
@@ -187,9 +221,12 @@ void checkDesktopBacklog(const InputMasterKey& keys)
 void checkMotionLoss(const InputMasterKey& keys, bool cursorTurnFences)
 {
     std::vector<InputEvent> events;
+    std::vector<MousePacket> sent, received;
     InputLink controller, host;
-    const auto from = controller.open("127.0.0.1", "127.0.0.1", keys, false);
-    const auto to = host.open("127.0.0.1", "127.0.0.1", keys, true);
+    const auto from = controller.open("127.0.0.1", "127.0.0.1", keys, false,
+                                      [&](const MousePacket& packet) { sent.push_back(packet); });
+    const auto to = host.open("127.0.0.1", "127.0.0.1", keys, true,
+                              [&](const MousePacket& packet) { received.push_back(packet); });
     QUdpSocket relay;
     relay.setProxy(QNetworkProxy::NoProxy);
     require(from && to && relay.bind(QHostAddress::LocalHost, 0), "Open desktop loss relay");
@@ -293,7 +330,9 @@ void checkMotionLoss(const InputMasterKey& keys, bool cursorTurnFences)
     }
 
     // In game mode, cross both right-button edges in the same generation.
-    require(controller.send({InputKind::relativeMove, 9, -3, 2})
+    const RawMouseSample sample{InputClock::now(), 18, -6, 11};
+    require(controller.send({InputKind::relativeMove, 0, 0, 2}, {sample.captured - 1ms, 1, 0, 10})
+            && controller.send({InputKind::relativeMove, 9, -3, 2}, sample)
             && controller.send({InputKind::buttonDown, right, 0, 2})
             && controller.send({InputKind::relativeMove, -12, 4, 2})
             && controller.send({InputKind::relativeMove, 7, -5, 2})
@@ -337,20 +376,23 @@ void checkMotionLoss(const InputMasterKey& keys, bool cursorTurnFences)
     forward(nextPress);
     awaitCount(12);
 
-    std::vector<InputEvent> played;
-    Playback playback([&](InputEvent event) { played.push_back(event); return true; });
-    for (const auto& event : events)
-        require(playback.apply(event, true), "Replay the reordered game reports");
-    const std::array expected{
-        InputEvent{InputKind::relativeMove, 9, -3}, InputEvent{InputKind::buttonDown, right},
-        InputEvent{InputKind::cursorDelta, -12, 4}, InputEvent{InputKind::cursorDelta, 7, -5},
-        InputEvent{InputKind::buttonUp, right}, InputEvent{InputKind::relativeMove, -4, 2},
-        InputEvent{InputKind::relativeMove, 1, -1}, InputEvent{InputKind::buttonDown, right},
-        InputEvent{InputKind::cursorDelta, 30}, InputEvent{InputKind::cursorDelta, -30},
-        InputEvent{InputKind::buttonUp, right}, InputEvent{InputKind::relativeMove, 3, 1}};
-    require(std::ranges::equal(played, expected, [](auto a, auto b) {
-        return a.kind == b.kind && a.x == b.x && a.y == b.y && a.modeGeneration == 2;
-    }), "Keep free and cursor motion on their own sides of the right-button edges");
+    for (const auto mode : {GameTurnMode::raw, GameTurnMode::controllerCurve}) {
+        std::vector<InputEvent> played;
+        Playback playback([&](InputEvent event) { played.push_back(event); return true; });
+        for (const auto& event : events)
+            require(playback.apply(event, mode), "Replay the reordered game reports");
+        const auto turnKind = mode == GameTurnMode::raw ? InputKind::rawTurn : InputKind::cursorDelta;
+        const std::array expected{
+            InputEvent{InputKind::relativeMove, 9, -3}, InputEvent{InputKind::buttonDown, right},
+            InputEvent{turnKind, -12, 4}, InputEvent{turnKind, 7, -5},
+            InputEvent{InputKind::buttonUp, right}, InputEvent{InputKind::relativeMove, -4, 2},
+            InputEvent{InputKind::relativeMove, 1, -1}, InputEvent{InputKind::buttonDown, right},
+            InputEvent{turnKind, 30}, InputEvent{turnKind, -30},
+            InputEvent{InputKind::buttonUp, right}, InputEvent{InputKind::relativeMove, 3, 1}};
+        require(std::ranges::equal(played, expected, [](auto a, auto b) {
+            return a.kind == b.kind && a.x == b.x && a.y == b.y && a.modeGeneration == 2;
+        }), "Keep normal motion and turns on their own sides of the right-button edges");
+    }
     // KCP can deliver an old press after the session has switched desktops.
     require(controller.send({InputKind::buttonDown, right, 0, 2}), "Delay a press across desktop change");
     const auto oldPress = packet(0, 7);
@@ -364,6 +406,20 @@ void checkMotionLoss(const InputMasterKey& keys, bool cursorTurnFences)
             && events.back().x == 6 && events.back().y == -2,
             "Count the old right edge without replaying it or blocking the next desktop");
 
+    controller.close();
+    host.close();
+    using Stage = MousePacket::Stage;
+    require(sent.size() >= 10 && sent[0].stage == Stage::raw && sent[0].raw.messageMs == 10
+            && sent[1].stage == Stage::tx && sent[1].seq == 1 && sent[1].generation == 2
+            && sent[1].dx == 9 && sent[1].dy == -3 && sent[1].raw.dx == 18 && sent[1].raw.dy == -6
+            && sent[1].raw.captured == sample.captured && !sent[1].error,
+            "Trace unscaled reports without changing the movement sequence or sending zero deltas");
+    std::vector<unsigned> wire;
+    for (const auto& report : received)
+        if (report.stage == Stage::rx && report.seq >= 6) wire.push_back(report.seq);
+    require(wire == std::vector<unsigned>{8, 7, 6, 9}
+            && std::ranges::any_of(received, [](const auto& p) { return p.stage == Stage::fence && p.seq == 7; }),
+            "Trace authenticated arrival order separately from fence recovery and ordered playback");
     std::cout << "Right turns: recovered both boundaries and a reordered zero-net reversal.\n";
 }
 
@@ -575,6 +631,7 @@ void checkInputLanes()
     for (unsigned i = 0; i < keys.size(); ++i) keys[i] = static_cast<std::uint8_t>(i + 1);
     checkLostDiscreteCopy(keys);
     checkBlockedInputThread(keys);
+    checkAsyncPlayback(keys);
     checkMotionLoss(keys, false);
     checkMotionLoss(keys, true);
     checkDesktopBacklog(keys);

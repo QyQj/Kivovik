@@ -31,6 +31,16 @@ void checkVideoPreferences(QSettings& ini)
     const auto automatic = load();
     require(VideoSettings{}.capture == CaptureBackend::dxgi && automatic.capture == CaptureBackend::dxgi,
             "Prefer DXGI for new connections");
+    require(automatic.allowEncodeSkipping, "Keep the low-latency encoder default");
+    auto ordered = automatic;
+    ordered.allowEncodeSkipping = false;
+    writeVideoPreferences(ini, automatic, ordered, VideoPreferenceChange::settings);
+    require(load().allowEncodeSkipping && !supportedVideoSettings(caps, ordered),
+        "An older host cannot confirm ordered encoding");
+    caps.canSelectEncodeSkipping = true;
+    require(!load().allowEncodeSkipping, "Keep the saved choice when reconnecting to a capable host");
+    writeVideoPreferences(ini, ordered, automatic, VideoPreferenceChange::settings);
+    require(load().allowEncodeSkipping, "Restore the encoder default");
     ini.setValue("video/capture", std::to_underlying(CaptureBackend::wgc));
     require(load().capture == CaptureBackend::wgc, "Respect a saved WGC preference");
     ini.remove("video/capture");
@@ -133,6 +143,20 @@ void checkSettings()
         auto preferences = openClientPreferences(portable.path());
         require(preferences.fileName() == portable.filePath("Kivovik.ini")
                 && preferences.value("input/gameMouseSpeedPercent").toInt() == 125, "Import portable preferences");
+        require(readGameTurnMode(preferences) == GameTurnMode::raw, "Default to raw relative turns");
+        for (int value = 0; value <= 3; ++value) {
+            preferences.setValue("input/gameTurnMode", value);
+            const auto expected = value == 0 || value == 2 ? GameTurnMode::controllerCurve : GameTurnMode::raw;
+            require(readGameTurnMode(preferences) == expected
+                    && preferences.value("input/gameTurnMode").toInt() == std::to_underlying(expected),
+                    "Migrate retired turns and preserve both explicit choices");
+        }
+        for (const bool cursor : {false, true}) {
+            preferences.remove("input/gameTurnMode");
+            preferences.setValue("input/cursorTurn", cursor);
+            require(readGameTurnMode(preferences) == (cursor ? GameTurnMode::controllerCurve : GameTurnMode::raw),
+                    "Import the original cursor preference");
+        }
         preferences.setValue("input/gameMouseSpeedPercent", 80);
         checkVideoPreferences(preferences);
     }

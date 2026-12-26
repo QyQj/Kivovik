@@ -67,6 +67,8 @@ export QVariantMap videoOptionsFor(const SessionStatus& view)
             {"chroma444", settings.chroma444}, {"canSelectChroma444", !oddSize && view.videoCapabilities
                 && (view.videoCapabilities->chroma444Codecs() & codecBit(settings.codec))},
             {"preference", settings.preference == EncoderPreference::software ? 2 : 0}, {"bitrateMbps", settings.bitrate / 1'000'000},
+            {"allowEncodeSkipping", settings.allowEncodeSkipping},
+            {"canSelectEncodeSkipping", view.videoCapabilities && view.videoCapabilities->canSelectEncodeSkipping},
             {"roiEnabled", settings.roiEnabled},
             {"canUseAmfRoi", !oddSize && !settings.chroma444 && view.videoCapabilities
                 && view.videoCapabilities->supportsAmfRoi(settings.codec)},
@@ -123,6 +125,8 @@ export void writeVideoPreferences(QSettings& preferences, const VideoSettings& b
 {
     if (settings.localCursor != before.localCursor) preferences.setValue("input/localCursor", settings.localCursor);
     if (settings.capture != before.capture) preferences.setValue("video/capture", std::to_underlying(settings.capture));
+    if (settings.allowEncodeSkipping != before.allowEncodeSkipping)
+        preferences.setValue("video/allowEncodeSkipping", settings.allowEncodeSkipping);
     if (settings.frameRate != before.frameRate) preferences.setValue("video/frameRate", settings.frameRate);
     if (settings.roiEnabled != before.roiEnabled) preferences.setValue("video/amfRoi", settings.roiEnabled);
     if (settings.roiEnabled && (!before.roiEnabled || settings.codec != before.codec))
@@ -148,6 +152,7 @@ export void writeVideoPreferences(QSettings& preferences, const VideoSettings& b
 export VideoPreferences readVideoPreferences(const QSettings& preferences)
 {
     VideoSettings settings;
+    settings.allowEncodeSkipping = preferences.value("video/allowEncodeSkipping", true).toBool();
     settings.localCursor = preferences.value("input/localCursor", true).toBool();
     const int capture = preferences.value("video/capture", std::to_underlying(settings.capture)).toInt();
     if (capture >= 0 && capture <= std::to_underlying(CaptureBackend::dxgi))

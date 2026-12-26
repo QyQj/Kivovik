@@ -61,6 +61,7 @@ target_sources(Kivovik
         files/file_window_device.ixx
         input/remote_input.ixx
         input/keyboard_capture.cpp
+        input/raw_mouse_capture.cpp
         window/remote_title_bar.ixx
         window/window_mode.ixx
     PRIVATE

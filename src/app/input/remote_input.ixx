@@ -20,8 +20,8 @@ public:
     QAbstractNativeEventFilter* eventFilter() const;
 
     void setShortcutMode(int mode);
-    bool cursorTurn() const;
-    void setCursorTurn(bool enabled);
+    GameTurnMode gameTurnMode() const;
+    void setGameTurnMode(GameTurnMode mode);
     void setLocalActions(std::function<void()> released, std::function<void()> toggleFullScreen,
                          std::function<bool()> pasteFiles);
     void setSurface(QQuickItem* area);

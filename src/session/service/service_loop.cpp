@@ -65,8 +65,9 @@ public:
         }
         if (captureWorker.capturesWindowsDesktop()) {
             auto* client = &captureWorker.desktopSource.client;
-            session->setSignInInput([client](InputEvent event) { return client->input(event); },
-                                    [client] { return client->required(); });
+            session->setSignInInput(
+                [client](InputEvent event, MouseInjection& injection) { return client->input(event, injection); },
+                [client] { return client->required(); });
         }
         if (policy == AuthorizationPolicy::stream) session->attachStream(captureWorker.desktopSource.client);
         else session->setDecoderCapabilities(availableVideoDecoders());
@@ -507,6 +508,15 @@ private:
                 if (!error.empty()) recordStreamEvent(true, session->status().traceId,
                     {{"event", "capture_error"}, {"message", QString::fromStdString(error)}});
                 if (!frame) {
+                    // A static desktop can apply the queue policy without producing a picture.
+                    if (requested && error.empty() && setup.pipelineError.empty()) {
+                        auto toggled = session->status().videoSettings;
+                        toggled.allowEncodeSkipping = !toggled.allowEncodeSkipping;
+                        if (*requested == toggled) {
+                            session->resolveVideoSettings(true);
+                            settingsDeadline = {};
+                        }
+                    }
                     if (!error.empty()) nextCapture = Clock::now() + 250ms;
                     if (!rate.outputOnly) ++emptyCaptures;
                     if (hasImage) ++imagesWithoutOutput;

@@ -18,7 +18,10 @@ struct Request {
     std::uint32_t bitrate{}, targetBitrate{};
     int frameRate{}, captureRate{}, minQp{};
     std::uint32_t codec{}, preference{}, captureBackend{};
-    std::uint32_t chroma{}, native444{}, roi{}, refresh{}, retryHardware{}, regional{}, localCursor{};
+    std::uint32_t chroma{}, native444{}, roi{}, refresh{}, retryHardware{};
+    // Split existing 32-bit flags so legacy workers keep the same shared-memory offsets.
+    std::uint16_t regional{}, preserveEncodeFrames{};
+    std::uint32_t localCursor{};
     VideoRecovery recovery{};
     double pendingMs{};
     congestion::RateDecision budget{};
@@ -31,7 +34,8 @@ struct Reply {
     std::uint32_t codec{}, keyFrame{}, streamStart{}, chroma{}, encodeTimeUs{}, localCursor{};
     int frameRate{};
     DisplayResolution source{};
-    std::uint32_t lowestTier{}, usedMainReference{}, ltrRecovery{}, hasBudget{};
+    std::uint32_t lowestTier{}, usedMainReference{}, ltrRecovery{};
+    std::uint16_t hasBudget{}, canSelectEncodeSkipping{};
     int markedLtrSlot{-1};
     std::uint64_t ltrToken{};
     congestion::RateDecision budget{};
@@ -119,6 +123,7 @@ struct DesktopData {
     std::atomic_uint32_t inputId{}, appliedId{};
     DesktopTarget inputTarget{};
     InputEvent input{};
+    std::uint32_t reservedInput{}; // Keep the reply offsets used by older desktop workers.
     bool accepted{};
     std::atomic_uint32_t playbackError{};
     std::atomic_bool survey{}, cursorEnabled{}, systemArrow{};
@@ -128,6 +133,7 @@ struct DesktopData {
     CursorReport cursor;
     std::atomic_bool recording{}, audioFailed{};
     Ring<audio::Frame, 32> audio;
+    MouseInjection injection;
 };
 
 static_assert(std::is_trivially_copyable_v<Request> && std::is_trivially_copyable_v<Reply>);

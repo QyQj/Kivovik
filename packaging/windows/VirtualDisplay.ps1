@@ -23,7 +23,23 @@ function Test-OtherDisplay([string]$Published) {
     return $false
 }
 
+function Test-DisplayConfigured($Record, $Current) {
+    if (!$Record -or !$Record.Published -or !$Record.Original -or $Record.Configured -eq 0) { return $false }
+    # Older installers have no completion flag. Only accept a live private directory.
+    if ($Current -ne $displayPath -and ($Current -ne $oldDisplayPath -or $null -ne $Record.Configured)) {
+        return $false
+    }
+    if (!(Test-Path -LiteralPath $Current)) { return $false }
+    Assert-Directory $Current
+    return $true
+}
+
 function Write-DisplayStatus {
+    if ((Test-Path $driverRecord) -and (Test-Path $displayKey) -and
+        (Test-DisplayConfigured (Get-ItemProperty $driverRecord) (Get-ItemProperty $displayKey).VDDPATH)) {
+        Write-Output 'DisplayConfigured'
+        return
+    }
     $known = @(Get-DisplayDriver | Where-Object ProviderName -eq 'MikeTheTech' |
         Sort-Object { [version]$_.Version } -Descending)
     if ($known.Count -and [version]$known[0].Version -lt $targetVersion) {
@@ -87,8 +103,10 @@ function Backup-DisplayDriver($Drivers, [string]$PreviousPath) {
 function Move-DisplayConfiguration {
     if (!(Test-Path $driverRecord) -or !(Test-Path $displayKey)) { return }
     if ((Get-ItemProperty $displayKey).VDDPATH -ne $oldDisplayPath) { return }
+    if (!(Test-DisplayConfigured (Get-ItemProperty $driverRecord) $oldDisplayPath)) {
+        throw '旧版虚拟屏配置不完整，未执行迁移。'
+    }
     Initialize-InstallDirectory $displayRoot
-    Assert-Directory $oldDisplayPath
     if (Test-Path $displayPath) { throw '新旧虚拟屏配置同时存在，未覆盖。' }
     New-Item -Type Directory $displayPath | Out-Null
     $xml = "$oldDisplayPath\vdd_settings.xml"
@@ -100,8 +118,14 @@ function Move-DisplayConfiguration {
 }
 
 function Install-DisplayDriver([string]$Source, [switch]$Upgrade, [switch]$SwitchPath) {
-    if (Test-Path $driverRecord) { return }
+    $record = if (Test-Path $driverRecord) { Get-ItemProperty $driverRecord }
     $current = if (Test-Path $displayKey) { (Get-ItemProperty $displayKey).VDDPATH }
+    if (Test-DisplayConfigured $record $current) { return }
+    if ($record.Configured -eq 1 -or ($record -and $current -eq $oldDisplayPath) -or
+        (($null -ne $record.Configured -or $record.PreviousPath) -and
+         $current -ne $displayPath -and "$current" -ne "$($record.PreviousPath)")) {
+        throw '虚拟屏配置已从外部更改，未覆盖原设置。'
+    }
     $drivers = @(Get-DisplayDriver)
     if ((Test-OtherDisplay) -or ($drivers | Where-Object ProviderName -ne 'MikeTheTech')) {
         throw '检测到其他 MttVDD 设备或未知驱动，未更改共享配置。'
@@ -113,7 +137,19 @@ function Install-DisplayDriver([string]$Source, [switch]$Upgrade, [switch]$Switc
         throw '已有外部虚拟屏配置，未切换其全机路径。'
     }
     Initialize-InstallDirectory $displayRoot
-    if (Test-Path $displayPath) { throw '已存在独立虚拟屏目录，未覆盖其中的配置。' }
+    if ($record -and ($active.Count -ne 1 -or
+        ($record.Published -and $record.Published -ne $active[0].Driver) -or
+        ($record.Original -and $record.Original -ne $active[0].OriginalFileName))) {
+        throw '虚拟屏安装中断后驱动已变更，请先确认驱动程序存储。'
+    }
+    $existing = Test-Path $displayPath
+    if ($existing) {
+        Assert-Directory $displayPath
+        if (!$record.Published -or !$record.Original -or $null -eq $record.Added -or
+            (Get-ChildItem -LiteralPath $displayPath -Force)) {
+            throw '已存在独立虚拟屏目录，未覆盖其中的配置。'
+        }
+    }
     $added = !$active.Count
     if ($added) {
         if ($drivers.Count) { Backup-DisplayDriver $drivers $current }
@@ -127,12 +163,15 @@ function Install-DisplayDriver([string]$Source, [switch]$Upgrade, [switch]$Switc
     if ($active.Count -ne 1 -or $active[0].Driver -notmatch '^oem\d+\.inf$') {
         throw '无法唯一确认 MttVDD 驱动，请检查 Windows 驱动程序存储。'
     }
-    New-Item $driverRecord | Out-Null
+    if (!(Test-Path $driverRecord)) { New-Item $driverRecord | Out-Null }
+    if ($null -eq $record.Added) { Set-ItemProperty $driverRecord Added ([int]$added) }
     Set-ItemProperty $driverRecord Published $active[0].Driver
     Set-ItemProperty $driverRecord Original $active[0].OriginalFileName
-    Set-ItemProperty $driverRecord Added ([int]$added)
-    if ($current) { Set-ItemProperty $driverRecord PreviousPath $current }
-    New-Item -Type Directory $displayPath | Out-Null
+    if ($current -and !$record.PreviousPath -and ($current -ne $displayPath -or !$record)) {
+        Set-ItemProperty $driverRecord PreviousPath $current
+    }
+    Set-ItemProperty $driverRecord Configured 0
+    if (!$existing) { New-Item -Type Directory $displayPath | Out-Null }
     if (!(Test-Path $vendor)) {
         New-Item $vendor | Out-Null
         Set-ItemProperty $driverRecord CreatedVendor 1
@@ -142,6 +181,7 @@ function Install-DisplayDriver([string]$Source, [switch]$Upgrade, [switch]$Switc
         Set-ItemProperty $driverRecord CreatedKey 1
     }
     Set-ItemProperty $displayKey VDDPATH $displayPath
+    Set-ItemProperty $driverRecord Configured 1
 }
 function Remove-DisplayDriver([switch]$KeepPackage) {
     if (!(Test-Path $driverRecord)) { return }
@@ -150,6 +190,11 @@ function Remove-DisplayDriver([switch]$KeepPackage) {
     if ($current -eq $oldDisplayPath) {
         $displayPath = $oldDisplayPath
         $displayRoot = Split-Path $oldDisplayPath
+    }
+    if (!$record.Published -or !$record.Original -or
+        ($null -eq $record.Added -and !(Test-DisplayConfigured $record $current))) {
+        Write-Output 'DisplayShared'
+        return
     }
     $drivers = @(Get-DisplayDriver)
     $owned = @($drivers | Where-Object {

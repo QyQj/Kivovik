@@ -10,12 +10,15 @@ public:
 
     void press(MouseMode mode, InputEvent position)
     {
+        held = true;
         if (mode == MouseMode::desktop) origin = position;
         released.reset();
     }
 
     void release(Clock::time_point now)
     {
+        held = false;
+        curvePosition.reset();
         if (turning) released = now;
         else origin.reset();
     }
@@ -38,11 +41,24 @@ public:
         return released && now - *released < std::chrono::milliseconds(100);
     }
 
+    bool pressed() const { return held; }
+
+    using Position = std::pair<int, int>;
+    void resetCurve(std::optional<Position> origin = {}) { curvePosition = origin; }
+    std::optional<Position> curveDelta(Position current)
+    {
+        const auto previous = std::exchange(curvePosition, current);
+        if (!previous || *previous == current) return {};
+        return Position{current.first - previous->first, current.second - previous->second};
+    }
+
     void reset() { *this = {}; }
 
 private:
     std::optional<InputEvent> origin;
     bool turning = false;
+    bool held = false;
+    std::optional<Position> curvePosition;
     std::optional<Clock::time_point> released;
 };
 }

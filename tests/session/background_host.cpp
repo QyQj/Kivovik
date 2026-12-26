@@ -33,7 +33,8 @@ void checkBackgroundHost()
     SessionService host(L"background-host", [&](InputEvent event) {
         if (event.kind == InputKind::absoluteMove) ++moves;
         return true;
-    }, [&](VideoSettings settings, bool) {
+    }, [&](VideoSettings settings, bool) -> std::optional<EncodedVideoFrame> {
+        if (!settings.allowEncodeSkipping) return {};
         int unseen = -1;
         firstLocalCursor.compare_exchange_strong(unseen, int(settings.localCursor));
         if (delayCapture.exchange(false)) std::this_thread::sleep_for(1050ms);
@@ -62,7 +63,7 @@ void checkBackgroundHost()
                                  key, encoder, false, settings.codec, 1200, false, settings.frameRate};
     }, {.display = {2560, 1440}, .resolutions = {{2560, 1440}, {1600, 900}, {1280, 720}},
         .hardwareCodecs = allVideoCodecs, .softwareCodecs = codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc),
-        .canUseDxgi = true, .canUseVirtualDisplay = true});
+        .canUseDxgi = true, .canUseVirtualDisplay = true, .canSelectEncodeSkipping = true});
     SessionService controller(L"background-controller");
     const auto port = freePort();
     host.call([&](Session& current) {
@@ -261,6 +262,15 @@ void checkBackgroundHost()
                 && host.snapshot().status.videoSettings == selected;
         }, message);
     };
+    const auto beforeSkipping = controller.snapshot().status.videoSettings;
+    auto ordered = beforeSkipping;
+    ordered.allowEncodeSkipping = false;
+    controller.call([ordered](Session& current) { current.requestVideoSettings(ordered); });
+    wait([&] {
+        const auto status = controller.snapshot(true).status;
+        return !status.videoSettingsPending && status.videoSettings == ordered && host.snapshot().status.videoSettings == ordered;
+    }, "Confirm encoder backpressure on a static desktop without waiting for a picture");
+    applyAndObserve(beforeSkipping, [](const auto&) { return true; }, "Resume motion with encoder replacement enabled");
     odd.preference = EncoderPreference::software;
     for (const auto& selected : {virtualSettings, VideoSettings{}, odd, VideoSettings{}}) {
         const auto size = selected.virtualDisplay ? evenVideoSize(selected.display) : capabilities.display;

@@ -62,8 +62,9 @@ class AppBridge : public QObject {
     Q_PROPERTY(bool inputEngaged READ inputEngaged NOTIFY statusChanged)
     Q_PROPERTY(QString inputNotice READ inputNotice NOTIFY statusChanged)
     Q_PROPERTY(bool gameMouse READ gameMouse NOTIFY statusChanged)
-    Q_PROPERTY(bool cursorTurn READ cursorTurn WRITE setCursorTurn NOTIFY cursorTurnChanged)
+    Q_PROPERTY(int gameTurnMode READ gameTurnMode WRITE setGameTurnMode NOTIFY gameTurnModeChanged)
     Q_PROPERTY(bool cursorTurnAvailable READ cursorTurnAvailable NOTIFY statusChanged)
+    Q_PROPERTY(bool rawTurnAvailable READ rawTurnAvailable NOTIFY statusChanged)
     Q_PROPERTY(int preferredMouseMode READ preferredMouseMode WRITE setPreferredMouseMode NOTIFY preferredMouseModeChanged)
     Q_PROPERTY(int gameMouseSpeedPercent READ gameMouseSpeedPercent WRITE setGameMouseSpeedPercent NOTIFY gameMouseSpeedChanged)
     Q_PROPERTY(int shortcutMode READ shortcutMode WRITE setShortcutMode NOTIFY shortcutModeChanged)
@@ -82,6 +83,8 @@ class AppBridge : public QObject {
     Q_PROPERTY(double peakEncodeMs READ peakEncodeMs NOTIFY codecLoadChanged)
     Q_PROPERTY(double peakDecodeMs READ peakDecodeMs NOTIFY codecLoadChanged)
     Q_PROPERTY(int codecFrameRate READ codecFrameRate NOTIFY codecLoadChanged)
+    Q_PROPERTY(bool allowDecodeSkipping READ allowDecodeSkipping WRITE setAllowDecodeSkipping NOTIFY frameSkippingChanged)
+    Q_PROPERTY(bool allowRenderSkipping READ allowRenderSkipping WRITE setAllowRenderSkipping NOTIFY frameSkippingChanged)
     Q_PROPERTY(QVariantMap videoOptions READ videoOptions NOTIFY videoOptionsChanged)
     Q_PROPERTY(bool videoSettingsPending READ videoSettingsPending NOTIFY statusChanged)
     Q_PROPERTY(QString videoSettingsNotice READ videoSettingsNotice NOTIFY statusChanged)
@@ -123,11 +126,12 @@ public:
             preferences.setValue("host/allowControl", false);
             syncPreferences();
         }
+        presentation.setFrameSkipping(allowDecodeSkipping(), allowRenderSkipping());
         shortcutSetting = std::clamp(preferences.value("input/shortcutMode", 0).toInt(), 0, 2);
         input.setShortcutMode(shortcutSetting);
         input.setLocalActions([this] { emit inputReleased(); }, [this] { emit toggleFullScreenRequested(); },
                               [this] { return clipboard.pasteFiles(); });
-        input.setCursorTurn(preferences.value("input/cursorTurn", true).toBool());
+        input.setGameTurnMode(readGameTurnMode(preferences));
         const int mode = preferences.value("input/mouseMode", 0).toInt();
         if (mode >= std::to_underlying(MouseMode::automatic) && mode <= std::to_underlying(MouseMode::game))
             mouseModePreference = static_cast<MouseMode>(mode);
@@ -222,14 +226,17 @@ public:
     }
     bool gameMouse() const { return input.gameMouse(); }
     bool cursorTurnAvailable() const { return view.cursorTurnAvailable; }
-    bool cursorTurn() const { return input.cursorTurn(); }
-    void setCursorTurn(bool enabled)
+    bool rawTurnAvailable() const { return view.rawTurnAvailable; }
+    int gameTurnMode() const { return std::to_underlying(input.gameTurnMode()); }
+    void setGameTurnMode(int mode)
     {
-        if (!controlAvailable() || !cursorTurnAvailable() || enabled == cursorTurn()) return;
-        input.setCursorTurn(enabled);
-        preferences.setValue("input/cursorTurn", enabled);
+        if (!controlAvailable() || !cursorTurnAvailable() || mode == gameTurnMode()
+            || (mode != std::to_underlying(GameTurnMode::controllerCurve) && mode != std::to_underlying(GameTurnMode::raw))
+            || (mode == std::to_underlying(GameTurnMode::raw) && !rawTurnAvailable())) return;
+        input.setGameTurnMode(static_cast<GameTurnMode>(mode));
+        preferences.setValue("input/gameTurnMode", mode);
         syncPreferences();
-        emit cursorTurnChanged();
+        emit gameTurnModeChanged();
     }
     int preferredMouseMode() const { return std::to_underlying(mouseModePreference); }
     void setPreferredMouseMode(int mode)
@@ -300,6 +307,20 @@ public:
     double peakEncodeMs() const { return presentation.codecLoad().peakEncodeMs; }
     double peakDecodeMs() const { return presentation.codecLoad().peakDecodeMs; }
     int codecFrameRate() const { return presentation.codecLoad().frameRate; }
+    bool allowDecodeSkipping() const { return preferences.value("video/allowDecodeSkipping", true).toBool(); }
+    bool allowRenderSkipping() const { return preferences.value("video/allowRenderSkipping", true).toBool(); }
+    void setAllowDecodeSkipping(bool enabled)
+    {
+        if (allowDecodeSkipping() == enabled) return;
+        preferences.setValue("video/allowDecodeSkipping", enabled);
+        applyFrameSkipping();
+    }
+    void setAllowRenderSkipping(bool enabled)
+    {
+        if (allowRenderSkipping() == enabled) return;
+        preferences.setValue("video/allowRenderSkipping", enabled);
+        applyFrameSkipping();
+    }
     QVariantMap videoOptions() const
     {
         auto options = videoOptionsFor(view);
@@ -421,6 +442,13 @@ public:
     Q_INVOKABLE void changeVideoEncryption(bool enabled)
     {
         runSession([enabled](Session& current) { current.requestVideoEncryption(enabled); });
+    }
+
+    Q_INVOKABLE void changeEncodeSkipping(bool allow)
+    {
+        auto settings = view.videoSettings;
+        settings.allowEncodeSkipping = allow;
+        requestVideoSettings(settings);
     }
 
     Q_INVOKABLE void changeCaptureBackend(int value)
@@ -558,8 +586,9 @@ signals:
     void connectionMetricsChanged();
     void codecLoadChanged();
     void streamDiagnosticChanged();
+    void frameSkippingChanged();
     void videoOptionsChanged();
-    void cursorTurnChanged();
+    void gameTurnModeChanged();
     void preferredMouseModeChanged();
     void gameMouseSpeedChanged();
     void rateWarning(double targetMbps, int limitMbps);
@@ -603,6 +632,13 @@ private:
     DesktopItem desktop;
     DesktopPresentation presentation;
     RemoteInput input;
+
+    void applyFrameSkipping()
+    {
+        presentation.setFrameSkipping(allowDecodeSkipping(), allowRenderSkipping());
+        syncPreferences();
+        emit frameSkippingChanged();
+    }
 
     void applyMouseMode()
     {
@@ -754,7 +790,7 @@ private:
                              audioAllowed(), audioRequested(), audioStatus(),
                              adaptiveAudio(), audioPreference(),
                              recoveryStage(), reconnectAttempts(), recoverySeconds(), desktopLoadingStage(),
-                             gameMouse(), cursorTurnAvailable(), cursorRendering(), inputNotice(),
+                             gameMouse(), cursorTurnAvailable(), rawTurnAvailable(), cursorRendering(), inputNotice(),
                              videoSettingsPending(), videoSettingsNotice()};
         if (previousVideoCapabilities != view.videoCapabilities || previousVideoSettings != view.videoSettings
             || previousVideoEncrypted != view.videoEncrypted) {

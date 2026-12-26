@@ -55,6 +55,7 @@ std::optional<VideoSettings> readVideoSettings(const QJsonObject& message)
     const int frameRate = message.contains("frameRate") ? message.value("frameRate").toInt(-1) : defaultDesktopFrameRate;
     const auto localCursor = message.value("localCursor");
     const auto roi = message.value("roiEnabled");
+    const auto allowEncodeSkipping = message.value("allowEncodeSkipping");
     const auto chroma444 = message.value("chroma444");
     const auto nativeHevc = message.value("nativeHevc444");
     const auto nativeAv1 = message.value("nativeAv1High");
@@ -63,6 +64,7 @@ std::optional<VideoSettings> readVideoSettings(const QJsonObject& message)
         || (nativeAv1.toBool() && codec != std::to_underlying(VideoCodec::av1))) return {};
     const int capture = message.contains("capture") ? message.value("capture").toInt(-1) : std::to_underlying(CaptureBackend::wgc);
     if (display && roi.isBool() && (!message.contains("localCursor") || localCursor.isBool())
+        && (allowEncodeSkipping.isUndefined() || allowEncodeSkipping.isBool())
         && (chroma444.isUndefined() || chroma444.isBool())
         && bitrate >= minVideoBitrate && bitrate <= maxVideoBitrate
         && codec >= 0 && codec <= std::to_underlying(VideoCodec::av1)
@@ -72,6 +74,7 @@ std::optional<VideoSettings> readVideoSettings(const QJsonObject& message)
                                      static_cast<VideoCodec>(codec), static_cast<EncoderPreference>(mode),
                                      localCursor.toBool(), frameRate, chroma444.toBool(),
                                      static_cast<CaptureBackend>(capture), roi.toBool(), nativeHevc.toBool() || nativeAv1.toBool()};
+        settings.allowEncodeSkipping = allowEncodeSkipping.toBool(true);
         if (message.contains("virtualDisplay")) {
             const auto value = message.value("virtualDisplay").toObject();
             if (!value.value("hdr").isBool() || !value.value("privacy").isBool()) return {};
@@ -90,7 +93,7 @@ QJsonObject videoSettingsJson(const VideoSettings& settings)
             {"display", resolutionJson(settings.display)}, {"codec", std::to_underlying(settings.codec)},
             {"mode", std::to_underlying(settings.preference)}, {"frameRate", settings.frameRate},
             {"localCursor", settings.localCursor}, {"chroma444", settings.chroma444},
-            {"capture", std::to_underlying(settings.capture)},
+            {"capture", std::to_underlying(settings.capture)}, {"allowEncodeSkipping", settings.allowEncodeSkipping},
             {"roiEnabled", settings.roiEnabled}, {"nativeHevc444", settings.native444 && settings.codec == VideoCodec::hevc},
             {"nativeAv1High", settings.native444 && settings.codec == VideoCodec::av1}};
     if (settings.virtualDisplay) {
@@ -161,11 +164,14 @@ bool session_detail::Context::retryPaired444()
     if (!(view.videoCapabilities->paired444Codecs & bit)) return false;
     view.videoCapabilities->native444Codecs &= ~bit;
     hostUsingUnconfirmedNative = chromaConfirmationDeadline != Clock::time_point{};
+    // Older hosts commit every successful videoSettings request as a new preference.
+    if (requestedVideo != initialNativeOffer) explicitVideoRequest = true;
     requestedVideo->native444 = false;
     chromaPresentation.reset();
     chromaConfirmationDeadline = {};
     auto retry = videoSettingsJson(*requestedVideo);
     retry.insert("type", "videoSettings");
+    if (!explicitVideoRequest) retry.insert("initialPairedRetry", true);
     sendControl(std::move(retry));
     return true;
 }
@@ -311,7 +317,8 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
                                     & ((message.value("hevc444Hardware").toBool() ? codecBit(VideoCodec::hevc) : 0u)
                                         | (message.value("av1High").toBool() ? codecBit(VideoCodec::av1) : 0u)),
                                 message.value("amfHevcRoi").toBool(), message.value("virtualDisplay").toBool(),
-                                message.value("signInOnly").toBool(), message.value("wgc").toBool(true)};
+                                message.value("signInOnly").toBool(), message.value("wgc").toBool(true),
+                                message.value("selectEncodeSkipping").toBool()};
         for (const auto& value : modes) {
             const auto mode = readResolution(value);
             if (!mode || *mode == DisplayResolution{}) return false;
@@ -323,6 +330,8 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
             if (!initialVideo || !selected || (automatic && !automaticCodecDecoders)
                 || *selected != selectVideoPreferences(*initialVideo, caps, automatic,
                                                        view.videoSettings.virtualDisplay.has_value())) return false;
+            initialNativeOffer = message.value("initialPairedRetry").toBool() && selected->native444
+                ? selected : std::nullopt;
             // Older hosts ignore autoCodecDecoders. Apply the local default once their first settings settle.
             view.initialVideoNegotiated = !automaticCodecDecoders || automatic;
             if (!caps.signInOnly && !automaticCodecDecoders && initialVideo->codec != selected->codec)
@@ -341,11 +350,18 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
             const auto& settings = *parsed;
             const bool retryHardware = settings.preference == EncoderPreference::automatic
                 && message.value("retryHardware").toBool();
+            const bool initialRetry = message.value("initialPairedRetry").toBool();
+            if (initialRetry) {
+                auto native = settings;
+                native.native444 = true;
+                if (settings.native444 || native != initialNativeOffer) return false;
+            }
+            initialNativeOffer.reset();
             if (settings == view.videoSettings && !retryHardware)
                 sendControl({{"type", "videoSettingsResult"}, {"applied", true}});
             else {
                 requestedVideo = settings;
-                explicitVideoRequest = true;
+                explicitVideoRequest = !initialRetry;
             }
             return true;
         }
@@ -516,6 +532,7 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
                        {"resumed", resumed}, {"signInOnly", capabilities.signInOnly}, {"desktopModes", impl->peerDesktopModes},
                        {"display", resolutionJson(capabilities.display)}, {"resolutions", modes},
                        {"selectFrameRate", capabilities.canSelectFrameRate},
+                       {"selectEncodeSkipping", capabilities.canSelectEncodeSkipping},
                        {"renderLocalCursor", capabilities.canRenderLocalCursor}, {"plainVideo", capabilities.canSelectVideoEncryption},
                        {"chroma444", bool(capabilities.paired444Codecs & codecBit(VideoCodec::h264))},
                        {"paired444", static_cast<int>(capabilities.paired444Codecs & extendedPairedCodecs)},
@@ -544,6 +561,8 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
                                                      impl->automaticCodecDecoders.has_value(), retained);
         const auto settings = videoSettingsJson(selected);
         offer.insert("initialSettings", settings);
+        impl->initialNativeOffer = selected.native444 ? std::optional{selected} : std::nullopt;
+        if (selected.native444) offer.insert("initialPairedRetry", true);
         recordStreamEvent(true, impl->view.traceId, {{"event", "startup_video"},
             {"requested", videoSettingsJson(*impl->initialVideo)}, {"selected", settings}});
         if (selected != impl->view.videoSettings || (!resumed && retained))

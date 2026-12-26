@@ -20,12 +20,15 @@ Item {
         property bool adaptiveAudio: false
         property int audioPreference: 1
         function selectAudioQuality(value) { audioPreference = value }
+        property bool allowDecodeSkipping: true
+        property bool allowRenderSkipping: true
         property bool videoSettingsPending: false
         property string videoSettingsNotice: ""
         property int shortcutMode: 0
         property int preferredMouseMode: 0
-        property bool cursorTurn: true
+        property int gameTurnMode: 3
         property bool cursorTurnAvailable: true
+        property bool rawTurnAvailable: true
         property int cursorRendering: 0
         property int gameMouseSpeedPercent: 100
         property int releases: 0
@@ -34,6 +37,7 @@ Item {
         function release() { releases++ }
         function changeVideoResolution(width, height) { requests = [["resolution", width, height]] }
         function changeCaptureBackend(value) { requests = [["capture", value]] }
+        function changeEncodeSkipping(value) { requests = [["encodeSkipping", value]]; videoSettingsPending = true }
         function changeVideoChroma(value) { requests = [["chroma", value]]; videoSettingsPending = true }
         function changeVideoCodec(value) { requests = [["codec", value]]; videoSettingsPending = true }
         function changeVideoEncoder(value) { requests = [["encoder", value]]; videoSettingsPending = true }
@@ -59,8 +63,11 @@ Item {
             testBridge.adaptiveAudio = false
             testBridge.audioPreference = 1
             testBridge.preferredMouseMode = 0
-            testBridge.cursorTurn = true
+            testBridge.allowDecodeSkipping = true
+            testBridge.allowRenderSkipping = true
+            testBridge.gameTurnMode = 3
             testBridge.cursorTurnAvailable = true
+            testBridge.rawTurnAvailable = true
             testBridge.shortcutMode = 0
             testBridge.requests = []
             testBridge.gameMouseSpeedPercent = 100
@@ -72,6 +79,7 @@ Item {
                 display: "native", capture: 0, canUseDxgi: true, canUseWgc: true,
                 bitrateMbps: 12, frameRate: 60, minFrameRate: 15, maxFrameRate: 144, canSelectFrameRate: true,
                 chroma444: false, canSelectChroma444: true, roiEnabled: false,
+                allowEncodeSkipping: true, canSelectEncodeSkipping: true,
                 canUseAmfRoi: true, videoEncrypted: true,
                 canSelectVideoEncryption: true, canRenderLocalCursor: true
             }
@@ -150,10 +158,9 @@ Item {
             })
             const menu = openMenu()
             const quality = qualityMenu(menu)
-            const index = quality.count - 2
-            const chroma = quality.menuAt(index)
+            const chroma = quality.menuAt(0)
             verify(!!chroma, "Object exists")
-            mouseClick(quality.itemAt(index))
+            mouseClick(quality.itemAt(0))
             tryCompare(chroma, "opened", true)
             tryCompare(chroma.itemAt(1), "text", qsTr("4:4:4"))
             mouseClick(chroma.itemAt(1))
@@ -257,21 +264,28 @@ Item {
             mouseClick(peripherals.itemAt(4))
             tryCompare(turns, "opened", true)
             tryCompare(turns, "count", 2)
-            tryCompare(turns.itemAt(0), "text", qsTr("指针位移"))
-            tryCompare(turns.itemAt(1), "text", qsTr("原始相对移动"))
+            tryCompare(turns.itemAt(0), "text", qsTr("原始相对位移"))
+            tryCompare(turns.itemAt(1), "text", qsTr("控制端速度曲线"))
+            tryCompare(turns.itemAt(0), "checked", true)
             for (const choice of [1, 0]) {
                 mouseClick(turns.itemAt(choice))
-                tryCompare(testBridge, "cursorTurn", choice === 0)
-                tryCompare(turns.itemAt(choice), "checked", true)
-                tryCompare(turns.itemAt(1 - choice), "checked", false)
+                tryCompare(testBridge, "gameTurnMode", choice === 0 ? 3 : 2)
+                for (let i = 0; i < turns.count; ++i)
+                    tryCompare(turns.itemAt(i), "checked", i === choice)
                 tryCompare(testBridge, "preferredMouseMode", 2)
                 tryCompare(testBridge, "gameMouseSpeedPercent", 55)
             }
-            testBridge.cursorTurnAvailable = false
+            testBridge.rawTurnAvailable = false
             tryCompare(turns.itemAt(0), "enabled", false)
-            tryCompare(turns.itemAt(1), "checked", true)
-            tryCompare(testBridge, "cursorTurn", true)
+            tryCompare(turns.itemAt(0), "text", qsTr("原始相对位移（需更新被控端）"))
+            tryCompare(turns.itemAt(1), "enabled", true)
+            testBridge.cursorTurnAvailable = false
+            tryCompare(turns.itemAt(1), "enabled", false)
+            tryCompare(turns.itemAt(0), "checked", false)
+            tryCompare(turns.itemAt(1), "checked", false)
+            tryCompare(testBridge, "gameTurnMode", 3)
             testBridge.cursorTurnAvailable = true
+            testBridge.rawTurnAvailable = true
             tryCompare(turns.itemAt(0), "checked", true)
             clickOutside(menu)
         }
@@ -333,11 +347,61 @@ Item {
             compare(menu.itemAt(8).text, qsTr("虚拟屏与隐私…"))
             compare(menu.itemAt(menu.count - 1).text, qsTr("断开连接"))
             const quality = qualityMenu(menu)
-            compare(quality.count, 2)
+            compare(quality.count, 5)
             compare(quality.menuAt(0).title, qsTr("色度采样"))
             compare(quality.itemAt(1).text, qsTr("静止区域优先"))
             clickOutside(menu)
             compare(testBridge.releases, 1)
+        }
+        function test_encodeSkipping() {
+            const menu = openMenu()
+            const quality = qualityMenu(menu)
+            const encode = quality.itemAt(2)
+            verify(!!encode, "Encode skipping control exists")
+            compare(encode.text, qsTr("允许编码跳帧"))
+            compare(encode.checked, true)
+            mouseClick(encode)
+            tryCompare(testBridge, "requests", [["encodeSkipping", false]])
+            tryCompare(encode, "enabled", false)
+            compare(encode.checked, true)
+            compare(quality.itemAt(3).enabled, true)
+            compare(quality.itemAt(4).enabled, true)
+            testBridge.videoOptions = Object.assign({}, testBridge.videoOptions, {allowEncodeSkipping: false})
+            testBridge.videoSettingsPending = false
+            tryCompare(encode, "checked", false)
+            mouseClick(encode)
+            tryCompare(testBridge, "requests", [["encodeSkipping", true]])
+            testBridge.videoSettingsPending = false
+            testBridge.videoOptions = Object.assign({}, testBridge.videoOptions, {canSelectEncodeSkipping: false})
+            tryCompare(encode, "enabled", false)
+            compare(testBridge.allowDecodeSkipping, true)
+            compare(testBridge.allowRenderSkipping, true)
+            clickOutside(menu)
+        }
+        function test_independentFrameSkipping() {
+            const menu = openMenu()
+            const quality = qualityMenu(menu)
+            const decode = quality.itemAt(3)
+            const render = quality.itemAt(4)
+            verify(!!decode && !!render, "Both frame skipping controls exist")
+            compare(decode.text, qsTr("允许解码跳帧"))
+            compare(render.text, qsTr("允许渲染跳帧"))
+            compare(decode.checked, true)
+            compare(render.checked, true)
+            mouseClick(decode)
+            tryCompare(testBridge, "allowDecodeSkipping", false)
+            tryCompare(decode, "checked", false)
+            compare(render.checked, true)
+            mouseClick(render)
+            tryCompare(testBridge, "allowRenderSkipping", false)
+            compare(decode.checked, false)
+            mouseClick(decode)
+            tryCompare(decode, "checked", true)
+            compare(render.checked, false)
+            mouseClick(render)
+            tryCompare(render, "checked", true)
+            compare(testBridge.requests, [])
+            clickOutside(menu)
         }
         function test_customAfterPreset() {
             testBridge.videoOptions = Object.assign({}, testBridge.videoOptions, {bitrateMbps: 14, customMbps: 18})

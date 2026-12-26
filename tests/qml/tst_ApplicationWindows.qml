@@ -50,6 +50,8 @@ Item {
         property bool adaptiveAudio: false
         property int audioPreference: 1
         property bool busy: connected || pairing || authorizing
+        property bool allowDecodeSkipping: true
+        property bool allowRenderSkipping: true
         property bool videoSettingsPending: false
         property string computerName: "本机"
         property string peerName: "测试设备"
@@ -73,8 +75,9 @@ Item {
         property string streamDiagnostic: ""
         property string videoSettingsNotice: ""
         property int preferredMouseMode: 0
-        property bool cursorTurn: true
+        property int gameTurnMode: 3
         property bool cursorTurnAvailable: true
+        property bool rawTurnAvailable: true
         property int cursorRendering: 0
         property int gameMouseSpeedPercent: 100
         property int shortcutMode: 0
@@ -95,6 +98,7 @@ Item {
             codecs: [], resolutions: [], codec: 0, capture: 0, display: "", preference: 0,
             frameRate: 60, bitrateMbps: 12, minFrameRate: 15, maxFrameRate: 144, canSelectFrameRate: true,
             chroma444: false, roiEnabled: false, videoEncrypted: true,
+            allowEncodeSkipping: true, canSelectEncodeSkipping: true,
             canSelectChroma444: false, canUseAmfRoi: false,
             canRenderLocalCursor: true, canUseDxgi: false, canSelectVideoEncryption: true
         })

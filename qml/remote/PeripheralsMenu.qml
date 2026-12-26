@@ -38,11 +38,12 @@ ControlMenu {
     }
     SelectionMenu {
         title: root.bridge.cursorTurnAvailable ? qsTr("游戏右键转向") : qsTr("游戏右键转向（需更新被控端）")
-        options: [{label: qsTr("指针位移"), value: true},
-                  {label: qsTr("原始相对移动"), value: false}]
-        selectedValue: root.bridge.cursorTurnAvailable && root.bridge.cursorTurn
+        options: [{label: root.bridge.rawTurnAvailable ? qsTr("原始相对位移") : qsTr("原始相对位移（需更新被控端）"),
+                   value: 3, enabled: root.bridge.rawTurnAvailable},
+                  {label: qsTr("控制端速度曲线"), value: 2}]
+        selectedValue: root.bridge.cursorTurnAvailable ? root.bridge.gameTurnMode : -1
         available: root.bridge.controlling && root.bridge.cursorTurnAvailable
-        onChosen: option => root.bridge.cursorTurn = option.value
+        onChosen: option => root.bridge.gameTurnMode = option.value
     }
     SelectionMenu {
         title: qsTr("系统快捷键透传")

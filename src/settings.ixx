@@ -6,6 +6,7 @@ module;
 export module kivovik.settings;
 
 import std;
+import kivovik.input;
 
 namespace kivovik {
 
@@ -20,6 +21,23 @@ export QSettings openClientPreferences(const QString& directory, const QString& 
             throw std::runtime_error("无法导入旧版设置，请检查 Kivovik.ini 的写入权限。");
     }
     return QSettings(current, QSettings::IniFormat);
+}
+
+export GameTurnMode readGameTurnMode(QSettings& preferences)
+{
+    bool valid{};
+    const auto value = preferences.value("input/gameTurnMode").toInt(&valid);
+    if (valid && (value == std::to_underlying(GameTurnMode::controllerCurve)
+                  || value == std::to_underlying(GameTurnMode::raw)))
+        return static_cast<GameTurnMode>(value);
+
+    // Legacy 0 used cursor pixels, 1 used split relative counts.
+    const bool legacy = valid && (value == 0 || value == 1);
+    if (!legacy && !preferences.contains("input/cursorTurn")) return defaultGameTurnMode;
+    const bool cursor = legacy ? value == 0 : preferences.value("input/cursorTurn").toBool();
+    const auto mode = cursor ? GameTurnMode::controllerCurve : GameTurnMode::raw;
+    preferences.setValue("input/gameTurnMode", std::to_underlying(mode));
+    return mode;
 }
 
 export QString bootProfilePath()

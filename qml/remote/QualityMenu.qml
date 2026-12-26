@@ -20,4 +20,20 @@ ControlMenu {
         enabled: root.available && root.options.canUseAmfRoi
         onChosen: root.bridge.changeVideoRoi(!root.options.roiEnabled)
     }
+    SettingMenuItem {
+        text: qsTr("允许编码跳帧")
+        selected: root.options.allowEncodeSkipping
+        enabled: root.available && root.options.canSelectEncodeSkipping
+        onChosen: root.bridge.changeEncodeSkipping(!root.options.allowEncodeSkipping)
+    }
+    SettingMenuItem {
+        text: qsTr("允许解码跳帧")
+        selected: root.bridge.allowDecodeSkipping
+        onChosen: root.bridge.allowDecodeSkipping = !root.bridge.allowDecodeSkipping
+    }
+    SettingMenuItem {
+        text: qsTr("允许渲染跳帧")
+        selected: root.bridge.allowRenderSkipping
+        onChosen: root.bridge.allowRenderSkipping = !root.bridge.allowRenderSkipping
+    }
 }

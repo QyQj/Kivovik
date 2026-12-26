@@ -241,6 +241,8 @@ struct DesktopVideo::Impl {
         }
         if (settings.codec != next.codec || settings.preference != next.preference)
             softwareFallback->store(false);
+        if (pipeline && next.allowEncodeSkipping != settings.allowEncodeSkipping)
+            pipeline->setAllowEncodeSkipping(next.allowEncodeSkipping);
         if (switchEncoderRate) pipeline->setFrameRate(next.frameRate);
         else if (encoderFormatChanged(settings, next)
                  || (hardware && next.codec == VideoCodec::hevc && settings.roiEnabled != next.roiEnabled)) restartEncoder();
@@ -349,6 +351,7 @@ struct DesktopVideo::Impl {
                         .regionalChroma = rate.regionalChroma},
                     .desktopSource = settings.capture, .localCursor = settings.localCursor,
                     .allowDynamicResolution = true, .softwareFallback = softwareFallback, .enableRoi = settings.roiEnabled,
+                    .allowEncodeSkipping = settings.allowEncodeSkipping,
                     .externallyScheduled = true, .enableAutoDrs = true, .outputReady = std::move(rate.outputReady),
                     .observeDxgi = std::move(rate.observeDxgi), .authorizeDxgi = std::move(rate.authorizeDxgi)});
             });
@@ -510,6 +513,7 @@ VideoCapabilities DesktopVideo::capabilities(std::string& error, SessionEncoders
     caps.display = impl->display.resolution();
     caps.resolutions = impl->display.resolutions();
     impl->tryGraphics = probeVideoHardware(caps, impl->path, error, known, backend);
+    caps.canSelectEncodeSkipping = impl->tryGraphics;
     impl->hardwareStartupFailed = !impl->tryGraphics;
     impl->hardwareCodecs = caps.hardwareCodecs;
     if (!impl->tryGraphics) error += "; using GDI and FFmpeg software encoding";

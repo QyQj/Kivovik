@@ -87,10 +87,10 @@ SessionService::~SessionService() = default;
 const std::wstring& SessionService::computerName() const { return impl->name; }
 const std::string& SessionService::deviceId() const { return impl->id; }
 
-void SessionService::sendInput(InputEvent event)
+void SessionService::sendInput(InputEvent event, RawMouseSample raw)
 {
     std::lock_guard lock(impl->sessionLifetimeMutex);
-    if (impl->inputSession) impl->inputSession->sendInput(event);
+    if (impl->inputSession) impl->inputSession->sendInput(event, raw);
 }
 
 void SessionService::post(Command command)

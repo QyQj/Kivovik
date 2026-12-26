@@ -49,6 +49,8 @@ export class PresentationQueue {
     }
 
 public:
+    bool allowDecodeSkipping = true;
+
     int size() const { return static_cast<int>(frames.size()); }
     bool empty() const { return frames.empty(); }
     // Even at 144 fps this covers a 120 ms burst. Keep GPU surfaces out of the queue.
@@ -85,7 +87,7 @@ public:
     {
         // Keep the last pair intact and always show a normal step after an omission.
         const bool mustPresent = std::exchange(skippedLast, false);
-        if (mustPresent || frames.size() < 3 || delay <= thin) {
+        if (!allowDecodeSkipping || mustPresent || frames.size() < 3 || delay <= thin) {
             wasBehind = false;
             return {};
         }

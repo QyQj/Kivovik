@@ -136,6 +136,7 @@ struct SessionStatus {
     std::wstring inputMessage;
     MouseMode mode = MouseMode::desktop;
     bool cursorTurnAvailable = true;
+    bool rawTurnAvailable = true;
     VideoReceiveState videoReceiveState = VideoReceiveState::inactive;
     // Before the first settings result both peers use the original wire defaults.
     VideoSettings videoSettings{.capture = CaptureBackend::wgc};
@@ -207,10 +208,10 @@ public:
 
     void setSignInInput(Playback::Route route, std::function<bool()> required);
     void reportSignInError(std::string_view error);
-    void acquireInput(bool cursorTurn = false);
+    void acquireInput(GameTurnMode turnMode = defaultGameTurnMode);
     void releaseInput();
     void chooseMode(MouseMode mode);
-    void sendInput(InputEvent event);
+    void sendInput(InputEvent event, RawMouseSample raw = {});
     void awaitDisplayDevice();
     void setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapabilities hardware = {});
     bool needsInitialCapabilities() const;
@@ -302,7 +303,7 @@ public:
 
     const std::wstring& computerName() const;
     const std::string& deviceId() const;
-    void sendInput(InputEvent event);
+    void sendInput(InputEvent event, RawMouseSample raw = {});
     void post(Command command);
     SessionStatus call(Command command);
     SessionSnapshot snapshot(bool receiveFrame = false);

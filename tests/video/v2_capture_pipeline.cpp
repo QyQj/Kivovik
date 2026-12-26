@@ -473,6 +473,32 @@ void checkV2CapturePipeline()
         "Latest frame carries the exact dirty union across a skipped capture");
     decode(unionFrame, size, false);
 
+    pipeline.setAllowEncodeSkipping(false);
+    pipeline.setPendingMs(100);
+    const auto replaced = pipeline.stats().overwritten;
+    paint(50, 2, 0xff00ff00u);
+    submit();
+    paint(66, 2, 0xffffffffu);
+    pipeline.submitBgra(size, pixels);
+    require(!pipeline.waitFrame(50ms) && pipeline.stats().overwritten == replaced,
+        "Keep a pending frame while the sender is busy");
+    pipeline.setPendingMs(0);
+    for (int i = 0; i < 2; ++i) {
+        const auto frame = take();
+        require(!frame.timing.replaced && frame.dirtyBlocks == 1, "Encode each change in a separate picture");
+        decode(frame, size, false);
+    }
+    pipeline.setPendingMs(100);
+    paint(82, 2, 0xff880000u);
+    submit();
+    paint(98, 2, 0xff008800u);
+    pipeline.submitBgra(size, pixels);
+    require(!pipeline.waitFrame(50ms), "Backpressure holds the next change until skipping is restored");
+    pipeline.setAllowEncodeSkipping(true);
+    waitStats([&](auto stats) { return stats.overwritten > replaced; }, "Re-enable replacement without a new ticket");
+    pipeline.setPendingMs(0);
+    decode(take(), size, false);
+
     pipeline.setEncodedSize(scaled);
     const auto down = take();
     require(down.fullFrameDirty, "DRS switch marks the first smaller frame fully dirty");

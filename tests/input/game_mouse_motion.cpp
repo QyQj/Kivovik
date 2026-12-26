@@ -30,16 +30,34 @@ void checkCursorTurn()
     Playback playback([&](InputEvent event) { applied.push_back(event); return true; });
     constexpr auto right = std::to_underlying(MouseButton::right);
     constexpr InputEvent delta{InputKind::relativeMove, 173, -29, 7};
-    require(playback.apply(delta, true) && applied.back().kind == InputKind::relativeMove
+    require(playback.apply(delta, GameTurnMode::controllerCurve) && applied.back().kind == InputKind::relativeMove
             && playback.apply({InputKind::buttonDown, right})
-            && playback.apply(delta, true) && applied.back().kind == InputKind::cursorDelta
+            && playback.apply(delta, GameTurnMode::controllerCurve) && applied.back().kind == InputKind::cursorDelta
             && applied.back().x == delta.x && applied.back().y == delta.y && applied.back().modeGeneration == 7,
             "Only route held right-button movement through cursor playback, without rescaling");
-    require(playback.apply(delta, false) && applied.back().kind == InputKind::relativeMove
-            && playback.apply({InputKind::absoluteMove, 100, 200}, true) && applied.back().kind == InputKind::absoluteMove
-            && playback.apply({InputKind::buttonUp, right}) && playback.apply(delta, true)
+    require(playback.apply(delta, GameTurnMode::raw) && applied.back().kind == InputKind::rawTurn
+            && applied.back().x == delta.x && applied.back().y == delta.y,
+            "Keep right-drag counts intact for a single plain relative movement");
+    require(playback.apply(delta) && applied.back().kind == InputKind::relativeMove
+            && playback.apply({InputKind::absoluteMove, 100, 200}, GameTurnMode::controllerCurve) && applied.back().kind == InputKind::absoluteMove
+            && playback.apply({InputKind::buttonUp, right}) && playback.apply(delta, GameTurnMode::controllerCurve)
             && applied.back().kind == InputKind::relativeMove, "Keep legacy, desktop and released movement intact");
-    require(!playback.apply({InputKind::cursorDelta, 12, 8}, true), "Disallow external cursor playback events");
+    require(playback.apply(delta, GameTurnMode::raw) && applied.back().kind == InputKind::relativeMove,
+            "Leave normal relative motion unchanged after release");
+    require(!playback.apply({InputKind::cursorDelta, 12, 8}) && !playback.apply({InputKind::rawTurn, 12, 8}),
+            "Disallow external playback-only events");
+    Playback routed;
+    routed.setSignInRoute([](InputEvent event, MouseInjection& result) -> std::optional<bool> {
+        if (event.kind == InputKind::rawTurn)
+            result = {std::chrono::steady_clock::now(), 17, event.x, event.y, event.kind, 1, 1};
+        return true;
+    });
+    require(routed.apply({InputKind::buttonDown, right}) && routed.apply(delta, GameTurnMode::raw)
+            && routed.lastInjection().dx == delta.x && routed.lastInjection().dy == delta.y
+            && routed.lastInjection().costUs == 17 && routed.lastInjection().sent == 1,
+            "Report the actual worker injection with the matching movement");
+    require(routed.apply({InputKind::buttonUp, right}) && !routed.lastInjection().count,
+            "Never reuse a movement timestamp on a skipped or non-movement event");
     std::cout << "Cursor turn: 400 single-pixel steps and one 400-pixel step both land at 1680.\n";
 }
 
@@ -80,7 +98,14 @@ void checkGameMouseTurn()
     require(!turn.anchor() && !turn.update(MouseMode::desktop), "Cancel a pending restore on capture loss");
     turn.press(MouseMode::game, press);
     turn.update(MouseMode::game);
+    require(turn.pressed(), "Track the right button during a game turn");
+    require(!turn.curveDelta({300, 80}) && turn.curveDelta({297, 91}) == std::pair{-3, 11},
+            "Measure the physical pointer movement from the first sample");
+    turn.resetCurve(GameMouseTurn::Position{1280, 720});
+    require(!turn.curveDelta({1280, 720})
+            && turn.curveDelta({1281, 719}) == std::pair{1, -1}, "Ignore local recentering");
     turn.release(now);
+    require(!turn.pressed() && !turn.curveDelta({12, 15}), "Drop the pointer origin on release");
     require(!turn.ignoreRelativeMove(now) && !turn.update(MouseMode::desktop),
             "No stale desktop position when the press starts in game mode");
 }

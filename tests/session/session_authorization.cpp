@@ -138,6 +138,7 @@ void checkChromaSession()
     capabilities.canUseDxgi = true;
     capabilities.canUseH264Roi = true;
     capabilities.canUseHevcRoi = true;
+    capabilities.canSelectEncodeSkipping = true;
     capabilities.canUseVirtualDisplay = true;
     host.publishVideoCapabilities(capabilities);
     waitFor(controller, host, [&] {
@@ -165,6 +166,12 @@ void checkChromaSession()
     original.capture = CaptureBackend::wgc;
     request(original);
     waitFor(controller, host, [&] { return controller.status().videoSettings == original; }, "Initialize WGC explicitly");
+    auto ordered = original;
+    ordered.allowEncodeSkipping = false;
+    request(ordered);
+    waitFor(controller, host, [&] { return controller.status().videoSettings == ordered; }, "Disable encoder replacement");
+    request(original);
+    waitFor(controller, host, [&] { return controller.status().videoSettings == original; }, "Re-enable encoder replacement");
     auto roi = original;
     roi.preference = EncoderPreference::hardware;
     roi.roiEnabled = true;
@@ -300,17 +307,19 @@ void checkChromaSession()
     for (auto codec : {VideoCodec::hevc, VideoCodec::av1}) {
         const auto bit = codecBit(codec);
         settings.codec = codec;
-        const auto reconnect = [&](bool nativeEncoder, bool nativeDecoder) {
+        const auto reconnect = [&](bool nativeEncoder, bool nativeDecoder, bool automatic = false) {
             controller.disconnect();
             waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "End the prior session");
             controller.setDecoderCapabilities(allVideoCodecs, {.native444Codecs = nativeDecoder ? 0u : bit});
             controller.awaitDisplayDevice();
-            controller.connect({"127.0.0.1", port}, host.deviceId(), settings, false);
+            auto preference = settings;
+            if (automatic) preference.codec = VideoCodec::h264;
+            controller.connect({"127.0.0.1", port}, host.deviceId(), preference, automatic);
             waitFor(controller, host, [&] { return controller.status().state == SessionState::controlling; },
                     "Establish control before the display adapter is known");
             require(!host.needsInitialCapabilities(), "Do not negotiate the old display adapter");
             controller.setDecoderCapabilities(allVideoCodecs,
-                {.paired444Codecs = bit, .native444Codecs = nativeDecoder ? bit : 0u});
+                {.codecs = allVideoCodecs, .paired444Codecs = bit, .native444Codecs = nativeDecoder ? bit : 0u});
             waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Reconnect with a saved 4:4:4 preference");
             capabilities.native444Codecs = nativeEncoder ? bit : 0u;
             host.publishVideoCapabilities(capabilities);
@@ -357,6 +366,48 @@ void checkChromaSession()
                         "Present the new format on the same private screen");
             }
         }
+        reconnect(true, true, true);
+        const auto trace = controller.status().traceId;
+        host.resolveVideoSettings(true);
+        controller.confirmVideoChroma(codec, true, true, L"Cannot present the native frame");
+        waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; }, "Retry the auto-selected codec");
+        host.resolveVideoSettings(true);
+        controller.confirmVideoChroma(codec, true);
+        waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Present paired pictures");
+
+        auto resumed = capabilities;
+        resumed.canUseWgc = resumed.canRenderLocalCursor = false;
+        resumed.native444Codecs = 0;
+        host.publishVideoCapabilities(resumed);
+        auto expected = settings;
+        expected.capture = CaptureBackend::dxgi;
+        expected.localCursor = false;
+        require(host.requestedVideoSettings() == expected, "Adapt capture and cursor on resume");
+        host.resolveVideoSettings(true);
+        waitFor(controller, host, [&] {
+            return controller.status().state != SessionState::controlling || controller.status().videoSettings == expected;
+        }, "Receive the resumed settings");
+        require(controller.status().state == SessionState::controlling && controller.status().traceId == trace
+                && controller.status().videoSettings == host.status().videoSettings,
+                "Keep the automatic codec preference and the same session after a paired retry");
+
+        resumed.canUseWgc = resumed.canRenderLocalCursor = true;
+        host.publishVideoCapabilities(resumed);
+        require(host.requestedVideoSettings() == settings, "Restore the preferred capture and cursor");
+        host.resolveVideoSettings(true);
+        waitFor(controller, host, [&] { return controller.status().videoSettings == settings; }, "Resume WGC on the same stream");
+
+        resumed.hardwareCodecs &= ~bit;
+        host.publishVideoCapabilities(resumed);
+        const auto nextCodec = codec == VideoCodec::av1 ? VideoCodec::hevc : VideoCodec::av1;
+        require(host.requestedVideoSettings() && host.requestedVideoSettings()->codec == nextCodec,
+                "Automatic selection can still use the other hardware codec");
+        host.resolveVideoSettings(true);
+        waitFor(controller, host, [&] { return controller.status().videoSettingsPending; }, "Receive the new codec");
+        controller.confirmVideoChroma(nextCodec, false);
+        waitFor(controller, host, [&] { return controller.status().videoSettings.codec == nextCodec; }, "Present the new codec");
+        require(controller.status().traceId == trace, "Changing codec must keep the same stream");
+
         reconnect(true, true);
         host.resolveVideoSettings(false, "Cannot encode the requested size");
         waitFor(controller, host, [&] { return host.requestedVideoSettings() == settings; }, "Retry after native encoder rejection");

@@ -44,7 +44,7 @@ public:
     EncodeStage(CaptureGpu& gpu, const CapturePipelineOptions& options, HANDLE captureWake)
         : gpu_(gpu), config_(options.encoder), encoder_(options),
           wake_(std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr))), slabs_(wake_),
-          captureWake_(captureWake), enableRoi_(options.enableRoi), enableAutoDrs_(options.enableAutoDrs),
+          allowEncodeSkipping_(options.allowEncodeSkipping), captureWake_(captureWake), enableRoi_(options.enableRoi), enableAutoDrs_(options.enableAutoDrs),
           externallyScheduled_(options.externallyScheduled), outputReady_(options.outputReady)
     {
         winrt::check_bool(static_cast<bool>(*wake_));
@@ -60,12 +60,23 @@ public:
         config_.nativeD3d11Device = &gpu.device();
     }
 
+    void setAllowEncodeSkipping(bool allow)
+    {
+        {
+            std::scoped_lock lock(mailbox_);
+            allowEncodeSkipping_ = allow;
+        }
+        if (allow) slotAvailable_.notify_one();
+    }
+
     // Epoch selection, submission, and publication are one transaction.
     template<class Prepare>
     void publish(Prepare prepare)
     {
         {
-            std::scoped_lock lock(mailbox_);
+            std::unique_lock lock(mailbox_);
+            slotAvailable_.wait(lock, [this] { return !latest_ || allowEncodeSkipping_ || stopped_.load(); });
+            if (stopped_.load()) return;
             auto frame = prepare(pickEpoch_);
             if (latest_) {
                 if (frame.size == latest_->size && !frame.roiProbe)
@@ -175,7 +186,11 @@ public:
 
     void stop()
     {
-        stopped_.store(true);
+        {
+            std::scoped_lock lock(mailbox_);
+            stopped_.store(true);
+        }
+        slotAvailable_.notify_one();
         notify();
         frames_.wakeReader();
     }
@@ -243,6 +258,7 @@ private:
         if (!latest_) return {};
         ++pickEpoch_;
         if (latest_->roiProbe) nextProbe_.store(Clock::time_point::max());
+        if (!allowEncodeSkipping_) slotAvailable_.notify_one();
         return std::exchange(latest_, std::nullopt);
     }
 
@@ -505,6 +521,8 @@ private:
     std::mutex errorMutex_;
     std::exception_ptr error_;
     std::mutex mailbox_;
+    std::condition_variable slotAvailable_;
+    bool allowEncodeSkipping_;
     std::uint64_t pickEpoch_ = 0;
     std::optional<PreparedFrame> latest_;
     std::optional<PreparedFrame> lastEncoded_;

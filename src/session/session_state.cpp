@@ -168,6 +168,7 @@ struct Context : QObject {
     std::optional<bool> requestedVideoEncryption;
     InputLink input;
     Playback playback;
+    std::optional<MouseTimingLog> mouseTimings;
     std::mutex playbackMutex;
     std::atomic<int> maxInputPlaybackUs{-1};
     std::atomic<bool> hostInputCaptured{};
@@ -215,7 +216,7 @@ struct Context : QObject {
     Clock::time_point lastCursorSample{};
     std::uintptr_t lastCursorHandle = 0;
     bool peerSystemArrow = false;
-    bool cursorTurn = false; // Fixed for the lifetime of the current input worker.
+    std::optional<GameTurnMode> hostTurn; // Fixed for the lifetime of the current input worker.
     bool desktopStarted = false;
     bool peerDesktopUpdates = false;
     bool peerDesktopModes = false;
@@ -234,6 +235,7 @@ struct Context : QObject {
     bool revertingChroma = false;
     bool peerLocalCursor = false;
     bool explicitVideoRequest = false;
+    std::optional<VideoSettings> initialNativeOffer;
     bool recheckDecoder = false;
     bool hostUsingUnconfirmedNative = false;
     Clock::time_point videoSampleStart{};
@@ -304,7 +306,7 @@ struct Context : QObject {
     void publishMode(MouseMode mode, const std::optional<PointerState>& pointer);
     void closeInput();
     void releaseHeldInput();
-    void applyHostInput(InputEvent event, std::uint64_t epoch);
+    void applyHostInput(ReceivedInput event, std::uint64_t epoch);
     void releaseRemoteInput(InputReleaseReason reason);
     void receiveOnHost(InputEvent event);
     void receiveOnController(InputEvent event, bool releaseAck);

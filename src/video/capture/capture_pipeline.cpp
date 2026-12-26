@@ -57,7 +57,7 @@ struct CapturePipeline::Impl {
             runStage("encode", [&] { encode_.run(); });
         });
         captureThread_ = std::jthread([this](std::stop_token stop) {
-            const std::stop_callback notify(stop, [this] { SetEvent(wake_->get()); });
+            const std::stop_callback notify(stop, [this] { encode_.stop(); SetEvent(wake_->get()); });
             runStage("capture/preprocess", [&] { capture(stop); });
         });
     }
@@ -448,6 +448,7 @@ void CapturePipeline::submitGpuFrame(DisplayResolution size, std::uint64_t seque
 bool CapturePipeline::restoreLocalCursor() { return impl_->restoreLocalCursor(); }
 void CapturePipeline::setEncodedSize(DisplayResolution size) { impl_->setSize(size); }
 void CapturePipeline::setFrameRate(int frameRate) { impl_->setFrameRate(frameRate); }
+void CapturePipeline::setAllowEncodeSkipping(bool allow) { impl_->output().setAllowEncodeSkipping(allow); }
 // Kept for existing callers. Static ROI no longer schedules an encoding pass.
 void CapturePipeline::setRefinementPending(bool) {}
 

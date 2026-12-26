@@ -33,7 +33,7 @@ public:
     std::uint32_t generation() const;
     void reset();
     void suspend();
-    std::optional<bool> input(InputEvent event);
+    std::optional<bool> input(InputEvent event, MouseInjection& injection);
     VideoCapabilities capabilities(std::string& diagnostics);
     std::optional<EncodedVideoFrame> capture(VideoSettings settings, const VideoCaptureRate& rate,
                                              std::optional<CapturePickup>& pickup);

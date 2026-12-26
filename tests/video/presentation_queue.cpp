@@ -122,6 +122,13 @@ void checkPresentationQueue()
     queue.clear();
     for (int id = 1; id <= 20; ++id) append(id);
     require(queue.full(), "Bound compressed frame memory");
+    queue.allowDecodeSkipping = false;
+    for (int id = 1; id <= 20; ++id) take(start + 500ms, 0, id);
+    queue.clear();
+    for (int id = 1; id <= 5; ++id) append(id);
+    take(start + 500ms, 0, 1);
+    queue.allowDecodeSkipping = true;
+    take(start + 500ms, 1, 3);
     queue.clear();
     require(queue.empty() && queue.deadline(start, 60, 0, start) == start,
         "Clearing a stream cancels both old output and timing");

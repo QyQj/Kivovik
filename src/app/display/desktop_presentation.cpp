@@ -44,6 +44,7 @@ struct DesktopPresentation::Impl : QObject {
     const QString& stats() const { return videoStats; }
     const CodecLoad& codecLoad() const { return displayedLoad; }
 
+    void setFrameSkipping(bool allowDecode, bool allowRender);
     void resetVideo();
     void decodeDesktop(EncodedVideoFrame frame);
     void sampleDesktopStats(std::string_view surfaceCursor);
@@ -96,6 +97,7 @@ private:
         std::optional<std::tuple<VideoCodec, bool, bool>> confirmChroma;
         std::shared_ptr<AudioSync> audioSync;
         std::string signInTrace;
+        bool resumePresentation = false;
     };
     struct QueuedPresent {
         DecodedVideoFrame image;
@@ -114,6 +116,7 @@ private:
     std::optional<WindowSubmission> pendingSwap;
     std::optional<WindowSubmission> syncingSwap;
     PresentationQueue presentationQueue;
+    bool allowRenderSkipping = true;
     QTimer presentationTimer;
     std::optional<QueuedPresent> queuedPresent;
     VideoClock::duration longestGap{};
@@ -135,6 +138,7 @@ private:
     void updateDiagnosticText(const QString& value);
     void reportFrame(const PresentationTiming& timing, std::string_view event);
     void discardPresentations();
+    bool deferUntilSwap();
     void pumpPresentation();
     void startDecode();
     void commitPresentation(QueuedPresent next, VideoClock::time_point now);
@@ -268,6 +272,11 @@ void DesktopPresentation::Impl::observeWindow(QQuickWindow* window, bool allowRe
         session.controllerProgress().swappedFrame.store(swapped->timing.frame.number, std::memory_order_relaxed);
         if (swapped->audioSync)
             swapped->audioSync->swapped(std::uint32_t(swapped->timing.frame.number), VideoClock::now());
+        if (swapped->resumePresentation) {
+            QMetaObject::invokeMethod(this, [this, epoch = swapped->epoch] {
+                if (epoch == videoEpoch) pumpPresentation();
+            }, Qt::QueuedConnection);
+        }
         const auto swapWaitMs = streamElapsedMs(swapped->submitted, VideoClock::now());
         if (swapWaitMs >= streamStallMs || (swapWaitMs >= streamStallMs / 2
             && swapped->timing.outputGapMs >= streamStallMs && swapped->timing.gapEvent() == "source_wait")) {
@@ -461,10 +470,28 @@ void DesktopPresentation::Impl::discardPresentations()
     queuedPresent.reset();
 }
 
+void DesktopPresentation::Impl::setFrameSkipping(bool allowDecode, bool allowRender)
+{
+    presentationQueue.allowDecodeSkipping = allowDecode;
+    allowRenderSkipping = allowRender;
+    if (queuedPresent) pumpPresentation();
+}
+
+bool DesktopPresentation::Impl::deferUntilSwap()
+{
+    if (allowRenderSkipping) return false;
+    // Arm the wake-up under the same lock that moves the submission to the render thread.
+    std::lock_guard lock(swapMutex);
+    auto& previous = pendingSwap ? pendingSwap : syncingSwap;
+    if (!previous) return false;
+    previous->resumePresentation = true;
+    return true;
+}
+
 void DesktopPresentation::Impl::pumpPresentation()
 {
     if (!controlling() || remoteMinimized || !displayReady) return;
-    if (queuedPresent) {
+    if (queuedPresent && !deferUntilSwap()) {
         const auto now = VideoClock::now();
         const auto& timing = queuedPresent->timing.frame;
         const auto due = presentationQueue.deadline(now, queuedPresent->fps,
@@ -597,7 +624,7 @@ void DesktopPresentation::Impl::commitPresentation(QueuedPresent next, VideoCloc
     const auto previousFrame = session.controllerProgress().submittedFrame.load(std::memory_order_relaxed);
     if (lastDesktopFrame != VideoClock::time_point{} && previousFrame > 0 && timing.frame.number > previousFrame)
         timing.skippedOutputFrames = timing.frame.number - previousFrame - 1;
-    if (remoteDisplay && remoteDisplay->isExposed()) {
+    if (remoteDisplay && (remoteDisplay->isExposed() || !allowRenderSkipping)) {
         std::lock_guard lock(swapMutex);
         const auto confirmChroma = next.streamStart || view.videoSettingsPending
             ? std::optional{std::tuple{next.codec, next.chroma444, next.native444}}
@@ -842,6 +869,10 @@ const QString& DesktopPresentation::message() const { return impl->message(); }
 const QString& DesktopPresentation::diagnostics() const { return impl->diagnostics(); }
 const QString& DesktopPresentation::stats() const { return impl->stats(); }
 const CodecLoad& DesktopPresentation::codecLoad() const { return impl->codecLoad(); }
+void DesktopPresentation::setFrameSkipping(bool allowDecode, bool allowRender)
+{
+    impl->setFrameSkipping(allowDecode, allowRender);
+}
 void DesktopPresentation::resetVideo() { impl->resetVideo(); }
 void DesktopPresentation::decodeDesktop(EncodedVideoFrame frame) { impl->decodeDesktop(std::move(frame)); }
 void DesktopPresentation::sampleDesktopStats(std::string_view surfaceCursor) { impl->sampleDesktopStats(surfaceCursor); }

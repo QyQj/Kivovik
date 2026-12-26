@@ -303,12 +303,14 @@ void checkInputRejection()
     static_assert(mouseModeForPointer(MouseMode::desktop, hidden, MouseMode::game) == MouseMode::desktop);
 
     std::vector<InputKind> submitted;
-    std::promise<void> dragEnded, turnApplied;
+    std::promise<void> dragEnded, turnApplied, rawApplied;
     Session controller(L"rejection-controller");
     Session host(L"rejection-host", [&](InputEvent event) {
         submitted.push_back(event.kind);
         if (event.kind == InputKind::buttonUp && submitted.size() == 7) dragEnded.set_value();
         if (event.kind == InputKind::cursorDelta) turnApplied.set_value();
+        if (event.kind == InputKind::rawTurn && event.x == 24 && event.y == -8)
+            rawApplied.set_value();
         return event.kind != InputKind::relativeMove;
     }, AuthorizationPolicy::explicitApproval);
     const auto port = freePort();
@@ -344,10 +346,11 @@ void checkInputRejection()
             "Keep each mouse position before its button on a fresh capture");
 
     controller.chooseMode(MouseMode::game);
-    controller.acquireInput(true);
+    controller.acquireInput(GameTurnMode::controllerCurve);
     waitFor(controller, host, [&] { return controller.status().capture == CaptureState::captured; },
             "Acquire with cursor-based right turns");
-    require(controller.status().cursorTurnAvailable && controller.status().mode == MouseMode::game,
+    require(controller.status().cursorTurnAvailable
+            && controller.status().mode == MouseMode::game,
             "Confirm cursor playback support and game mode");
     controller.sendInput({InputKind::buttonDown, std::to_underlying(MouseButton::right)});
     controller.sendInput({InputKind::relativeMove, 27, -9});
@@ -358,5 +361,20 @@ void checkInputRejection()
     require(submitted.size() == 10 && submitted[7] == InputKind::buttonDown
             && submitted[8] == InputKind::cursorDelta && submitted[9] == InputKind::buttonUp,
             "Deliver exactly one cursor turn before releasing the held button");
+
+    controller.acquireInput();
+    waitFor(controller, host, [&] { return controller.status().capture == CaptureState::captured; },
+            "Reacquire with raw right turns by default");
+    require(controller.status().rawTurnAvailable, "Confirm plain relative playback support");
+    controller.sendInput({InputKind::buttonDown, std::to_underlying(MouseButton::right)});
+    controller.sendInput({InputKind::relativeMove, 24, -8});
+    require(rawApplied.get_future().wait_for(1s) == std::future_status::ready,
+            "Deliver raw counts without timing or cursor conversion");
+    controller.releaseInput();
+    waitFor(controller, host, [&] { return controller.status().capture == CaptureState::released; },
+            "Release raw input");
+    require(submitted.size() == 13 && submitted[10] == InputKind::buttonDown
+            && submitted[11] == InputKind::rawTurn && submitted[12] == InputKind::buttonUp,
+            "Deliver one raw movement between the right button edges");
 }
 }

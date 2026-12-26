@@ -114,6 +114,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     if (udpTimings) udpTimings->add("end", udpTimings->us(Clock::now()));
     udpTimings.reset();
     initialVideo.reset();
+    initialNativeOffer.reset();
     automaticCodecDecoders.reset();
     frameNumber = 0;
     lastFrame = {};

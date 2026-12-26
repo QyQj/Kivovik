@@ -60,7 +60,7 @@ private:
             .dxgi = caps.canUseDxgi, .wgc = caps.canUseWgc,
             .h264Roi = caps.canUseH264Roi, .hevcRoi = caps.canUseHevcRoi,
             .native444Codecs = caps.native444Codecs, .virtualDisplay = caps.canUseVirtualDisplay,
-            .localCursor = caps.canRenderLocalCursor && data.user};
+            .localCursor = caps.canRenderLocalCursor && data.user, .canSelectEncodeSkipping = caps.canSelectEncodeSkipping};
         std::copy_n(diagnostics.data(), std::min(diagnostics.size(), reply.error.size() - 1), reply.error.data());
         return reply;
     }
@@ -71,6 +71,7 @@ private:
         if (!rate.outputOnly) {
             if (request.codec > std::to_underlying(VideoCodec::av1)
                 || request.preference > std::to_underlying(EncoderPreference::software)
+                || request.preserveEncodeFrames > 1
                 || request.captureBackend > std::to_underlying(CaptureBackend::dxgi)
                 || request.targetBitrate < minEncoderBitrate || request.targetBitrate > maxVideoBitrate
                 || request.captureRate < 1 || request.captureRate > maxDesktopFrameRate
@@ -79,7 +80,7 @@ private:
                 .codec = VideoCodec(request.codec), .preference = EncoderPreference(request.preference),
                 .localCursor = data.user && request.localCursor, .frameRate = request.frameRate, .chroma444 = request.chroma != 0,
                 .capture = CaptureBackend(request.captureBackend), .roiEnabled = request.roi != 0,
-                .native444 = request.native444 != 0};
+                .native444 = request.native444 != 0, .allowEncodeSkipping = !request.preserveEncodeFrames};
             if (!supportedVideoSettings(*capabilities, settings))
                 throw std::runtime_error("当前 Windows 桌面不支持当前画面设置。");
             rate = VideoCaptureRate{.bitrate = request.targetBitrate, .frameRate = request.captureRate,

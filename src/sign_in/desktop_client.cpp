@@ -117,6 +117,8 @@ struct DesktopClient::Impl {
                     reply.hevcRoi = wgc.hevcRoi;
                 }
                 reply.localCursor &= wgc.localCursor;
+                if (reply.dxgi) reply.canSelectEncodeSkipping &= wgc.canSelectEncodeSkipping;
+                else reply.canSelectEncodeSkipping = wgc.canSelectEncodeSkipping;
             }
         }
         offeredDesktop = active;
@@ -132,6 +134,7 @@ struct DesktopClient::Impl {
         caps.canSelectVideoEncryption = system.user;
         caps.canUseDxgi = reply.dxgi != 0;
         caps.canUseWgc = reply.wgc != 0;
+        caps.canSelectEncodeSkipping = reply.canSelectEncodeSkipping == 1;
         caps.canUseVirtualDisplay = reply.virtualDisplay != 0;
         caps.paired444Codecs = reply.paired;
         caps.native444Codecs = reply.native444Codecs;
@@ -195,7 +198,7 @@ void DesktopClient::suspend()
     impl->close();
 }
 
-std::optional<bool> DesktopClient::input(InputEvent event)
+std::optional<bool> DesktopClient::input(InputEvent event, MouseInjection& injection)
 {
     if (!managed() && !impl->locked) return {};
     const bool release = event.kind == InputKind::keyUp || event.kind == InputKind::buttonUp;
@@ -215,6 +218,7 @@ std::optional<bool> DesktopClient::input(InputEvent event)
         exchange->close();
         return release;
     }
+    injection = data.injection;
     return data.accepted;
 }
 
@@ -292,6 +296,7 @@ std::optional<EncodedVideoFrame> DesktopClient::capture(VideoSettings settings, 
         .preference = std::to_underlying(settings.preference), .captureBackend = std::to_underlying(settings.capture),
         .chroma = settings.chroma444, .native444 = settings.native444, .roi = settings.roiEnabled,
         .refresh = rate.recovery.has_value(), .retryHardware = rate.retryHardware, .regional = rate.regionalChroma,
+        .preserveEncodeFrames = !settings.allowEncodeSkipping,
         .localCursor = settings.localCursor && impl->capture->state().user,
         .recovery = rate.recovery.value_or(VideoRecovery{}), .pendingMs = rate.pendingMs, .budget = rate.budget};
     const auto reply = impl->request(impl->capture, request);

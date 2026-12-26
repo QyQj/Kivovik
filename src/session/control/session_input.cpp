@@ -7,6 +7,7 @@ module;
 module kivovik.session;
 
 import :state;
+import :mouse_packets;
 import kivovik.sign_in;
 import :identity;
 import std;
@@ -54,9 +55,11 @@ quint16 session_detail::Context::openInput(const QByteArray& secret)
     InputMasterKey keys;
     std::memcpy(keys.data(), secret.constData(), keys.size());
     const auto port = input.open(localAddress().toString().toStdString(),
-                                 peerAddress().toString().toStdString(), keys, incoming);
+                                 peerAddress().toString().toStdString(), keys, incoming,
+                                 traceMousePackets(incoming, view.traceId));
     if (port && incoming) {
-        input.setReceiveHandler([this, epoch = inputEpoch](InputEvent event) { applyHostInput(event, epoch); });
+        mouseTimings.emplace(view.traceId);
+        input.setReceiveHandler([this, epoch = inputEpoch](ReceivedInput event) { applyHostInput(event, epoch); });
     } else if (port) {
         input.setReceiveHandler([](InputEvent) {}); // The controller consumes only ACKs.
     }
@@ -70,7 +73,8 @@ void session_detail::Context::sendInputProtocol(InputEvent event, bool releaseAc
     if (event.kind == InputKind::acquired) {
         message.insert("desktopPositions", true);
         message.insert("supportsCursorTurn", true);
-        message.insert("cursorTurnFences", cursorTurn);
+        message.insert("supportsRawTurn", true);
+        message.insert("cursorTurnFences", hostTurn.has_value());
     }
     sendControl(message);
 }
@@ -105,6 +109,7 @@ void session_detail::Context::closeInput()
     }
     hostInputCaptured = false;
     input.close();
+    mouseTimings.reset();
 }
 
 void session_detail::Context::releaseHeldInput()
@@ -113,7 +118,7 @@ void session_detail::Context::releaseHeldInput()
     keysNeedRelease = !playback.releaseAll();
 }
 
-void session_detail::Context::applyHostInput(InputEvent event, std::uint64_t epoch)
+void session_detail::Context::applyHostInput(ReceivedInput event, std::uint64_t epoch)
 {
     {
         std::lock_guard lock(playbackMutex);
@@ -123,8 +128,13 @@ void session_detail::Context::applyHostInput(InputEvent event, std::uint64_t epo
                 || (event.kind == InputKind::relativeMove) != (hostInputMode == MouseMode::game)) return;
         }
         const auto start = Clock::now();
-        const bool applied = playback.apply(event, cursorTurn);
-        const auto elapsedUs = static_cast<int>((Clock::now() - start) / std::chrono::microseconds(1));
+        const bool applied = playback.apply(event, hostTurn);
+        const auto end = Clock::now();
+        const auto elapsedUs = static_cast<int>((end - start) / std::chrono::microseconds(1));
+        if (event.kind == InputKind::relativeMove && playback.lastInjection().count)
+            mouseTimings->add(playback.lastInjection(), event, start, end);
+        if (event.kind == InputKind::buttonUp && event.x == std::to_underlying(MouseButton::right))
+            mouseTimings->flush();
         if (elapsedUs > maxInputPlaybackUs.load(std::memory_order_relaxed))
             maxInputPlaybackUs.store(elapsedUs, std::memory_order_relaxed);
         if (applied) return;
@@ -294,14 +304,19 @@ bool session_detail::Context::handleInputControl(const QJsonObject& message)
             releaseRemoteInput(InputReleaseReason::transportFailed);
             return true;
         }
-        cursorTurn = message.value("cursorTurn").toBool();
-        input.setPeerPort(static_cast<quint16>(port), false, cursorTurn && message.value("cursorTurnFences").toBool());
+        const bool fences = message.value("cursorTurnFences").toBool();
+        if (message.value("cursorTurn").toBool()) hostTurn = GameTurnMode::controllerCurve;
+        else if (fences && (message.value("rawTurn").toBool() || message.value("splitTurn").toBool()))
+            hostTurn = GameTurnMode::raw;
+        else hostTurn.reset();
+        input.setPeerPort(static_cast<quint16>(port), false, fences && hostTurn.has_value());
         peerSystemArrow = message.value("systemArrow").toBool();
         event.x = localPort;
     } else if (!incoming && event.kind == InputKind::acquired) {
         if (event.x < 1 || event.x > 65535) return false;
         if (view.capture == CaptureState::acquiring) {
             view.cursorTurnAvailable = message.value("supportsCursorTurn").toBool();
+            view.rawTurnAvailable = message.value("supportsRawTurn").toBool();
             input.setPeerPort(static_cast<quint16>(event.x), message.value("desktopPositions").toBool(),
                               message.value("cursorTurnFences").toBool());
         }
@@ -353,7 +368,7 @@ void Session::setSignInInput(Playback::Route route, std::function<bool()> requir
     impl->signInRequired = std::move(required);
 }
 
-void Session::acquireInput(bool cursorTurn)
+void Session::acquireInput(GameTurnMode turnMode)
 {
     if (impl->view.state != SessionState::controlling
         || impl->reconnect || impl->view.capture != CaptureState::released) return;
@@ -369,7 +384,9 @@ void Session::acquireInput(bool cursorTurn)
     impl->view.capture = CaptureState::acquiring;
     impl->sendControl({{"type", "input"}, {"kind", static_cast<int>(InputKind::acquire)},
                        {"port", port}, {"keys", session_detail::Context::hexField(secret)},
-                       {"systemArrow", true}, {"cursorTurn", cursorTurn}, {"cursorTurnFences", cursorTurn}});
+                       {"systemArrow", true}, {"cursorTurnFences", true},
+                       {"cursorTurn", turnMode == GameTurnMode::controllerCurve},
+                       {"rawTurn", turnMode == GameTurnMode::raw}});
 }
 
 void Session::releaseInput()
@@ -386,13 +403,13 @@ void Session::chooseMode(MouseMode mode)
     impl->sendInputProtocol({InputKind::chooseMode, std::to_underlying(mode)});
 }
 
-void Session::sendInput(InputEvent event)
+void Session::sendInput(InputEvent event, RawMouseSample raw)
 {
     auto& state = *impl;
     std::lock_guard lock(state.inputSendMutex);
     if (!state.inputSendActive) return;
     event.modeGeneration = state.inputGeneration;
-    if (state.input.send(event)) {
+    if (state.input.send(event, raw)) {
         const bool key = event.kind == InputKind::keyDown || event.kind == InputKind::keyUp;
         auto& pressed = key ? state.sentKeysDown : state.sentButtonsDown;
         if (event.kind == InputKind::keyDown || event.kind == InputKind::buttonDown) pressed.insert(event.x);

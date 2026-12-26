@@ -145,6 +145,7 @@ begin
     Log(Output.StdOut[I]);
     if Copy(Output.StdOut[I], 1, 12) = 'OlderDriver=' then OldDriver := Copy(Output.StdOut[I], 13, MaxInt);
     if Copy(Output.StdOut[I], 1, 7) = 'Backup=' then BackupDirectory := Copy(Output.StdOut[I], 8, MaxInt);
+    if Output.StdOut[I] = 'DisplayConfigured' then DisplayConfigured := True;
     if Output.StdOut[I] = 'ExternalConfig' then ExternalConfig := True;
     if Pos('DisplayUnavailable=', Output.StdOut[I]) = 1 then DisplayUnavailable := True;
     if Output.StdOut[I] = 'LegacyInstall' then LegacyInstall := True;
@@ -171,8 +172,8 @@ var
   OldVersion, NewVersion: Int64;
 begin
   OldDriver := '';
-  DisplayConfigured := RegKeyExists(HKLM64, 'SOFTWARE\Kivovik.Setup');
-  EnableDisplay := WizardIsTaskSelected('virtualdisplay') and not DisplayConfigured;
+  EnableDisplay := WizardIsTaskSelected('virtualdisplay');
+  DisplayConfigured := False;
   UpgradeDriver := False;
   UsePrivatePath := False;
   ExternalConfig := False;
@@ -194,7 +195,7 @@ begin
     Exit;
   end;
   FindUnchangedFiles;
-  if not EnableDisplay then Exit;
+  if not EnableDisplay or DisplayConfigured then Exit;
   if DisplayUnavailable then begin
     EnableDisplay := False;
     SuppressibleMsgBox('无法检查已安装的 MttVDD 版本。本次仅安装主程序，保留现有驱动和配置。', mbInformation, MB_OK, IDOK);
@@ -238,7 +239,8 @@ begin
     if not Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'ClientAccess') then
       RaiseException('无法更新主界面登录任务和配置读取权限，请重新运行安装包。');
     Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Firewall');
-    if DisplayConfigured then
+    if DisplayConfigured or (not WizardIsTaskSelected('virtualdisplay') and
+       RegKeyExists(HKLM64, 'SOFTWARE\Kivovik.Setup')) then
       Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'MigrateDisplay')
     else if EnableDisplay then
       Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Driver');

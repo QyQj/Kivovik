@@ -8,10 +8,20 @@ import std;
 
 namespace kivovik {
 namespace {
-bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons)
+bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, MouseInjection& injection)
 {
     INPUT input{};
     input.type = INPUT_MOUSE;
+    const auto move = [&] {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        const auto sent = SendInput(1, &input, sizeof(input));
+        const auto error = GetLastError();
+        injection = {start, (Clock::now() - start) / std::chrono::microseconds(1),
+                     event.x, event.y, event.kind, 1, sent};
+        if (sent != 1) SetLastError(error);
+        return sent == 1;
+    };
     switch (event.kind) {
     case InputKind::absoluteMove:
         input.mi.dx = event.x;
@@ -30,13 +40,15 @@ bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons)
         input.mi.dx = *x;
         input.mi.dy = *y;
         input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-        break;
+        return move();
     }
+    case InputKind::rawTurn:
     case InputKind::relativeMove:
         input.mi.dx = event.x;
         input.mi.dy = event.y;
-        input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
-        break;
+        input.mi.dwFlags = MOUSEEVENTF_MOVE;
+        if (event.kind == InputKind::relativeMove) input.mi.dwFlags |= MOUSEEVENTF_MOVE_NOCOALESCE;
+        return move();
     case InputKind::keyDown:
     case InputKind::keyUp:
         input.type = INPUT_KEYBOARD;
@@ -93,16 +105,17 @@ Playback::Playback(Submit callback) : submit(std::move(callback))
 {
     if (!submit) submit = [this](InputEvent event) {
         if (signIn) {
-            if (const auto result = signIn(event)) return *result;
+            if (const auto result = signIn(event, injection)) return *result;
         }
-        return submitWindows(event, buttons);
+        return submitWindows(event, buttons, injection);
     };
 }
 
 Playback::~Playback() { releaseAll(); }
 
-bool Playback::apply(InputEvent event, bool cursorTurn)
+bool Playback::apply(InputEvent event, std::optional<GameTurnMode> turnMode)
 {
+    injection = {};
     switch (event.kind) {
     case InputKind::keyDown:
     case InputKind::keyUp:
@@ -126,9 +139,13 @@ bool Playback::apply(InputEvent event, bool cursorTurn)
     case InputKind::relativeMove:
         if (event.x < -maxRelativeMoveCounts || event.x > maxRelativeMoveCounts
             || event.y < -maxRelativeMoveCounts || event.y > maxRelativeMoveCounts) return false;
-        if (cursorTurn && buttons.contains(std::to_underlying(MouseButton::right))) {
-            if (!event.x && !event.y) return true;
-            event.kind = InputKind::cursorDelta;
+        if (buttons.contains(std::to_underlying(MouseButton::right))) {
+            if (turnMode == GameTurnMode::raw) {
+                event.kind = InputKind::rawTurn;
+            } else if (turnMode == GameTurnMode::controllerCurve) {
+                if (!event.x && !event.y) return true;
+                event.kind = InputKind::cursorDelta;
+            }
         }
         return submit(event);
     case InputKind::wheel:

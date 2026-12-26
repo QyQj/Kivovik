@@ -82,6 +82,7 @@ struct VideoCapabilities {
     bool canUseVirtualDisplay = false;
     bool signInOnly = false;
     bool canUseWgc = true;
+    bool canSelectEncodeSkipping = false;
 
     constexpr CaptureBackend selectCapture(CaptureBackend requested) const
     {
@@ -119,6 +120,7 @@ struct VideoSettings {
     bool native444 = false;
 
     std::optional<VirtualDisplayMode> virtualDisplay;
+    bool allowEncodeSkipping = true;
 
     constexpr void selectChromaPath(const VideoCapabilities& caps)
     {
@@ -178,6 +180,7 @@ inline bool supportedVideoSettings(const VideoCapabilities& capabilities, VideoS
 {
     if (!validVideoSettings(settings) || settings.capture != capabilities.selectCapture(settings.capture)
         || (settings.roiEnabled && !capabilities.supportsAmfRoi(settings.codec))
+        || (!capabilities.canSelectEncodeSkipping && !settings.allowEncodeSkipping)
         || (!capabilities.canSelectFrameRate && settings.frameRate != defaultDesktopFrameRate)
         || (!capabilities.canRenderLocalCursor && settings.localCursor)) return false;
     if (settings.virtualDisplay) {
@@ -209,6 +212,7 @@ constexpr VideoCodec defaultVideoCodec(const VideoCapabilities& caps, EncoderPre
 inline VideoSettings selectVideoPreferences(VideoSettings settings, const VideoCapabilities& caps,
                                              bool automaticCodec = false, bool keepVirtualDisplay = false)
 {
+    if (!caps.canSelectEncodeSkipping) settings.allowEncodeSkipping = true;
     if (!caps.canSelectFrameRate) settings.frameRate = defaultDesktopFrameRate;
     settings.localCursor &= caps.canRenderLocalCursor;
     settings.capture = caps.selectCapture(settings.capture);
@@ -531,6 +535,7 @@ struct CapturePipelineOptions {
     std::shared_ptr<const EncoderRegistry> registry;
     std::shared_ptr<std::atomic<bool>> softwareFallback;
     bool enableRoi = false;
+    bool allowEncodeSkipping = true;
     bool externallyScheduled = false;
     bool enableAutoDrs = false;
     // Called by the encoder thread after publishing a frame.
@@ -578,6 +583,7 @@ public:
     void submitGpuFrame(DisplayResolution size, std::uint64_t sequence);
     void setEncodedSize(DisplayResolution size);
     void setFrameRate(int frameRate);
+    void setAllowEncodeSkipping(bool allow);
     bool restoreLocalCursor();
     void setRefinementPending(bool pending);
     void setPendingMs(double pendingMs);

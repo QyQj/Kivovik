@@ -2,18 +2,17 @@ module;
 #include <windows.h>
 #include <QAbstractNativeEventFilter>
 #include <QCursor>
-#include <QGuiApplication>
 #include <QPixmap>
 #include <QPointer>
 #include <QQuickItem>
 #include <QQuickWindow>
-#include <QTimer>
+#include <QObject>
 
 module kivovik.remote_input;
 
 import kivovik.session;
 import kivovik.desktop_presentation;
-import kivovik.game_mouse_motion;
+import :raw_mouse;
 import kivovik.game_mouse_turn;
 import kivovik.keyboard_route;
 import :keyboard;
@@ -26,7 +25,7 @@ struct RemoteInput::Impl : QAbstractNativeEventFilter {
                 QString& localMessage, std::function<void()> notifyStatus);
     ~Impl() override
     {
-        setRawInput(false);
+        rawMouse.stop();
         releaseCursorClip();
     }
 
@@ -36,7 +35,7 @@ struct RemoteInput::Impl : QAbstractNativeEventFilter {
         areaConnections = {};
         captureArea = area;
         if (!area) {
-            setRawInput(false);
+            rawMouse.stop();
             gameTurn.reset();
             releaseCursorClip();
             return;
@@ -44,29 +43,27 @@ struct RemoteInput::Impl : QAbstractNativeEventFilter {
         const auto refresh = [this] {
             if (needsCursorClip()) updateCursorClip();
         };
-        areaConnections[0] = QObject::connect(area, &QQuickItem::widthChanged, &relativeMoveTimer, refresh);
-        areaConnections[1] = QObject::connect(area, &QQuickItem::heightChanged, &relativeMoveTimer, refresh);
-        areaConnections[2] = QObject::connect(area, &QQuickItem::xChanged, &relativeMoveTimer, refresh);
-        areaConnections[3] = QObject::connect(area, &QQuickItem::yChanged, &relativeMoveTimer, refresh);
+        areaConnections[0] = QObject::connect(area, &QQuickItem::widthChanged, &surfaceContext, refresh);
+        areaConnections[1] = QObject::connect(area, &QQuickItem::heightChanged, &surfaceContext, refresh);
+        areaConnections[2] = QObject::connect(area, &QQuickItem::xChanged, &surfaceContext, refresh);
+        areaConnections[3] = QObject::connect(area, &QQuickItem::yChanged, &surfaceContext, refresh);
     }
     void enterSurface();
     void release();
     KeyboardCapture keyboard;
     void reset()
     {
-        setRawInput(false);
+        rawMouse.stop();
         sizingOrMoving = false;
         releaseCursorClip();
         keyboard.release();
         resumeCapture = autoCapturePending = false;
         gameTurn.reset();
-        relativeMoveTimer.stop();
-        gameMouseMotion.reset();
     }
     void takeInputWhenReady();
     void updateState();
-    int gameMouseSpeedPercent() const { return gameMouseMotion.speedPercent(); }
-    void setGameMouseSpeedPercent(int percent) { gameMouseMotion.setSpeedPercent(percent); }
+    int gameMouseSpeedPercent() const { return rawMouse.speedPercent(); }
+    void setGameMouseSpeedPercent(int percent) { rawMouse.setSpeedPercent(percent); }
     void pointer(double x, double y);
     void button(int value, bool down);
     void wheel(int vertical, int horizontal);
@@ -74,7 +71,7 @@ struct RemoteInput::Impl : QAbstractNativeEventFilter {
     bool capturing() const { return resumeCapture && view.capture == CaptureState::captured; }
     bool engaged() const { return resumeCapture && (capturing() || view.capture == CaptureState::acquiring); }
     bool gameMouse() const { return view.mode == MouseMode::game; }
-    bool canReadRawInput() const { return rawInputAvailable; }
+    bool canReadRawInput() const { return rawMouse.available(); }
 
 private:
     friend class RemoteInput;
@@ -87,12 +84,12 @@ private:
     bool autoCapturePending = false;
     bool resumeCapture = false;
     HWND nativeWindow = nullptr;
-    bool rawInputAvailable = false;
-    bool cursorTurn = true;
-    GameMouseMotion gameMouseMotion;
+    RawMouseCapture rawMouse;
+    GameTurnMode preferredTurn = defaultGameTurnMode;
+    GameTurnMode activeTurn = preferredTurn;
     GameMouseTurn gameTurn;
     InputEvent desktopPosition{InputKind::absoluteMove};
-    QTimer relativeMoveTimer;
+    QObject surfaceContext;
     bool surfaceCursorActive = false;
     bool cursorClipped = false;
     bool sizingOrMoving = false;
@@ -104,27 +101,22 @@ private:
     bool canCapture() const;
     bool surfaceContainsCursor() const;
     QPointF areaPosition(const InputEvent& position) const;
-    void setRawInput(bool enabled);
+    bool controllerCurve() const
+    {
+        return activeTurn == GameTurnMode::controllerCurve && view.cursorTurnAvailable
+            && gameMouse() && gameTurn.pressed();
+    }
     void updateGameTurn();
     void updateCursorClip();
     void releaseCursorClip();
     bool nativeEventFilter(const QByteArray& eventType, void* message, qintptr* result) override;
-    void flushRelativeMove();
     void sendInput(InputEvent event);
 };
 
 RemoteInput::Impl::Impl(SessionService& session, SessionStatus& status, const DesktopPresentation& presentation,
                          QString& localMessage, std::function<void()> notifyStatus)
     : session(session), view(status), presentation(presentation), localMessage(localMessage),
-      notifyStatus(std::move(notifyStatus))
-{
-    relativeMoveTimer.setTimerType(Qt::PreciseTimer);
-    relativeMoveTimer.setSingleShot(true);
-    QObject::connect(&relativeMoveTimer, &QTimer::timeout, &relativeMoveTimer, [this] {
-        if (capturing() && gameMouse()) flushRelativeMove();
-        else gameMouseMotion.reset();
-    });
-}
+      notifyStatus(std::move(notifyStatus)), rawMouse(session) {}
 
 bool RemoteInput::Impl::canCapture() const
 {
@@ -142,12 +134,10 @@ void RemoteInput::Impl::enterSurface()
 
 void RemoteInput::Impl::release()
 {
-    setRawInput(false);
+    rawMouse.stop();
     sizingOrMoving = false;
     releaseCursorClip();
     keyboard.release();
-    relativeMoveTimer.stop();
-    gameMouseMotion.reset();
     gameTurn.reset();
     const bool wasRequested = std::exchange(resumeCapture, false);
     autoCapturePending = false;
@@ -188,11 +178,15 @@ void RemoteInput::Impl::button(int value, bool down)
     case Qt::ForwardButton: button = MouseButton::forward; break;
     default: return;
     }
-    if (gameMouse()) flushRelativeMove();
-    sendInput({down ? InputKind::buttonDown : InputKind::buttonUp, std::to_underlying(button)});
+    const InputEvent event{down ? InputKind::buttonDown : InputKind::buttonUp, std::to_underlying(button)};
+    if (gameMouse()) rawMouse.edge(event);
+    else sendInput(event);
     if (button == MouseButton::right) {
-        if (down) gameTurn.press(view.mode, desktopPosition);
-        else gameTurn.release(GameMouseTurn::Clock::now());
+        if (down) {
+            gameTurn.press(view.mode, desktopPosition);
+        } else {
+            gameTurn.release(GameMouseTurn::Clock::now());
+        }
         if (!down && gameTurn.anchor()) updateState();
     }
 }
@@ -200,9 +194,12 @@ void RemoteInput::Impl::button(int value, bool down)
 void RemoteInput::Impl::wheel(int vertical, int horizontal)
 {
     if (!capturing()) return;
-    if (gameMouse() && (vertical || horizontal)) flushRelativeMove();
-    if (vertical) sendInput({InputKind::wheel, vertical, 0});
-    if (horizontal) sendInput({InputKind::wheel, horizontal, 1});
+    const auto scroll = [&](InputEvent event) {
+        if (gameMouse()) rawMouse.edge(event);
+        else sendInput(event);
+    };
+    if (vertical) scroll({InputKind::wheel, vertical, 0});
+    if (horizontal) scroll({InputKind::wheel, horizontal, 1});
 }
 
 bool RemoteInput::Impl::nativeEventFilter(const QByteArray& eventType, void* message, qintptr* result)
@@ -211,7 +208,7 @@ bool RemoteInput::Impl::nativeEventFilter(const QByteArray& eventType, void* mes
     const auto& event = *static_cast<const MSG*>(message);
     if (event.hwnd != nativeWindow || (!engaged() && !cursorClipped))
         return false;
-    if (capturing() && event.time && (event.message == WM_MOUSEMOVE || event.message == WM_INPUT)) {
+    if (capturing() && !gameMouse() && event.time && event.message == WM_MOUSEMOVE) {
         // Both timestamps use Windows uptime in milliseconds, including the same DWORD wrap.
         const auto ageMs = static_cast<int>(GetTickCount() - event.time);
         auto& peak = session.controllerProgress().mouseMessageAgeMs;
@@ -245,35 +242,6 @@ bool RemoteInput::Impl::nativeEventFilter(const QByteArray& eventType, void* mes
     case WM_MOVE:
         if (!sizingOrMoving && needsCursorClip()) updateCursorClip();
         return false;
-    case WM_INPUT: {
-        if (!needsCursorClip() || GetForegroundWindow() != nativeWindow) {
-            releaseCursorClip();
-            return false;
-        }
-        if (!gameMouse()) return false;
-        updateCursorClip();
-        if (!cursorClipped && !surfaceContainsCursor()) {
-            release();
-            return false;
-        }
-        RAWINPUT raw{};
-        UINT size = sizeof(raw);
-        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(event.lParam), RID_INPUT, &raw, &size,
-                            sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1)
-            && raw.header.dwType == RIM_TYPEMOUSE && !(raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)
-            && (raw.data.mouse.lLastX || raw.data.mouse.lLastY)) {
-            const auto now = GameMouseMotion::Clock::now();
-            if (gameTurn.ignoreRelativeMove(now)) return false;
-            const bool rightDown = QGuiApplication::mouseButtons().testFlag(Qt::RightButton);
-            if (const auto delta = gameMouseMotion.push(raw.data.mouse.lLastX, raw.data.mouse.lLastY, now, rightDown)) {
-                sendInput({InputKind::relativeMove, delta->first, delta->second});
-                if (!gameMouseMotion.hasPending()) relativeMoveTimer.stop();
-            }
-            if (gameMouseMotion.hasPending() && !relativeMoveTimer.isActive())
-                relativeMoveTimer.start(static_cast<int>(gameMouseMotion.delayUntilDue(now).count()));
-        }
-        return false;
-    }
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
     case WM_KEYUP:
@@ -329,7 +297,8 @@ void RemoteInput::Impl::takeInputWhenReady()
     nativeWindow = reinterpret_cast<HWND>(remoteDisplay->winId());
     captureArea->forceActiveFocus(Qt::OtherFocusReason);
     view.capture = CaptureState::acquiring;
-    session.post([useCursor = cursorTurn](Session& current) { current.acquireInput(useCursor); });
+    activeTurn = preferredTurn;
+    session.post([mode = activeTurn](Session& current) { current.acquireInput(mode); });
     notifyStatus();
 }
 
@@ -402,7 +371,7 @@ void RemoteInput::Impl::updateCursorClip()
         releaseCursorClip();
         return;
     }
-    if (const auto* origin = gameTurn.anchor()) {
+    if (const auto* origin = gameTurn.anchor(); origin && !controllerCurve()) {
         // Keep the hidden desktop cursor at the press point. WM_INPUT still reports relative motion.
         const auto point = captureArea->mapToScene(areaPosition(*origin));
         const auto x = std::clamp(topLeft.x + qRound(point.x() * clientWidth / winWidth), clip.left, clip.right - 1);
@@ -411,34 +380,31 @@ void RemoteInput::Impl::updateCursorClip()
     }
     RECT activeClip{};
     if (cursorClipped && GetClipCursor(&activeClip) && EqualRect(&activeClip, &clip)) return;
-    if (ClipCursor(&clip)) cursorClipped = true;
-    else releaseCursorClip();
+    if (ClipCursor(&clip)) {
+        cursorClipped = true;
+        rawMouse.clipChanged(true, gameTurn);
+    } else releaseCursorClip();
 }
 
 void RemoteInput::Impl::releaseCursorClip()
 {
+    rawMouse.clipChanged(false, gameTurn);
     if (!cursorClipped) return;
     ClipCursor(nullptr);
     cursorClipped = false;
 }
 
-void RemoteInput::Impl::setRawInput(bool enabled)
-{
-    if (rawInputAvailable == enabled) return;
-    RAWINPUTDEVICE device{0x01, 0x02, enabled ? 0UL : RIDEV_REMOVE, enabled ? nativeWindow : nullptr};
-    if (RegisterRawInputDevices(&device, 1, sizeof(device))) rawInputAvailable = enabled;
-}
-
 void RemoteInput::Impl::updateState()
 {
-    setRawInput(capturing() && gameMouse() && captureArea);
+    const bool useRaw = capturing() && gameMouse() && captureArea;
+    if (!useRaw) rawMouse.stop();
     if (!capturing() && keyboard.ready()) keyboard.release();
     updateGameTurn();
-    if (!capturing() || !gameMouse()) {
-        relativeMoveTimer.stop();
-        gameMouseMotion.reset();
-    }
     updateCursorClip();
+    if (useRaw) {
+        const auto mode = view.cursorTurnAvailable ? activeTurn : GameTurnMode::raw;
+        rawMouse.start(nativeWindow, mode, gameTurn, cursorClipped);
+    }
     if (!captureArea) return;
     const bool active = capturing();
     const auto cursor = active && !gameTurn.anchor() && presentation.usesLocalCursor() ? view.cursor : nullptr;
@@ -458,14 +424,6 @@ void RemoteInput::Impl::updateState()
     }
 }
 
-void RemoteInput::Impl::flushRelativeMove()
-{
-    relativeMoveTimer.stop();
-    const auto now = GameMouseMotion::Clock::now();
-    while (const auto delta = gameMouseMotion.flush(now))
-        sendInput({InputKind::relativeMove, delta->first, delta->second});
-}
-
 void RemoteInput::Impl::sendInput(InputEvent event)
 {
     session.sendInput(event);
@@ -479,8 +437,8 @@ RemoteInput::~RemoteInput() = default;
 
 QAbstractNativeEventFilter* RemoteInput::eventFilter() const { return impl.get(); }
 void RemoteInput::setShortcutMode(int mode) { impl->keyboard.mode = mode; }
-bool RemoteInput::cursorTurn() const { return impl->cursorTurn; }
-void RemoteInput::setCursorTurn(bool enabled) { impl->cursorTurn = enabled; }
+GameTurnMode RemoteInput::gameTurnMode() const { return impl->preferredTurn; }
+void RemoteInput::setGameTurnMode(GameTurnMode mode) { impl->preferredTurn = mode; }
 void RemoteInput::setLocalActions(std::function<void()> released, std::function<void()> toggleFullScreen,
                                   std::function<bool()> pasteFiles)
 {
