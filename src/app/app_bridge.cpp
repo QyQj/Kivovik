@@ -157,6 +157,7 @@ public:
             if (view.recovery == RecoveryStage::restoring) return tr("正在恢复远端画面…");
             return tr("正在等待连接恢复…");
         }
+        if (!hostSettingError.isEmpty()) return hostSettingError;
         if (!localMessage.isEmpty()) return localMessage;
         if (view.state == SessionState::hosting) {
             if (!view.inputMessage.empty()) return QString::fromStdWString(view.inputMessage);
@@ -625,6 +626,7 @@ private:
     QVariantList nearbyDevices;
     QVariantList trusted;
     QString localMessage;
+    QString hostSettingError;
     QString discoveryMessage;
     QVariantList previousStatus;
     std::array<bool, 3> previousActivity{};
@@ -673,6 +675,7 @@ private:
     void configureHost(HostSetting setting, bool enabled)
     {
         installing = true;
+        hostSettingError.clear();
         localMessage.clear();
         // Withdraw the desktop announcement before the service takes over the same DNS-SD name.
         if (setting == HostSetting::startup && enabled) discovery.unpublish();
@@ -684,12 +687,15 @@ private:
                 : current.setListening(enabled, sessionPort, scope);
             const bool active = current.startupEnabled();
             const bool accepting = current.status().listenEnabled;
-            const auto message = QString::fromStdWString(current.status().message);
+            const auto message = QString::fromStdWString(current.hostSettingMessage());
             QMetaObject::invokeMethod(this, [this, applied, active, accepting, message] {
                 installing = false;
                 startup = active;
                 view.listenEnabled = accepting;
-                localMessage = message;
+                if (!applied && (view.state == SessionState::hosting || view.state == SessionState::pairing))
+                    hostSettingError = message;
+                else
+                    localMessage = message;
                 if (applied && preferences.value("host/allowControl").toBool() != accepting) {
                     preferences.setValue("host/allowControl", accepting);
                     syncPreferences();
@@ -748,6 +754,7 @@ private:
         clipboard.setSession(view);
         const auto state = view.state;
         if (state == SessionState::hosting || state == SessionState::pairing) localMessage.clear();
+        else hostSettingError.clear();
         const auto role = view.recovery == RecoveryStage::grace ? videoState
             : state == SessionState::controlling ? state : SessionState::idle;
         const bool restoring = view.recovery == RecoveryStage::restoring && lastRecovery != view.recovery;

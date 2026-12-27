@@ -8,6 +8,7 @@ module;
 module kivovik.session;
 
 import :state;
+import :file_progress;
 import kivovik.user_exchange;
 import :host_panel;
 import :stream_process;
@@ -198,6 +199,10 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         if (const auto probe = message.value("probe").toInteger(); incoming && probe > 0) {
             QJsonObject pong{{"type", "pong"}, {"probe", probe}};
             const auto now = Clock::now();
+            // A congestion decision may last only one tick. Report it once without synchronizing clocks.
+            const auto backoff = std::exchange(videoBackoffAt, {});
+            if (!videoPaused && backoff != Clock::time_point{} && now - backoff < 2 * keepAliveInterval)
+                pong.insert("videoBackoffMs", int(std::chrono::duration_cast<std::chrono::milliseconds>(now - backoff).count()));
             if (!hostSample.isEmpty()) pong.insert("stream", hostSample);
             if (udpTimings) {
                 pong.insert("udpReceiveUs", udpTimings->us(now));
@@ -217,6 +222,12 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
             if (udpTimings && hostReceive >= 0 && hostReply >= hostReceive)
                 udpTimings->add("clock", udpTimings->us(lastVideoPing), hostReceive, hostReply, udpTimings->us(receivedAt));
             outstandingVideoPing = 0;
+            if (transfer.progress && !transfer.reported) {
+                const auto age = std::chrono::milliseconds(message.value("videoBackoffMs").toInt(-1));
+                const auto backoff = age.count() >= 0 && age < 2 * keepAliveInterval
+                    ? lastVideoPing - age : Clock::time_point{};
+                transfer.progress->videoFeedback(backoff, videoPaused);
+            }
             const auto sample = message.value("stream").toObject();
             const auto state = sample.value("state").toString();
             if (desktopStarted && (state == "packet_pacing" || state == "capturing"
@@ -358,7 +369,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         return true;
     }
     if (phase == Phase::input && type.startsWith("file"))
-        return inStream() ? forwardFile(type, message) : fileControl(type, message);
+        return inStream() ? forwardFile(trayChannel(), type, message) : fileControl(type, message);
     return handleVideoControl(type, message);
 }
 

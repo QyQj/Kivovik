@@ -88,6 +88,8 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
         sessionDisplay->cancel();
         sessionDisplay.reset();
     }
+    desktopFile.clear();
+    desktopPull.clear();
     forwardedLocal.clear();
     forwardedPeer.clear();
     forwardedCertificate = QSslCertificate();
@@ -136,7 +138,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     drsAtLowestTier = false;
     previousRxBytes = 0;
     previousSettled = previousLost = 0;
-    lastFeedback = {};
+    lastFeedback = videoBackoffAt = {};
     mediaRtt = {};
     videoReady = videoPaused = false;
     waitingForKey = requireIdr = true;
@@ -267,6 +269,7 @@ Session::Session(std::wstring profile, Playback::Submit submit, AuthorizationPol
 Session::~Session() = default;
 
 const SessionStatus& Session::status() const { return impl->showingHost() ? impl->panel->status : impl->view; }
+const std::wstring& Session::hostSettingMessage() const { return impl->view.message; }
 bool Session::usesHostService() const { return impl->showingHost(); }
 const std::wstring& Session::computerName() const { return impl->localName; }
 const std::string& Session::deviceId() const { return impl->localId; }

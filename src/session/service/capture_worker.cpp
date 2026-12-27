@@ -186,8 +186,7 @@ public:
         discardDesktop();
         if (sessionDisplay && sessionDisplay->attached()) {
             try {
-                desktopSource.client.suspend();
-                sessionDisplay->restore();
+                restoreOutput();
             } catch (const std::exception& error) {
                 qWarning("Could not restore session display: %s", error.what());
                 if (displayLost) displayLost();
@@ -221,14 +220,23 @@ private:
     std::shared_ptr<sign_in::SessionDisplay> sessionDisplay;
     bool loginCapabilities = false;
 
+    void restoreOutput()
+    {
+        displayTimer.stop();
+        try {
+            desktopSource.client.suspend();
+        } catch (const std::exception& error) {
+            qWarning("Cannot suspend capture before restoring displays: %s", error.what());
+        }
+        sessionDisplay->restore();
+        startingStream = true;
+    }
+
     void prepareOutput(VideoSettings& settings)
     {
         if (!sessionDisplay) return;
         if (sessionDisplay->attached() && !settings.virtualDisplay) {
-            desktopSource.client.suspend();
-            displayTimer.stop();
-            sessionDisplay->restore();
-            startingStream = true;
+            restoreOutput();
             return;
         }
         if (!settings.virtualDisplay) return;

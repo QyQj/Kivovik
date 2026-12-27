@@ -497,7 +497,8 @@ void checkV2CapturePipeline()
     pipeline.setAllowEncodeSkipping(true);
     waitStats([&](auto stats) { return stats.overwritten > replaced; }, "Re-enable replacement without a new ticket");
     pipeline.setPendingMs(0);
-    decode(take(), size, false);
+    const auto source = take();
+    decode(source, size, false);
 
     pipeline.setEncodedSize(scaled);
     const auto down = take();
@@ -506,6 +507,8 @@ void checkV2CapturePipeline()
     waitStats([](auto stats) { return stats.staticTicks >= 1; }, "25 ms idle tick while DRS is active");
     const auto up = take();
     require(up.fullFrameDirty, "The retained offscreen source drives an idle native-size refresh");
+    require(down.timing.acquired == source.timing.acquired && up.timing.acquired == source.timing.acquired,
+            "Scaling or restoring the same texture preserves its original acquisition time");
     decode(up, size, true);
 
     const auto nativeTicks = pipeline.stats().staticTicks;

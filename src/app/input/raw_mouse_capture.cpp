@@ -13,7 +13,7 @@ namespace kivovik {
 class RawMouseCapture {
     using Clock = GameMouseMotion::Clock;
     SessionService& session;
-    std::mutex mutex;
+    mutable std::mutex mutex;
     GameMouseMotion motion;
     GameMouseTurn turn;
     GameTurnMode mode = defaultGameTurnMode;
@@ -59,20 +59,21 @@ class RawMouseCapture {
         }
     }
 
-    void readMouse(const MSG& message)
+    void rightEdge(InputKind kind, const RawMouseSample& raw)
     {
-        RAWINPUT input{};
-        UINT size = sizeof(input);
-        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(message.lParam), RID_INPUT, &input, &size,
-                            sizeof(RAWINPUTHEADER)) != sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE)
-            || input.header.dwType != RIM_TYPEMOUSE || (input.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) return;
-        const auto& mouse = input.data.mouse;
-        if (!mouse.lLastX && !mouse.lLastY) return;
-        const RawMouseSample raw{Clock::now(), mouse.lLastX, mouse.lLastY, message.time};
-        std::lock_guard lock(mutex);
-        if (!active() || turn.ignoreRelativeMove(raw.captured)) return;
-        if (message.time) {
-            const auto age = static_cast<int>(GetTickCount() - message.time);
+        // Motion in this report already samples the cursor inside the two edges.
+        const bool sampleHere = curve() && !raw.dx && !raw.dy;
+        if (kind == InputKind::buttonUp && sampleHere) sampleCurve();
+        flush();
+        session.sendInput({kind, std::to_underlying(MouseButton::right)});
+        if (mode == GameTurnMode::controllerCurve) motion.reset();
+        if (kind == InputKind::buttonDown && sampleHere) sampleCurve();
+    }
+
+    void move(const RawMouseSample& raw)
+    {
+        if (raw.messageMs) {
+            const auto age = static_cast<int>(GetTickCount() - raw.messageMs);
             auto& peak = session.controllerProgress().mouseMessageAgeMs;
             if (age > peak.load(std::memory_order_relaxed)) peak.store(age, std::memory_order_relaxed);
         }
@@ -84,6 +85,53 @@ class RawMouseCapture {
         session.sendInput({InputKind::relativeMove, delta.first, delta.second}, raw);
     }
 
+    void report(bool rightDown, bool rightUp, const RawMouseSample& raw)
+    {
+        turn.rawReport(rightDown, rightUp, raw,
+                       [this, &raw](InputKind kind) { rightEdge(kind, raw); },
+                       [this](const RawMouseSample& sample) { move(sample); });
+    }
+
+    void readMouse(const MSG& message)
+    {
+        RAWINPUT input{};
+        UINT size = sizeof(input);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(message.lParam), RID_INPUT, &input, &size,
+                            sizeof(RAWINPUTHEADER)) != sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE)
+            || input.header.dwType != RIM_TYPEMOUSE) return;
+        const auto& mouse = input.data.mouse;
+        const auto flags = mouse.usButtonFlags;
+        const bool swapped = flags && GetSystemMetrics(SM_SWAPBUTTON);
+        const bool rightDown = (flags & (swapped ? RI_MOUSE_LEFT_BUTTON_DOWN : RI_MOUSE_RIGHT_BUTTON_DOWN)) != 0;
+        const bool rightUp = (flags & (swapped ? RI_MOUSE_LEFT_BUTTON_UP : RI_MOUSE_RIGHT_BUTTON_UP)) != 0;
+        const bool relative = !(mouse.usFlags & MOUSE_MOVE_ABSOLUTE);
+        const RawMouseSample raw{Clock::now(), relative ? mouse.lLastX : 0, relative ? mouse.lLastY : 0, message.time};
+        if (!rightDown && !rightUp && !raw.dx && !raw.dy) return;
+        std::lock_guard lock(mutex);
+        if (active()) report(rightDown, rightUp, raw);
+    }
+
+    void inheritRightButton(HWND window, int rightKey, bool releasedBeforeRegistration)
+    {
+        if (!turn.pressed() || !active()) return;
+        if (!releasedBeforeRegistration && curve()) sampleCurve();
+        if (!releasedBeforeRegistration && GetAsyncKeyState(rightKey) < 0) return;
+
+        const RawMouseSample release{Clock::now(), 0, 0, GetTickCount()};
+        if (!releasedBeforeRegistration) {
+            // A physical release can already be queued behind the last steps of the drag.
+            MSG pending{};
+            while (PeekMessageW(&pending, window, WM_INPUT, WM_INPUT, PM_NOREMOVE)
+                   && static_cast<int>(pending.time - release.messageMs) <= 0) {
+                if (!PeekMessageW(&pending, window, WM_INPUT, WM_INPUT, PM_REMOVE)) break;
+                readMouse(pending);
+                DispatchMessageW(&pending);
+                if (!turn.pressed() || !active()) return;
+            }
+        }
+        report(false, true, release);
+    }
+
     void run(std::promise<bool> ready)
     {
         SetThreadDescription(GetCurrentThread(), L"GameMouseCapture");
@@ -91,8 +139,11 @@ class RawMouseCapture {
         const auto window = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
         if (!window) return ready.set_value(false);
         const auto destroy = qScopeGuard([&] { DestroyWindow(window); });
+        const int rightKey = GetSystemMetrics(SM_SWAPBUTTON) ? VK_LBUTTON : VK_RBUTTON;
+        const bool releasedBeforeRegistration = turn.pressed() && GetAsyncKeyState(rightKey) >= 0;
         RAWINPUTDEVICE device{0x01, 0x02, 0, window};
         if (!RegisterRawInputDevices(&device, 1, sizeof(device))) return ready.set_value(false);
+        inheritRightButton(window, rightKey, releasedBeforeRegistration);
         registered = true;
         ready.set_value(true);
         for (;;) {
@@ -140,7 +191,6 @@ public:
         mode = selected;
         turn = initial;
         clipped = hasClip;
-        if (curve() && active()) sampleCurve();
         std::promise<bool> ready;
         auto started = ready.get_future();
         try {
@@ -152,40 +202,44 @@ public:
         if (!started.get()) stop();
     }
 
-    void stop()
+    std::optional<GameMouseTurn> stop()
     {
-        if (!quit) return;
+        if (!quit) return {};
         SetEvent(quit);
         if (thread.joinable()) thread.join();
         CloseHandle(std::exchange(quit, nullptr));
         motion.reset();
-        turn.reset();
         clipped = false;
+        turn.resetCurve();
+        return std::exchange(turn, {});
     }
 
-    void clipChanged(bool enabled, const GameMouseTurn& current)
+    bool rightPressed() const
     {
         std::lock_guard lock(mutex);
+        return turn.pressed();
+    }
+
+    void clipChanged(bool enabled)
+    {
+        std::lock_guard lock(mutex);
+        if (clipped && !enabled) {
+            motion.reset();
+            // A temporary unclipping can hide the physical release. Focus loss releases the whole session.
+            if (turn.pressed() && active())
+                session.sendInput({InputKind::buttonUp, std::to_underlying(MouseButton::right)});
+            turn.reset();
+        }
         clipped = enabled;
-        if (!enabled) turn = current;
         turn.resetCurve();
-        if (!enabled) motion.reset();
-        else if (registered && curve() && active()) sampleCurve();
+        if (registered && curve() && active()) sampleCurve();
     }
 
     void edge(InputEvent event)
     {
         std::lock_guard lock(mutex);
-        const bool right = event.kind != InputKind::wheel && event.x == std::to_underlying(MouseButton::right);
-        if (right && event.kind == InputKind::buttonUp && curve() && active()) sampleCurve();
         flush();
         session.sendInput(event);
-        if (!right) return;
-        if (mode == GameTurnMode::controllerCurve) motion.reset();
-        if (event.kind == InputKind::buttonDown) {
-            turn.press(MouseMode::game, {});
-            if (curve() && active()) sampleCurve();
-        } else turn.release(Clock::now());
     }
 };
 }

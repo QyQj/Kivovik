@@ -365,7 +365,16 @@ int main(int argc, char** argv)
             for (const auto failed : {"wgc", "dxgi"}) {
                 qputenv("KIVOVIK_TEST_STALLED_HARDWARE", failed);
                 std::string diagnostics;
-                const auto caps = DesktopVideo{}.capabilities(diagnostics);
+                DesktopVideo desktop;
+                const auto caps = desktop.capabilities(diagnostics);
+                auto refreshed = caps;
+                refreshed.display = {};
+                refreshed.resolutions.clear();
+                desktop.refreshDisplayModes(refreshed);
+                require(refreshed.display == caps.display && refreshed.resolutions == caps.resolutions
+                    && refreshed.hardwareCodecs == caps.hardwareCodecs && refreshed.softwareCodecs == caps.softwareCodecs
+                    && refreshed.canUseDxgi == caps.canUseDxgi && refreshed.canUseWgc == caps.canUseWgc,
+                    "Refresh current display modes without changing the capture and codec probe");
                 std::string isolatedError;
                 const auto backend = std::string_view(failed) == "wgc" ? CaptureBackend::dxgi : CaptureBackend::wgc;
                 const auto isolated = DesktopVideo{}.capabilities(isolatedError, nullptr, backend);

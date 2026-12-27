@@ -245,7 +245,7 @@ private:
     DragOut dragOut{service, view, [this](FileRequest request) { direct(std::move(request)); }};
     QTimer timer, noticeTimer;
     QString directNotice;
-    int limitMbps = 8;
+    int limitMbps = 0;
     QThreadPool localWorker;
     // The engine destroys its windows before their bridge and the device it owns.
     std::optional<FileWindowDevice> graphics;

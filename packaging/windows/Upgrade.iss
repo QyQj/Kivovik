@@ -1,4 +1,6 @@
-﻿function GetWindowThreadProcessId(Window: HWND; var ProcessId: Cardinal): Cardinal;
+﻿function FindWindowEx(Parent, After: HWND; ClassName: String; Title: THandle): HWND;
+  external 'FindWindowExW@user32.dll stdcall';
+function GetWindowThreadProcessId(Window: HWND; var ProcessId: Cardinal): Cardinal;
   external 'GetWindowThreadProcessId@user32.dll stdcall';
 function OpenProcess(Access: Cardinal; Inherit: Boolean; ProcessId: Cardinal): THandle;
   external 'OpenProcess@kernel32.dll stdcall';
@@ -12,15 +14,12 @@ const
   WM_ENDSESSION = $0016;
   ENDSESSION_CLOSEAPP = 1;
 
-procedure RequestTrayExit;
+procedure RequestInstanceExit(Tray: HWND);
 var
-  Tray: HWND;
   Process: THandle;
   ProcessId, Size: Cardinal;
-  Filename, InstalledDir: String;
+  Filename: String;
 begin
-  Tray := FindWindowByClassName('Kivovik.Tray');
-  if Tray = 0 then Exit;
   if GetWindowThreadProcessId(Tray, ProcessId) = 0 then Exit;
   Process := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, ProcessId);
   if Process = 0 then Exit;
@@ -29,10 +28,8 @@ begin
     SetLength(Filename, Size);
     if not QueryFullProcessImageName(Process, 0, Filename, Size) then Exit;
     SetLength(Filename, Size);
-    InstalledDir := PreviousDirectory;
-    if InstalledDir = '' then InstalledDir := ExpandConstant('{commonpf64}\Kivovik.Startup');
-    if (CompareText(Filename, AddBackslash(InstalledDir) + 'Kivovik.exe') <> 0) and
-       (CompareText(Filename, ExpandConstant('{app}\Kivovik.exe')) <> 0) then Exit;
+    if (CompareText(Filename, ExpandConstant('{app}\Kivovik.exe')) <> 0) and
+       ((PreviousDirectory = '') or (CompareText(Filename, AddBackslash(PreviousDirectory) + 'Kivovik.exe') <> 0)) then Exit;
     // The hidden tray window already handles this notification in 0.6.0 and 0.6.1.
     if PostMessage(Tray, WM_ENDSESSION, 1, ENDSESSION_CLOSEAPP) then
       Log('Requested Kivovik tray exit: ' + Filename);
@@ -41,14 +38,43 @@ begin
   end;
 end;
 
+procedure RequestTrayExit;
+var
+  Tray, NextTray: HWND;
+begin
+  Tray := FindWindowEx(0, 0, 'Kivovik.Tray', 0);
+  while Tray <> 0 do begin
+    NextTray := FindWindowEx(0, Tray, 'Kivovik.Tray', 0);
+    RequestInstanceExit(Tray);
+    Tray := NextTray;
+  end;
+end;
+
+function HasUninstallLog: Boolean;
+var
+  Location, Uninstaller, Directory: String;
+begin
+  Result := False;
+  Directory := ExpandConstant('{app}');
+  if not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
+      'InstallLocation', Location) or (CompareText(RemoveBackslashUnlessRoot(Location), Directory) <> 0) then Exit;
+  if not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
+      'UninstallString', Uninstaller) then Exit;
+  Uninstaller := RemoveQuotes(Uninstaller);
+  if (CompareText(ExtractFileDir(Uninstaller), Directory) <> 0) or
+     (CompareText(ExtractFileExt(Uninstaller), '.exe') <> 0) or
+     (CompareText(Copy(ExtractFileName(Uninstaller), 1, 5), 'unins') <> 0) then Exit;
+  Result := FileExists(Uninstaller) and FileExists(ChangeFileExt(Uninstaller, '.dat'));
+end;
+
 procedure FindUnchangedFiles;
 var
   I, Separator: Integer;
   Entry, Filename: String;
 begin
   if UnchangedFiles <> nil then UnchangedFiles.Clear;
-  if (CompareText(PreviousDirectory, ExpandConstant('{app}')) <> 0) and
-     not FileExists(ExpandConstant('{app}\Kivovik.exe')) then Exit;
+  // Portable startup copies have no Inno log to inherit skipped file entries from.
+  if not HasUninstallLog then Exit;
   if UnchangedFiles = nil then UnchangedFiles := TStringList.Create;
   UnchangedFiles.Sorted := False;
   UnchangedFiles.LoadFromFile(ExpandConstant('{tmp}\RuntimeFiles.txt'));

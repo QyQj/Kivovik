@@ -179,6 +179,7 @@ public:
     std::vector<TrustedDevice> trustedDevices() const;
     bool setStartup(bool enabled);
     bool startupEnabled() const;
+    const std::wstring& hostSettingMessage() const;
     bool usesHostService() const;
 
     bool setListening(bool enabled, std::uint16_t port = sessionPort, ListenScope scope = ListenScope::lan);

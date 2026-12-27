@@ -94,13 +94,23 @@ ApplicationWindow {
             Label { text: qsTr("限速 (Mbps)") }
             SpinBox {
                 id: limit
-                from: 1
+                objectName: "limit"
+                from: 0
                 to: 1000
-                value: 8
+                value: 0
+                textFromValue: (value, locale) => value === 0 ? qsTr("不限速") : value.toLocaleString(locale, "f", 0)
+                valueFromText: (text, locale) => text === qsTr("不限速") ? 0 : Number.fromLocaleString(locale, text)
+                onActiveFocusChanged: {
+                    if (activeFocus && value === 0)
+                        (contentItem as TextInput)?.selectAll()
+                }
                 onValueModified: window.files.limitMbps = value
                 editable: true
                 enabled: !window.busy
                 Accessible.name: qsTr("传输限速")
+                Accessible.description: qsTr("输入 1 到 1000 Mbps 设置限速，输入 0 恢复不限速")
+                ToolTip.visible: hovered
+                ToolTip.text: Accessible.description
             }
             Button {
                 text: qsTr("刷新")

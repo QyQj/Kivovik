@@ -8,6 +8,7 @@ AppUpdatesURL=https://github.com/QyQj/Kivovik/releases
 DefaultDirName={code:DefaultDirectory}
 DisableDirPage=no
 DirExistsWarning=no
+AllowRootDirectory=no
 AllowNetworkDrive=no
 AllowUNCPath=no
 UsePreviousAppDir=no
@@ -123,7 +124,7 @@ begin
   if (Action = 'Prepare') or (Action = 'Migrate') then Params := Params + ' -PackageVersion "{#Version}"';
   if (Action = 'Prepare') and EnableDisplay then Params := Params + ' -CheckDisplayDriver';
   if (Action = 'Firewall') and WizardIsTaskSelected('firewall') then Params := Params + ' -AllowFirewall';
-  if Action = 'ClientAccess' then begin
+  if (Action = 'Prepare') or (Action = 'ClientAccess') then begin
     if WizardIsTaskSelected('startup') and not StartupEnabled then Params := Params + ' -LogonChange logon'
     else if StartupEnabled and not WizardSilent and not WizardIsTaskSelected('startup') then
       Params := Params + ' -LogonChange stop-logon';
@@ -171,6 +172,11 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   OldVersion, NewVersion: Int64;
 begin
+  if (ExtractFileName(ExpandConstant('{app}')) = '') or
+     ((PreviousDirectory <> '') and (ExtractFileName(PreviousDirectory) = '')) then begin
+    Result := '请选择本地固定磁盘上的独立安装目录，不能使用磁盘根目录。';
+    Exit;
+  end;
   OldDriver := '';
   EnableDisplay := WizardIsTaskSelected('virtualdisplay');
   DisplayConfigured := False;
@@ -189,9 +195,13 @@ begin
   ExtractTemporaryFile('Upgrade.ps1');
   ExtractTemporaryFile('RuntimeFiles.txt');
   ExtractTemporaryFile('Maintenance.ps1');
-  RequestTrayExit;
   if not Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Prepare') then begin
     Result := '安装准备失败，请检查程序、服务及目录权限后重试。';
+    Exit;
+  end;
+  RequestTrayExit;
+  if not Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Stop') then begin
+    Result := '无法退出 Kivovik 或停止服务，请检查运行中的程序后重试。';
     Exit;
   end;
   FindUnchangedFiles;
@@ -232,12 +242,13 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ClientReady: Boolean;
 begin
   if CurStep = ssPostInstall then begin
     if LegacyInstall and not Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Migrate') then
       RaiseException('旧版安装迁移未完成，请检查服务与程序目录后重新运行安装包。');
-    if not Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'ClientAccess') then
-      RaiseException('无法更新主界面登录任务和配置读取权限，请重新运行安装包。');
+    ClientReady := Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'ClientAccess');
     Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Firewall');
     if DisplayConfigured or (not WizardIsTaskSelected('virtualdisplay') and
        RegKeyExists(HKLM64, 'SOFTWARE\Kivovik.Setup')) then
@@ -245,6 +256,8 @@ begin
     else if EnableDisplay then
       Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Driver');
     ResumeHost;
+    if not ClientReady then
+      RaiseException('无法更新主界面登录任务和配置读取权限，请重新运行安装包。');
     if (BackupDirectory <> '') and not WizardSilent then
       MsgBox('旧驱动和配置已备份到 ' + BackupDirectory + '。卸载时将保留备份。', mbInformation, MB_OK);
   end;
@@ -278,6 +291,7 @@ begin
       if MsgBox('同时删除当前账户的配对身份（含便携版及旧版 EjyRDP 共用的配对）、安装目录下的设置、日志和本机缓存吗？' + #13#10 +
         '选“否”保留这些数据。开机访问授权始终移除。', mbConfirmation, MB_YESNO) = IDNO then
         Action := 'Keep';
+    RequestTrayExit;
     if not Maintenance(ExpandConstant('{app}\Maintenance.ps1'), Action) then
     begin
       SuppressibleMsgBox('清理失败，卸载已中止。请退出 Kivovik 并检查权限后重试。', mbError, MB_OK, IDOK);

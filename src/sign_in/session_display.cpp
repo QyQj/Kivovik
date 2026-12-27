@@ -72,6 +72,8 @@ void SessionDisplay::restore()
     const auto until = std::chrono::steady_clock::now() + 15s;
     while (std::chrono::steady_clock::now() < until) {
         if (display.status == DisplayStatus::restored) return;
+        // The broker owns restoration after the stream disconnects.
+        if (cancelled_ || !link_->live()) throw std::runtime_error("会话已结束，已停止等待虚拟屏恢复。");
         if (display.status == DisplayStatus::failed) {
             if (display.error.front()) throw std::runtime_error(display.error.data());
             break;

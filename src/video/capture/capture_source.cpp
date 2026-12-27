@@ -13,6 +13,8 @@ struct CaptureSourceFrame {
     winrt::com_ptr<ID3D11Texture2D> texture;
     DisplayResolution size;
     FusedCursor cursor;
+    // Reprocessing a retained texture must not advance the desktop image time.
+    std::chrono::steady_clock::time_point acquiredAt = std::chrono::steady_clock::now();
 };
 
 winrt::com_ptr<ID3D11Texture2D> createBgraTexture(CaptureGpu& gpu, DisplayResolution size,

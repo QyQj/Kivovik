@@ -87,6 +87,21 @@ constexpr bool signInInputReady(DesktopTarget active, DesktopTarget requested, D
         && active == requested && active == checked && active == visible;
 }
 
+// The sign-in worker uses DXGI (or a fresh GDI copy). A cursor-only DXGI
+// update can have a pickup and a new texture without any new desktop pixels.
+constexpr bool newDesktopImage(const Reply& reply)
+{
+    if (reply.hasTiming) return !reply.timing.reused && reply.timing.accumulatedFrames != 0;
+    return reply.newImage && (!reply.picked || reply.pickup.accumulatedFrames != 0);
+}
+
+constexpr bool currentUserFrame(const Reply& reply, std::chrono::steady_clock::time_point userSince, bool first)
+{
+    if (reply.hasTiming && reply.timing.acquired < userSince) return false;
+    if (!reply.hasTiming && reply.picked && reply.pickup.pickedAt < userSince) return false;
+    return !first || (reply.keyFrame && newDesktopImage(reply));
+}
+
 constexpr bool canResumeUserDesktop(Desktop role, DesktopTarget target, bool sameSession, bool closing)
 {
     return role == Desktop::user && target == DesktopTarget::user && sameSession && !closing;

@@ -22,7 +22,7 @@ struct FileRequest {
     std::wstring localDirectory;
     // Upload sources are absolute local paths. Downloads name children of remoteDirectory.
     std::vector<std::wstring> names;
-    unsigned limitMbps = 8;
+    unsigned limitMbps = 0; // Zero leaves the file channel uncapped.
     bool openDesktop = false;
     bool includeLocations = false;
     FileTarget target = FileTarget::directory;

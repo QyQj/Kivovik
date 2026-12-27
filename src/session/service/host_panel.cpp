@@ -47,6 +47,8 @@ public:
         else if (!pid || !sign_in::bootOwner()) throw std::runtime_error("无法关联远程连接服务。");
     }
 
+    ~HostPanel() { withdrawTray(); }
+
     static std::unique_ptr<HostPanel> waitForListener(bool available)
     {
         using namespace std::chrono_literals;
@@ -125,9 +127,12 @@ public:
             ++shared.encoderVersion;
             shared.prepared = DesktopVideo::preparedEncoders();
             ++shared.encoderVersion;
+            lastAnnouncement = GetTickCount64();
+            shared.uiTick = lastAnnouncement;
+        } else {
+            withdrawTray();
+            status.trayChannel.clear();
         }
-        shared.uiTick = unlocked ? GetTickCount64() : 0;
-        if (!unlocked) status.trayChannel.clear();
         const auto version = shared.updated.load();
         if (version & 1) return false;
         const auto next = shared.view;
@@ -164,12 +169,22 @@ public:
     bool needsGrant{};
 
 private:
+    void withdrawTray()
+    {
+        // A listener check may open a second panel without ever announcing a tray.
+        auto tick = std::exchange(lastAnnouncement, 0);
+        host::ProcessId process = GetCurrentProcessId();
+        if (tick && shared.tray == process && shared.uiTick.compare_exchange_strong(tick, 0))
+            shared.tray.compare_exchange_strong(process, 0);
+    }
+
     template<class Dest, class Source>
     static void copy(Dest& dest, const Source& src)
     {
         std::copy_n(src.data(), std::min(src.size(), dest.size() - 1), dest.data());
     }
 
+    std::uint64_t lastAnnouncement{};
     host::ProcessId pid;
     host::SharedRegion region;
     PanelData& shared;

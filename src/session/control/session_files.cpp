@@ -44,7 +44,7 @@ bool Session::startFiles(FileRequest request)
         request.dragCount = drag.count;
     }
     if (s.view.state != SessionState::controlling || s.view.signInDesktop || s.reconnect || s.transfer.busy()
-        || request.operation > FileOperation::download || request.limitMbps < 1 || request.limitMbps > 1000
+        || request.operation > FileOperation::download || request.limitMbps > 1000
         || ((request.openDesktop || request.includeLocations) && request.operation != FileOperation::list)
         || (request.openDesktop && !request.remoteDirectory.empty())
         || request.names.size() > 50000 || !validDrop(request.target, request.dropX, request.dropY, dragDownload)
@@ -65,8 +65,10 @@ bool Session::startFiles(FileRequest request)
     s.transfer.prepare(std::move(request), id);
     const auto& task = s.transfer.request;
     QJsonObject message{{"type", "fileOpen"}, {"id", s.hexField(id)}, {"op", int(task.operation)},
-                        {"limit", int(task.limitMbps)}, {"desktop", task.openDesktop},
+                        {"limit", task.limitMbps ? int(task.limitMbps) : 1000}, {"desktop", task.openDesktop},
                         {"receipt", task.operation == FileOperation::upload}};
+    // Original v21 hosts require a positive limit, even when browsing directories.
+    if (!task.limitMbps) message.insert("unlimited", true);
     if (task.includeLocations) message.insert("locations", true);
     if (direct) {
         message.insert("target", int(task.target));
@@ -108,6 +110,7 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
     if (type == "fileOpen" && incoming) {
         const int op = message.value("op").toInt(-1);
         const int limit = message.value("limit").toInt(-1);
+        const bool unlimited = limit == 1000 && message.value("unlimited").toBool();
         if (op < 0 || op > int(FileOperation::download) || limit < 1 || limit > 1000) return false;
         const auto operation = FileOperation(op);
         if (view.signInDesktop) {
@@ -126,7 +129,7 @@ bool session_detail::Context::fileControl(const QString& type, const QJsonObject
         }
         const bool desktop = operation == FileOperation::list && message.value("desktop").toBool();
         const bool locations = operation == FileOperation::list && message.value("locations").toBool();
-        FileRequest request{.operation = operation, .limitMbps = unsigned(limit), .openDesktop = desktop,
+        FileRequest request{.operation = operation, .limitMbps = unlimited ? 0u : unsigned(limit), .openDesktop = desktop,
                             .includeLocations = locations};
         if (message.contains("target")) {
             const auto target = FileTarget(message.value("target").toInt(-1));
@@ -256,20 +259,6 @@ void session_detail::Context::updateFiles(Clock::time_point now)
             if (transfer.uploadReceipt) rejection.insert("retained", int(status.retained));
             sendControl(std::move(rejection));
         }
-        return;
     }
-    auto& budget = transfer.progress->networkKbps;
-    const bool networkBusy = (view.videoPacketLossPercent && *view.videoPacketLossPercent > 1)
-        || (view.videoRoundTrip && *view.videoRoundTrip > 90ms)
-        || (incoming && (hostSample.value("queueDelayUs").toInteger() > 25'000
-                        || hostSample.value("pendingSendMs").toDouble() > 25))
-        || (!incoming && view.hostActive && view.hostTargetBps < view.hostLimitBps * 0.75);
-    if (networkBusy) budget = std::max(256u, budget.load() / 2);
-    else if (!videoPaused && (incoming ? hostSample.value("sentWireBps").toInteger() > 0 : view.hostActive)) {
-        const auto reserve = incoming
-            ? std::max(0.0, hostSample.value("sustainablePacingBps").toDouble() - hostSample.value("sentWireBps").toDouble())
-            : std::max(0.0, double(view.hostTargetBps) - double(view.receivedVideoBitsPerSecond.value_or(0)));
-        budget = std::min(budget.load() + 512, std::clamp(unsigned(reserve / 4000), 512u, 16000u));
-    } else budget = std::min(1'000'000u, budget.load() + 4000);
 }
 }

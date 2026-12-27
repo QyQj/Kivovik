@@ -13,14 +13,27 @@ class Progress {
     FileProgress status;
     bool peerFailed = false;
     bool ioFailed = false;
-    Clock::time_point sample{};
+    Clock::time_point started{}, sample{};
+    bool backoffPending = false, recovering = false;
     std::uint64_t lastBytes = 0;
     Clock::time_point next{};
+
+    void reduceRate()
+    {
+        // The first congestion report can precede the first complete speed sample.
+        backoffPending = status.bytesPerSecond == 0;
+        if (backoffPending) return;
+        const auto measuredKbps = status.bytesPerSecond / 125;
+        const auto current = networkKbps.load();
+        const auto rate = current ? std::min(current, measuredKbps) : measuredKbps;
+        networkKbps = std::max(256u, rate / 2);
+        recovering = false;
+    }
 
 public:
     std::atomic_bool cancelled = false;
     std::atomic_bool paused = false;
-    std::atomic_uint networkKbps = 8000;
+    std::atomic_uint networkKbps = 0;
 
     explicit Progress(FileOperation op)
     {
@@ -100,7 +113,7 @@ public:
         status.retainedKnown = receiving;
         status.total = total;
         status.state = FileState::running;
-        sample = Clock::now();
+        started = sample = Clock::now();
     }
 
     void directory(FileListing result)
@@ -124,6 +137,7 @@ public:
         status.bytesPerSecond = unsigned((status.done - lastBytes) / std::chrono::duration<double>(now - sample).count());
         lastBytes = status.done;
         sample = now;
+        if (backoffPending) reduceRate();
     }
 
     void checkpoint() const
@@ -132,9 +146,28 @@ public:
         if (cancelled) throw std::runtime_error("已取消。");
     }
 
+    // Only the controller consumes video reports, for both upload and download.
+    void videoFeedback(Clock::time_point congestionAt, bool videoPaused)
+    {
+        std::lock_guard lock(mutex);
+        const auto current = networkKbps.load();
+        if (videoPaused || paused || status.state != FileState::running) {
+            networkKbps = 0;
+            backoffPending = recovering = false;
+        } else if (congestionAt >= started) {
+            reduceRate();
+        } else if (current) {
+            // Reopen in two clean reports even on a link much faster than the last sample.
+            networkKbps = recovering ? 0u : current * 2;
+            recovering = true;
+        }
+    }
+
     void pace(unsigned bytes, unsigned limitMbps)
     {
-        const auto kbps = std::max(128u, std::min(limitMbps * 1000, networkKbps.load()));
+        auto kbps = networkKbps.load();
+        if (limitMbps && (!kbps || limitMbps * 1000 < kbps)) kbps = limitMbps * 1000;
+        if (!kbps) return;
         const auto now = Clock::now();
         if (next < now - 25ms) next = now;
         next += std::chrono::microseconds(8000ull * bytes / kbps);

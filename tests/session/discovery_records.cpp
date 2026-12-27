@@ -62,6 +62,15 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
     const auto partial = records.nearby(L"other", now);
     if (partial.size() != 1 || partial.front().serviceName != L"Host [12345678]._ejyrdp._tcp.local")
         throw std::runtime_error("Keep the identified service when another alias only has PTR");
+    // A single callback can include two aliases with the same identity and timestamp.
+    // The suffixed name sorts first, but only the original still has a usable endpoint.
+    txt.pName = alias;
+    txt.pNext = nullptr;
+    records.update(&txt, now);
+    const auto simultaneous = records.nearby(L"other", now);
+    if (simultaneous.size() != 1 || simultaneous.front().serviceName != partial.front().serviceName)
+        throw std::runtime_error("Prefer a live address when identical device announcements tie");
+    txt.pName = service;
     ptr.dwTtl = 0;
     for (auto* instance : {alias, another}) {
         ptr.Data.PTR.pNameHost = instance;

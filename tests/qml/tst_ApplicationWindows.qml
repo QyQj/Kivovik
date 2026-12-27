@@ -114,7 +114,7 @@ Item {
             function finishDragOut(drop) { dragEvents.push(drop ? "drop" : "cancel") }
             property bool opening: false
             property string directNotice: ""
-            property int limitMbps: 8
+            property int limitMbps: 0
             property var dropped: []
             signal desktopFiles(var paths, real x, real y)
             function observeDesktopDrop(window, pane) {}

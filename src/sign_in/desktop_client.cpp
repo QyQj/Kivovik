@@ -47,16 +47,25 @@ struct DesktopClient::Impl {
 
     Reply request(const std::shared_ptr<DesktopExchange>& source, const Request& command)
     {
-        if (!source || source->state().closing || (source != current.load() && source != tray.load()))
+        const bool releasing = command.operation == Operation::pause || command.operation == Operation::suspend;
+        if (!source || source->state().closing || (source != current.load() && source != tray.load())) {
+            if (releasing) return {};
             throw std::runtime_error("正在等待 Windows 桌面就绪…");
+        }
         auto& data = source->state();
         data.request = command;
         const auto id = ++data.requestId;
         source->signal(Signal::capture);
         const auto timeout = command.operation == Operation::capabilities ? 12000 : 4000;
         if (!source->wait(Signal::reply, timeout) || data.closing || data.responseId != id) {
-            if (link && source == current.load() && !data.closing) link->state().restart = epoch.load();
+            if (!data.closing) {
+                if (link && source == current.load()) link->state().restart = epoch.load();
+                if (releasing) qWarning("Closing an unresponsive desktop capture source");
+            }
             source->close();
+            // A closed exchange can no longer supply frames. Do not let its
+            // missing acknowledgement block the next source or screen restore.
+            if (releasing) return {};
             throw std::runtime_error("Windows 桌面已切换，正在等待新画面…");
         }
         auto reply = data.reply;
@@ -69,7 +78,13 @@ struct DesktopClient::Impl {
     void select(const std::shared_ptr<DesktopExchange>& source)
     {
         if (capture == source) return;
-        if (capture && !capture->state().closing) request(capture, {Operation::pause});
+        if (capture && !capture->state().closing) {
+            try {
+                request(capture, {Operation::pause});
+            } catch (const std::invalid_argument& error) {
+                qWarning("Previous desktop capture rejected pause: %s", error.what());
+            }
+        }
         output.reset();
         capture = source;
         stats.reset();
@@ -80,6 +95,19 @@ struct DesktopClient::Impl {
         });
     }
 
+    std::shared_ptr<DesktopExchange> activeTray(const std::shared_ptr<DesktopExchange>& desktop) const
+    {
+        auto user = desktop && desktop->state().user ? tray.load() : nullptr;
+        if (user && user->state().closing) user.reset();
+        return user;
+    }
+
+    bool matchesOffer(const std::shared_ptr<DesktopExchange>& desktop) const
+    {
+        return offer && desktop && !desktop->state().closing && offeredDesktop == desktop
+            && offer->signInOnly == !desktop->state().user && offeredTray == activeTray(desktop);
+    }
+
     VideoCapabilities capabilities(std::string* diagnostics = nullptr)
     {
         const auto active = current.load();
@@ -87,11 +115,11 @@ struct DesktopClient::Impl {
             if (!link) throw std::runtime_error("Windows 已锁定。请在被控机同时开启“开机自启”和“允许本机被控制”。");
             throw std::runtime_error("正在等待 Windows 桌面就绪…");
         }
-        auto user = active->state().user ? tray.load() : nullptr;
-        if (user && user->state().closing) user.reset();
-        if (offer && offeredDesktop == active && offeredTray == user) return *offer;
+        if (matchesOffer(active)) return *offer;
         if (active != offeredDesktop) close();
         auto& system = active->state();
+        const bool signIn = !system.user;
+        const auto user = activeTray(active);
         system.encoders = known;
         auto reply = request(active, {Operation::capabilities});
         known = system.encoders;
@@ -121,8 +149,6 @@ struct DesktopClient::Impl {
                 else reply.canSelectEncodeSkipping = wgc.canSelectEncodeSkipping;
             }
         }
-        offeredDesktop = active;
-        offeredTray = user;
         if (reply.payloadSize > maxModes || ((reply.hardware | reply.software) & ~allVideoCodecs)
             || (reply.native444Codecs & ~(reply.hardware & native444Formats)))
             throw std::runtime_error("无效的桌面画面能力。");
@@ -131,7 +157,7 @@ struct DesktopClient::Impl {
         caps.hardwareCodecs = reply.hardware;
         caps.softwareCodecs = reply.software;
         caps.canRenderLocalCursor = reply.localCursor != 0;
-        caps.canSelectVideoEncryption = system.user;
+        caps.canSelectVideoEncryption = !signIn;
         caps.canUseDxgi = reply.dxgi != 0;
         caps.canUseWgc = reply.wgc != 0;
         caps.canSelectEncodeSkipping = reply.canSelectEncodeSkipping == 1;
@@ -140,10 +166,12 @@ struct DesktopClient::Impl {
         caps.native444Codecs = reply.native444Codecs;
         caps.canUseH264Roi = reply.h264Roi != 0;
         caps.canUseHevcRoi = reply.hevcRoi != 0;
-        caps.signInOnly = !system.user;
+        caps.signInOnly = signIn;
         const auto& modes = system.modes;
         caps.resolutions.assign(modes.begin(), modes.begin() + reply.payloadSize);
         offer = caps;
+        offeredDesktop = active;
+        offeredTray = user;
         return caps;
     }
 };
@@ -193,9 +221,8 @@ VideoCapabilities DesktopClient::capabilities(std::string& diagnostics) { return
 
 void DesktopClient::suspend()
 {
-    if (impl->capture && !impl->capture->state().closing)
-        impl->request(impl->capture, {Operation::suspend});
-    impl->close();
+    const auto close = qScopeGuard([&] { impl->close(); });
+    if (impl->capture) impl->request(impl->capture, {Operation::suspend});
 }
 
 std::optional<bool> DesktopClient::input(InputEvent event, MouseInjection& injection)
@@ -280,10 +307,14 @@ audio::Devices DesktopClient::devices() const
 std::optional<EncodedVideoFrame> DesktopClient::capture(VideoSettings settings, const VideoCaptureRate& rate,
                                                          std::optional<CapturePickup>& pickup)
 {
-    if (rate.outputOnly && (!impl->capture || !impl->offer)) return {};
-    if (!impl->offer || impl->offeredDesktop != impl->current.load()) impl->capabilities();
+    const auto active = impl->current.load();
+    if (!impl->matchesOffer(active)) {
+        if (rate.outputOnly) return {};
+        impl->capabilities();
+    }
+    if (rate.outputOnly && !impl->capture) return {};
     if (!rate.outputOnly) {
-        const auto useTray = settings.capture == CaptureBackend::wgc && impl->offer->canUseWgc;
+        const bool useTray = settings.capture == CaptureBackend::wgc && impl->offeredTray && impl->offer->canUseWgc;
         impl->select(useTray ? impl->offeredTray : impl->offeredDesktop);
         impl->outputReady = rate.outputReady;
     }
@@ -328,9 +359,11 @@ std::optional<EncodedVideoFrame> DesktopClient::capture(VideoSettings settings, 
     const auto& payload = data.video[slot % data.video.size()];
     frame.bytes.assign(payload.begin(), payload.begin() + reply.payloadSize);
     data.consumed = slot + 1;
-    if (data.closing || impl->offeredDesktop->state().closing) return {};
+    auto& desktop = impl->offeredDesktop->state();
+    const bool signIn = !desktop.user;
+    if (data.closing || desktop.closing || impl->offer->signInOnly != signIn) return {};
     if (tray) impl->request(impl->offeredDesktop, {Operation::checkDesktop});
-    impl->offeredDesktop->state().presented = true;
+    desktop.presented = true;
     return frame;
 }
 }

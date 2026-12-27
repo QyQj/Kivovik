@@ -120,10 +120,7 @@ void session_detail::Context::detachTray()
         ++sourceRevision;
     }
     if (receivingClipboard) ignoreClipboardItem = true;
-    if (!desktopFile.isEmpty()) {
-        sendControl({{"type", "fileCancel"}, {"id", QString::fromLatin1(desktopFile)}});
-        desktopFile.clear();
-    }
+    cancelDesktopFiles();
 }
 
 void session_detail::Context::updateTray(std::uint64_t now)
@@ -142,7 +139,7 @@ void session_detail::Context::updateTray(std::uint64_t now)
             channel.tick = now;
             channel.process = pid;
             const auto descriptor = QJsonDocument(describePeer()).toJson(QJsonDocument::Compact);
-            if (!sendToWorker(descriptor)) throw std::runtime_error("无法发送托盘会话参数。");
+            if (!sendToWorker(&channel, descriptor)) throw std::runtime_error("无法发送托盘会话参数。");
             trayVideo = std::make_shared<host::DesktopExchange>(name, true, true);
             auto& video = trayVideo->state();
             video.stream = GetCurrentProcessId();
@@ -167,7 +164,7 @@ void session_detail::Context::updateTray(std::uint64_t now)
         desktopClient->setTray(ready ? trayVideo : nullptr);
         ++sourceRevision;
     }
-    if (phase == Phase::input) readWorker();
+    if (phase == Phase::input) readWorker(userExchange->state());
 }
 
 void session_detail::Context::updateStream()

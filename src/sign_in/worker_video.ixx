@@ -14,6 +14,7 @@ public:
         : exchange(exchange), data(exchange.state()), backend(backend), authorizeDxgi(std::move(authorizeDxgi)) {}
 
     bool pipelined() const { return desktop.pipelineStats().has_value(); }
+    void discardCapture() { desktop.suspendCapture(); }
 
     Reply process(const Request& request)
     {
@@ -28,9 +29,14 @@ public:
                 }
                 return {.accepted = 1};
             }
+            const bool user = data.user.load();
             if (!capabilities) {
                 capabilities = desktop.capabilities(diagnostics, &data.encoders, backend);
+            } else if (user != userModes) {
+                // The same DXGI worker can survive unlock. Keep its codec probe.
+                desktop.refreshDisplayModes(*capabilities);
             }
+            userModes = user;
             if (request.operation == Operation::capabilities) return offer();
             if (request.operation == Operation::capture || request.operation == Operation::output) return capture(request);
             return {};
@@ -48,6 +54,7 @@ private:
     std::function<bool()> authorizeDxgi;
     DesktopVideo desktop;
     std::optional<VideoCapabilities> capabilities;
+    bool userModes{};
     std::string diagnostics;
 
     Reply offer()

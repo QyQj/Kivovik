@@ -8,9 +8,12 @@ module kivovik.tests;
 import std;
 import kivovik.session;
 
+extern "C" void checkDesktopFiles() noexcept(false);
+
 namespace kivovik::tests {
 void checkFileDrag()
 {
+    checkDesktopFiles();
     QTemporaryDir scratch(QDir::current().filePath("kivovik-test-drag-XXXXXX"));
     QDir root(scratch.path());
     require(scratch.isValid() && root.mkpath("source/资料/空目录") && root.mkpath("other")

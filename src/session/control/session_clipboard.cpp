@@ -128,7 +128,7 @@ bool session_detail::Context::readClipboard()
         clipboardExpected = total;
     }
     if (inStream() && !ignoreClipboardItem && !view.signInDesktop) {
-        if (!sendToWorker(transport->peek(headerBytes + count))) {
+        if (!sendToWorker(trayChannel(), transport->peek(headerBytes + count))) {
             ignoreClipboardItem = true;
         }
     }

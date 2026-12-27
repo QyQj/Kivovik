@@ -5,6 +5,7 @@ target_sources(kivovik_core
         audio/audio_packets.cpp
         audio/audio_recovery.cpp
         audio/audio_adaptation.cpp
+        session/desktop_files.cpp
         session/discovery_records.cpp
         session/protocol_version.cpp
         transport/v2_gso_transport.cpp

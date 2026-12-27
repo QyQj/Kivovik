@@ -104,7 +104,7 @@ private:
     bool controllerCurve() const
     {
         return activeTurn == GameTurnMode::controllerCurve && view.cursorTurnAvailable
-            && gameMouse() && gameTurn.pressed();
+            && gameMouse() && (rawMouse.available() ? rawMouse.rightPressed() : gameTurn.pressed());
     }
     void updateGameTurn();
     void updateCursorClip();
@@ -179,16 +179,13 @@ void RemoteInput::Impl::button(int value, bool down)
     default: return;
     }
     const InputEvent event{down ? InputKind::buttonDown : InputKind::buttonUp, std::to_underlying(button)};
-    if (gameMouse()) rawMouse.edge(event);
-    else sendInput(event);
     if (button == MouseButton::right) {
-        if (down) {
-            gameTurn.press(view.mode, desktopPosition);
-        } else {
-            gameTurn.release(GameMouseTurn::Clock::now());
-        }
+        if (!gameTurn.guiButton(view.mode, down, desktopPosition, GetMessageTime(), GameMouseTurn::Clock::now()))
+            return;
+        sendInput(event);
         if (!down && gameTurn.anchor()) updateState();
-    }
+    } else if (gameMouse()) rawMouse.edge(event);
+    else sendInput(event);
 }
 
 void RemoteInput::Impl::wheel(int vertical, int horizontal)
@@ -217,8 +214,8 @@ bool RemoteInput::Impl::nativeEventFilter(const QByteArray& eventType, void* mes
     switch (event.message) {
     case WM_KILLFOCUS:
         sizingOrMoving = false;
-        releaseCursorClip();
         if (engaged()) release();
+        else releaseCursorClip();
         return false;
     case WM_ACTIVATE:
         if (LOWORD(event.wParam) == WA_INACTIVE) {
@@ -382,13 +379,13 @@ void RemoteInput::Impl::updateCursorClip()
     if (cursorClipped && GetClipCursor(&activeClip) && EqualRect(&activeClip, &clip)) return;
     if (ClipCursor(&clip)) {
         cursorClipped = true;
-        rawMouse.clipChanged(true, gameTurn);
+        rawMouse.clipChanged(true);
     } else releaseCursorClip();
 }
 
 void RemoteInput::Impl::releaseCursorClip()
 {
-    rawMouse.clipChanged(false, gameTurn);
+    rawMouse.clipChanged(false);
     if (!cursorClipped) return;
     ClipCursor(nullptr);
     cursorClipped = false;
@@ -397,7 +394,10 @@ void RemoteInput::Impl::releaseCursorClip()
 void RemoteInput::Impl::updateState()
 {
     const bool useRaw = capturing() && gameMouse() && captureArea;
-    if (!useRaw) rawMouse.stop();
+    if (!useRaw) {
+        // The capture thread may have released a button originally pressed on the desktop.
+        if (const auto finalTurn = rawMouse.stop()) gameTurn = *finalTurn;
+    }
     if (!capturing() && keyboard.ready()) keyboard.release();
     updateGameTurn();
     updateCursorClip();

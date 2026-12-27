@@ -12,12 +12,14 @@ namespace kivovik::sign_in {
 namespace {
 using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
 
-bool flag(const wchar_t* name)
+std::expected<bool, std::uint32_t> flag(const wchar_t* name)
 {
     DWORD value{};
     DWORD bytes = sizeof(value);
-    return RegGetValueW(HKEY_LOCAL_MACHINE, host::settingsKey, name, RRF_RT_REG_DWORD, nullptr, &value, &bytes)
-        == ERROR_SUCCESS && value == 1;
+    const auto status = RegGetValueW(HKEY_LOCAL_MACHINE, host::settingsKey, name, RRF_RT_REG_DWORD, nullptr, &value, &bytes);
+    if (status != ERROR_SUCCESS) return std::unexpected(std::uint32_t(status));
+    if (value > 1) return std::unexpected(std::uint32_t(ERROR_INVALID_DATA));
+    return value == 1;
 }
 
 bool ownerToken(HANDLE token)
@@ -59,15 +61,16 @@ bool displayConsole(std::uint32_t session)
 
 bool registeredUser(void* token) { return ownerToken(token); }
 
-bool bootEnabled() { return flag(L"Enabled"); }
+std::expected<bool, std::uint32_t> bootStatus() { return flag(L"Enabled"); }
+bool bootEnabled() { return bootStatus().value_or(false); }
 
 bool startAfterSignIn()
 {
     // Older installations used Enabled for both the listener and the logon task.
-    return bootOwner() && (flag(L"LogonEnabled") || bootEnabled());
+    return bootOwner() && (flag(L"LogonEnabled").value_or(false) || bootEnabled());
 }
 
-bool localConnectionsOnly() { return flag(L"Loopback"); }
+bool localConnectionsOnly() { return flag(L"Loopback").value_or(false); }
 
 bool bootOwner()
 {

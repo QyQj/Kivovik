@@ -87,15 +87,15 @@ void allowScreenRequests(SC_HANDLE service, PSID sid)
         failed("设置登录服务权限失败", error);
 }
 
-void installProfile(PSID sid, const std::wstring& owner, bool local)
+void installProfile(std::wstring_view listenerSid, const std::wstring& owner, bool local)
 {
     // Machine DPAPI requires a separate protected ACL. Only the dedicated listener may read it.
     std::wstring acl = L"D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
-    // Only flags and the original settings path are visible to the owner. Do not inherit into identity or peers.
-    acl += std::format(L"(A;;0x0001;;;{})", owner);
-    if (sid) acl += std::format(L"(A;CI;KR;;;{})", sidString(sid));
+    if (!listenerSid.empty()) acl += std::format(L"(A;CI;KR;;;{})", listenerSid);
+    // Owner access is confined to flags and the original settings path on the root.
+    const auto rootAcl = acl + std::format(L"(A;;0x0001;;;{})", owner);
     PSECURITY_DESCRIPTOR security{};
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &security, nullptr))
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(rootAcl.c_str(), SDDL_REVISION_1, &security, nullptr))
         failed("初始化开机权限失败");
     const auto release = qScopeGuard([&] { LocalFree(security); });
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), security, FALSE};
@@ -107,8 +107,22 @@ void installProfile(PSID sid, const std::wstring& owner, bool local)
     const auto close = qScopeGuard([&] { RegCloseKey(key); });
     if (disposition != REG_CREATED_NEW_KEY && !sign_in::bootOwner())
         throw std::runtime_error("本机开机访问由另一 Windows 帐户管理。");
-    if (const auto status = RegSetKeySecurity(key, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, security))
-        failed("设置开机配置权限失败", status);
+    constexpr auto rights = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    if (const auto status = RegSetKeySecurity(key, rights, security)) failed("设置开机配置权限失败", status);
+
+    // Existing identity material must keep its contents and must never inherit the owner's query right.
+    HKEY identity{};
+    const auto opened = RegOpenKeyExW(key, L"identity", 0, WRITE_DAC, &identity);
+    if (opened == ERROR_SUCCESS) {
+        const auto closeIdentity = qScopeGuard([&] { RegCloseKey(identity); });
+        PSECURITY_DESCRIPTOR restricted{};
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &restricted, nullptr))
+            failed("初始化开机身份权限失败");
+        const auto freeIdentity = qScopeGuard([&] { LocalFree(restricted); });
+        if (const auto status = RegSetKeySecurity(identity, rights, restricted)) failed("设置开机身份权限失败", status);
+    } else if (opened != ERROR_FILE_NOT_FOUND) {
+        failed("读取开机身份权限失败", opened);
+    }
     if (const auto status = RegSetValueExW(key, L"Owner", 0, REG_SZ, reinterpret_cast<const BYTE*>(owner.c_str()),
             DWORD((owner.size() + 1) * sizeof(wchar_t)))) failed("保存开机用户失败", status);
     const auto preferences = preferencesDirectory();
@@ -139,11 +153,14 @@ void configureLogon(bool enable, bool loopback)
     if (status == ERROR_SUCCESS) {
         RegCloseKey(profile);
         if (!sign_in::bootOwner()) throw std::runtime_error("本机开机访问由另一 Windows 帐户管理。");
-    } else if (status != ERROR_FILE_NOT_FOUND) {
+    } else if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) {
         failed("无法查询开机配置", status);
     }
     const auto directory = installFiles();
-    installProfile(nullptr, owner, loopback);
+    const auto listening = sign_in::bootStatus();
+    if (!listening && listening.error() != ERROR_FILE_NOT_FOUND && listening.error() != ERROR_PATH_NOT_FOUND)
+        failed("读取开机服务状态失败", listening.error());
+    installProfile(listening.value_or(false) ? host::serviceSid() : std::wstring{}, owner, loopback);
     setLogonStart(true, owner, directory);
 }
 
@@ -180,7 +197,7 @@ void configureHost(bool enable, bool loopback)
     SID_NAME_USE use{};
     if (!LookupAccountNameW(nullptr, account, sid, &length, domain, &domainLength, &use))
         failed("读取开机服务帐户失败");
-    installProfile(sid, currentOwner(), loopback);
+    installProfile(sidString(sid), currentOwner(), loopback);
     allowScreenRequests(screen.get(), sid);
     changeStart(boot.get(), SERVICE_AUTO_START);
 }

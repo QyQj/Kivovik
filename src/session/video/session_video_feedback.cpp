@@ -43,11 +43,18 @@ void session_detail::Context::applyCongestionDecision()
     const bool ceilingChanged = std::abs(decision.policerCeilingBps - previous.policerCeilingBps)
         > 0.01 * previous.policerCeilingBps;
     const bool enteredDrain = previous.state != congestion::State::Drain && decision.state == congestion::State::Drain;
-    const bool congestionReduction = decision.signal != congestion::CongestionSignal::None
-        && decision.currentBps < previous.currentBps;
-    if (probeTransition || previous.policerDetected != decision.policerDetected || ceilingChanged
-        || enteredDrain || congestionReduction) {
+    const bool congested = decision.signal != congestion::CongestionSignal::None;
+    const bool congestionReduction = congested && decision.currentBps < previous.currentBps;
+    const bool logTransition = probeTransition || previous.policerDetected != decision.policerDetected
+        || ceilingChanged || enteredDrain || congestionReduction;
+    // At the video floor a fresh overload cannot lower the encoder budget any further.
+    const bool congestedAtFloor = congested && decision.state == congestion::State::Drain
+        && decision.currentBps <= std::min(congestionConfig.minEncoderBps, congestionConfig.userCapBps);
+    if (logTransition || congestedAtFloor) {
         const auto traffic = videoSender->traffic(previous.currentBps);
+        if ((congestionReduction || congestedAtFloor) && !videoPaused && !traffic.appLimited)
+            videoBackoffAt = Clock::now();
+        if (!logTransition) return;
         recordStreamEvent(true, view.traceId, {{"event", "cc_transition"},
             {"fromState", std::to_underlying(previous.state)}, {"toState", std::to_underlying(decision.state)},
             {"signal", std::to_underlying(decision.signal)}, {"currentBps", qint64(decision.currentBps)},

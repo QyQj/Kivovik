@@ -31,8 +31,9 @@ void WINAPI control(DWORD code)
     if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN) stopping.store(true);
 }
 
-void listen()
+DWORD listen()
 {
+    DWORD result = ERROR_SUCCESS;
     QEventLoop loop;
     Session host(L"default", {}, AuthorizationPolicy::listener);
     const bool local = sign_in::localConnectionsOnly();
@@ -52,10 +53,11 @@ void listen()
 
     QTimer monitor;
     QObject::connect(&monitor, &QTimer::timeout, [&] {
-        const bool enabled = sign_in::bootEnabled();
-        if (stopping.load() || !enabled) {
-            // Explicitly disabling access ends this session. A system restart can still recover it.
-            if (!enabled) host.disconnect();
+        const auto enabled = sign_in::bootStatus();
+        if (stopping.load() || !enabled.value_or(false)) {
+            // A failed permission check also stops access, but SCM must see the read error.
+            if (!enabled) result = enabled.error();
+            if (!enabled.value_or(false)) host.disconnect();
             loop.quit();
             return;
         }
@@ -64,20 +66,23 @@ void listen()
     monitor.start(40ms);
     host.update();
     loop.exec();
+    return result;
 }
 
 DWORD run()
 {
-    if (!sign_in::bootEnabled()) return ERROR_SUCCESS;
+    const auto enabled = sign_in::bootStatus();
+    if (!enabled) return enabled.error();
+    if (!*enabled) return ERROR_SUCCESS;
     int argc = 1;
     char program[] = "KivovikService";
     char* argv[]{program, nullptr};
     QCoreApplication app(argc, argv);
     QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
     const SessionRuntime runtime;
-    listen();
+    const auto result = listen();
     report(SERVICE_STOP_PENDING);
-    return ERROR_SUCCESS;
+    return result;
 }
 
 void WINAPI serviceMain(DWORD, LPWSTR*)

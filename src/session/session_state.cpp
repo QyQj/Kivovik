@@ -105,13 +105,15 @@ struct Context : QObject {
     std::shared_ptr<host::DesktopExchange> exchange;
     std::unique_ptr<host::UserExchange> userExchange;
     bool pendingDesktopRead{};
-    QByteArray desktopFile;
+    QString desktopFile, desktopPull;
+    void cancelDesktopFiles();
+    host::UserData* trayChannel() const { return userExchange ? &userExchange->state() : nullptr; }
     void updateDesktop();
-    bool sendToWorker(const QByteArray& bytes);
-    bool forwardFile(const QString& type, const QJsonObject& message);
+    static bool sendToWorker(host::UserData* channel, const QByteArray& bytes);
+    bool forwardFile(host::UserData* channel, const QString& type, const QJsonObject& message);
     bool forwardClipboard(const QByteArray& record);
     bool writeControl(const QByteArray& bytes);
-    void readWorker();
+    void readWorker(host::UserData& data);
     std::optional<PointerState> desktopPointer() const;
     std::wstring ticket;
     bool peerSystemAudio = false;
@@ -154,7 +156,7 @@ struct Context : QObject {
     bool drsAtLowestTier = false;
     std::uint64_t previousSettled = 0, previousLost = 0;
     std::uint64_t previousRxBytes = 0;
-    Clock::time_point lastFeedback{};
+    Clock::time_point lastFeedback{}, videoBackoffAt{};
     std::chrono::milliseconds mediaRtt{};
     quint16 peerVideoPort = 0;
     Clock::time_point videoSetupDeadline{};

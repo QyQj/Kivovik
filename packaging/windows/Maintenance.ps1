@@ -1,6 +1,6 @@
 ﻿#Requires -RunAsAdministrator
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare','Resume','Remove','Keep','Driver','MigrateDisplay','Migrate','Firewall','ClientAccess')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Prepare','Stop','Resume','Remove','Keep','Driver','MigrateDisplay','Migrate','Firewall','ClientAccess')][string]$Action,
     [Parameter(Mandatory)][string]$InstallDir,
     [string]$Previous,
     [string]$Source,
@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $homeDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 $legacyDir = if ($Previous) { [IO.Path]::GetFullPath($Previous).TrimEnd('\') } else { "$env:ProgramFiles\Kivovik.Startup" }
-$upgrade = $Action -in 'Prepare','Migrate','Resume' -and $legacyDir -ne $homeDir -and
+$upgrade = $Action -in 'Prepare','Stop','Migrate','Resume' -and $legacyDir -ne $homeDir -and
     (Test-Path -LiteralPath "$legacyDir\Kivovik.exe")
 $bootSubkey = 'SOFTWARE\KivovikService'
 $bootKey = "HKLM:\$bootSubkey"
@@ -89,7 +89,7 @@ function Initialize-InstallDirectory([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
     $owners = 'S-1-5-18','S-1-5-32-544'
     if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $owners) {
-        throw "Unexpected owner or inherited permissions: $Path"
+        throw "目录所有者或继承权限不符合要求，请由管理员检查 $Path 。如目录为空且确认没有其他程序使用，请手动移走该目录后重试。"
     }
     foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
         if ($rule.AccessControlType -ne 'Allow' -or
@@ -127,15 +127,29 @@ function Get-LogonFolder {
         return $folder
     }
 }
-function Set-LogonStart {
+function ConvertTo-ClientOwner($Value) {
+    if ($Value -isnot [string] -or [string]::IsNullOrWhiteSpace($Value)) {
+        throw '开机访问配置缺少有效的 Owner，请先由原管理帐户修复开机设置。'
+    }
+    try { [Security.Principal.SecurityIdentifier]::new($Value) }
+    catch [ArgumentException] { throw '开机访问配置的 Owner 不是有效的 Windows 帐户标识，请先修复开机设置。' }
+}
+function Assert-ClientAccess {
+    $configured = if (Test-Path -LiteralPath $bootKey) {
+        ConvertTo-ClientOwner (Get-ItemProperty -LiteralPath $bootKey).Owner
+    }
+    if (!$LogonChange) { return }
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $shell = Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" | Select-Object -First 1
     if (!$shell -or (Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid).Sid -ne $owner) {
         throw '请在当前登录帐户下使用同一帐户的管理员权限更改开机启动。'
     }
+    if ($configured -and $configured.Value -ne $owner) { throw '开机启动由另一 Windows 帐户管理。' }
+}
+function Set-LogonStart {
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $settings = if (Test-Path -LiteralPath $bootKey) { Get-ItemProperty -LiteralPath $bootKey }
-    if ($settings.Owner -and $settings.Owner -ne $owner) { throw '开机启动由另一 Windows 帐户管理。' }
     $scope = if ($settings.Loopback) { 'local' } else { 'lan' }
     $options = @{
         FilePath = "$homeDir\Kivovik.exe"
@@ -154,7 +168,7 @@ function Update-ClientAccess {
         $bootSubkey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $rights)
     if ($key) {
         try {
-            $sid = [Security.Principal.SecurityIdentifier]::new($key.GetValue('Owner'))
+            $sid = ConvertTo-ClientOwner ($key.GetValue('Owner'))
             # No inheritance. Machine identity and authorization subkeys stay restricted.
             $acl = $key.GetAccessControl([Security.AccessControl.AccessControlSections]::Access)
             $rule = [Security.AccessControl.RegistryAccessRule]::new(
@@ -177,8 +191,10 @@ function Stop-HostProcesses($Services) {
     if ($upgrade) { $clientPaths += "$legacyDir\Kivovik.exe" }
     foreach ($client in Get-Process -Name Kivovik -ErrorAction SilentlyContinue) {
         if ($client.Path -notin $clientPaths) { continue }
-        if ($Action -ne 'Prepare') { throw '请先从托盘退出 Kivovik，再重试。' }
-        if (!$client.WaitForExit(15000)) { throw 'Kivovik 未能在 15 秒内退出，本次升级已停止。' }
+        if ($client.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) {
+            throw "Kivovik 正在其他 Windows 会话中运行，请在会话 $($client.SessionId) 退出托盘程序后重试。"
+        }
+        if (!$client.WaitForExit(15000)) { throw 'Kivovik 未能在 15 秒内退出，请从托盘退出后重试。' }
     }
     foreach ($service in $Services) {
         $controller = Get-Service -Name $service.Name
@@ -293,6 +309,7 @@ function Remove-Host($Services,$Folder) {
 }
 try {
     if ($Action -eq 'Prepare') { Assert-InstallPath }
+    if ($Action -in 'Prepare','ClientAccess') { Assert-ClientAccess }
     if ($upgrade) { Initialize-InstallDirectory $legacyDir }
     if ($Action -ne 'Prepare') { Initialize-InstallDirectory $homeDir }
     if ($Action -eq 'ClientAccess') {
@@ -323,7 +340,7 @@ try {
         exit 0
     }
     $folder = Get-LogonFolder
-    if ($upgrade -and $Action -ne 'Resume') {
+    if ($upgrade -and $Action -in 'Prepare','Migrate') {
         . "$PSScriptRoot\Upgrade.ps1"
         if ($Action -eq 'Prepare') {
             Test-LegacyLayout
@@ -341,8 +358,9 @@ try {
             catch { Write-Output "DisplayUnavailable=$($_.Exception.Message)" }
         }
         Initialize-InstallDirectory $homeDir
+        exit 0
     }
-    if ($Action -eq 'Prepare' -and ($services | Where-Object {
+    if ($Action -eq 'Stop' -and ($services | Where-Object {
         $_.Name -eq 'KivovikService' -and $_.State -eq 'Running'
     })) { Write-Output 'HostRunning' }
     Stop-HostProcesses $services

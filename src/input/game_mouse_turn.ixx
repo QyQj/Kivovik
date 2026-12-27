@@ -8,6 +8,36 @@ export class GameMouseTurn {
 public:
     using Clock = std::chrono::steady_clock;
 
+    bool guiButton(MouseMode mode, bool down, InputEvent position, std::uint32_t messageMs, Clock::time_point now)
+    {
+        if (mode == MouseMode::game) return false;
+        // A queued Qt click may reach us after capture has already returned to the desktop.
+        if (lastRawButtonMs) {
+            if (static_cast<std::int32_t>(messageMs - *lastRawButtonMs) <= 0) return false;
+            lastRawButtonMs.reset();
+            if (down == held) return false;
+        }
+        if (down) press(mode, position);
+        else release(now);
+        return true;
+    }
+
+    void rawReport(bool down, bool up, const RawMouseSample& raw, const auto& edge, const auto& move)
+    {
+        // One report may contain both transitions and motion. Keep its last step inside the drag.
+        if (down && !held) {
+            lastRawButtonMs = raw.messageMs;
+            press(MouseMode::game, {});
+            edge(InputKind::buttonDown);
+        }
+        if ((raw.dx || raw.dy) && !ignoreRelativeMove(raw.captured)) move(raw);
+        if (up && held) {
+            lastRawButtonMs = raw.messageMs;
+            edge(InputKind::buttonUp);
+            release(raw.captured);
+        }
+    }
+
     void press(MouseMode mode, InputEvent position)
     {
         held = true;
@@ -28,7 +58,9 @@ public:
         if (mode == MouseMode::game && origin) turning = true;
         if (mode != MouseMode::desktop || !released) return {};
         const auto position = origin;
-        reset();
+        origin.reset();
+        turning = false;
+        released.reset();
         return position;
     }
 
@@ -55,6 +87,7 @@ public:
     void reset() { *this = {}; }
 
 private:
+    std::optional<std::uint32_t> lastRawButtonMs;
     std::optional<InputEvent> origin;
     bool turning = false;
     bool held = false;

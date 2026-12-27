@@ -19,19 +19,23 @@ using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
 SERVICE_STATUS_HANDLE statusHandle{};
 HANDLE stopEvent{};
 
-void report(DWORD state, DWORD error = ERROR_SUCCESS)
+void report(DWORD state, DWORD error = ERROR_SUCCESS, DWORD checkpoint = 1)
 {
     SERVICE_STATUS status{};
     status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     status.dwCurrentState = state;
     status.dwWin32ExitCode = error;
-    if (state == SERVICE_RUNNING) status.dwControlsAccepted = SERVICE_ACCEPT_STOP;
+    if (state == SERVICE_RUNNING) status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    if (state == SERVICE_STOP_PENDING) {
+        status.dwWaitHint = 15000;
+        status.dwCheckPoint = checkpoint;
+    }
     SetServiceStatus(statusHandle, &status);
 }
 
 void WINAPI control(DWORD code)
 {
-    if (code == SERVICE_CONTROL_STOP) {
+    if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN) {
         report(SERVICE_STOP_PENDING);
         SetEvent(stopEvent);
     }
@@ -114,6 +118,8 @@ DWORD serve(std::wstring ticket)
         worker.reset();
     };
     const auto release = qScopeGuard([&] {
+        // Stream exit also enters this path without a service control request.
+        report(SERVICE_STOP_PENDING, ERROR_SUCCESS, 2);
         display.shutdown();
         state.closing = true;
         while (!display.stopped()) {
@@ -128,6 +134,7 @@ DWORD serve(std::wstring ticket)
             }
             Sleep(40);
         }
+        report(SERVICE_STOP_PENDING, ERROR_SUCCESS, 3);
         stopWorker();
     });
     ULONGLONG retry{};

@@ -510,14 +510,19 @@ VideoCapabilities DesktopVideo::capabilities(std::string& error, SessionEncoders
     error.clear();
     auto caps = softwareEncoderCapabilities();
     caps.canUseVirtualDisplay = VirtualDisplayDevice::configured();
-    caps.display = impl->display.resolution();
-    caps.resolutions = impl->display.resolutions();
+    refreshDisplayModes(caps);
     impl->tryGraphics = probeVideoHardware(caps, impl->path, error, known, backend);
     caps.canSelectEncodeSkipping = impl->tryGraphics;
     impl->hardwareStartupFailed = !impl->tryGraphics;
     impl->hardwareCodecs = caps.hardwareCodecs;
     if (!impl->tryGraphics) error += "; using GDI and FFmpeg software encoding";
     return caps;
+}
+
+void DesktopVideo::refreshDisplayModes(VideoCapabilities& caps) const
+{
+    caps.display = impl->display.resolution();
+    caps.resolutions = impl->display.resolutions();
 }
 
 CaptureSetupTiming DesktopVideo::takeSetupTiming() { return std::exchange(impl->setup, {}); }

@@ -62,30 +62,47 @@ bool session_detail::Context::writeControl(const QByteArray& bytes)
     return transport && transport->write(bytes) == bytes.size();
 }
 
-bool session_detail::Context::sendToWorker(const QByteArray& bytes)
+bool session_detail::Context::sendToWorker(host::UserData* channel, const QByteArray& bytes)
 {
-    return userExchange && !userExchange->state().closing
-        && queueRecord(userExchange->state().toUser, bytes);
+    return channel && !channel->closing && queueRecord(channel->toUser, bytes);
 }
 
-bool session_detail::Context::forwardFile(const QString& type, const QJsonObject& message)
+void session_detail::Context::cancelDesktopFiles()
+{
+    if (!desktopPull.isEmpty())
+        sendControl({{"type", "fileDragOffer"}, {"id", std::exchange(desktopPull, QString{})}, {"count", 0}});
+    if (!desktopFile.isEmpty())
+        sendControl({{"type", "fileCancel"}, {"id", std::exchange(desktopFile, QString{})}});
+}
+
+bool session_detail::Context::forwardFile(host::UserData* channel, const QString& type, const QJsonObject& message)
 {
     const auto id = decodeHex(message, "id", 16);
-    if (id.isEmpty() || (type != "fileDrag" && type != "fileOpen" && type != "filePause" && type != "fileCancel" && type != "fileReject"))
+    const bool drag = type == "fileDrag";
+    if (id.isEmpty() || (!drag && type != "fileOpen" && type != "filePause" && type != "fileCancel" && type != "fileReject"))
         return false;
-    if (view.signInDesktop || !userExchange || userExchange->state().closing) {
-        if (type == "fileOpen") sendControl({{"type", "fileReject"}, {"id", hexField(id)}, {"reason", "请先完成 Windows 登录。"}});
-        return true;
+    const auto token = hexField(id);
+    const bool pull = drag && message.value("pull").toBool();
+    const bool end = drag && message.value("end").toBool();
+    if (drag && (!peerFileDrag || (pull && end))) return false;
+    if (end && desktopPull == token) desktopPull.clear();
+    if (type == "fileCancel" && desktopFile == token) desktopFile.clear();
+
+    // Applying the final pointer position can wait for another process. The tray
+    // can close during that wait, even if it was available when the request arrived.
+    const bool available = !view.signInDesktop && channel && !channel->closing;
+    const bool canForward = available && (!drag || (view.fileDragAvailable && view.recovery == RecoveryStage::none));
+    if (canForward && (!pull || holdFileDrag(message))
+        && sendToWorker(channel, QJsonDocument(message).toJson(QJsonDocument::Compact))) {
+        if (type == "fileOpen") desktopFile = token;
+        if (pull) desktopPull = token;
+    } else if (pull) {
+        sendControl({{"type", "fileDragOffer"}, {"id", token}, {"count", 0}});
+    } else if (type == "fileOpen") {
+        sendControl({{"type", "fileReject"}, {"id", token},
+                     {"reason", view.signInDesktop ? "请先完成 Windows 登录。" : "文件传输需要被控端托盘程序。"}});
     }
-    if (type == "fileDrag") {
-        if (!view.fileDragAvailable || view.recovery != RecoveryStage::none) return true;
-        if (message.value("pull").toBool() && !holdFileDrag(message)) {
-            sendControl({{"type", "fileDragOffer"}, {"id", hexField(id)}, {"count", 0}});
-            return true;
-        }
-    }
-    if (type == "fileOpen") desktopFile = id.toHex();
-    return sendToWorker(QJsonDocument(message).toJson(QJsonDocument::Compact));
+    return true;
 }
 
 bool session_detail::Context::forwardClipboard(const QByteArray& record)
@@ -100,9 +117,8 @@ bool session_detail::Context::forwardClipboard(const QByteArray& record)
     return writeControl(record);
 }
 
-void session_detail::Context::readWorker()
+void session_detail::Context::readWorker(host::UserData& data)
 {
-    auto& data = userExchange->state();
     if (pendingDesktopRead && data.toUser.pending() < 64) {
         pendingDesktopRead = false;
         readControl();
@@ -121,7 +137,15 @@ void session_detail::Context::readWorker()
             if ((kind != "filePort" && kind != "fileReject" && kind != "fileCancel"
                  && !(peerFileDrag && kind == "fileDragOffer"))
                 || decodeHex(record, "id", 16).isEmpty()) return finish(L"无效的桌面文件消息。");
+            const auto id = record.value("id").toString();
+            if (kind == "fileDragOffer") {
+                if (desktopPull != id) continue;
+                desktopPull.clear();
+            } else if ((kind == "fileReject" || kind == "fileCancel") && desktopFile == id) {
+                desktopFile.clear();
+            }
             sendControl(record);
+            if (!transport) return;
         }
     }
 }

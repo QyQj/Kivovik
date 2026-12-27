@@ -72,9 +72,18 @@ public:
         mfxSyncPoint sync = nullptr;
         const auto deadline = Clock::now() + std::chrono::milliseconds(100);
         mfxStatus status;
+        mfxU32 headerBytesLeft = 0;
         do {
             status = MFXVideoDECODE_DecodeFrameAsync(session_.get(), &stream, nullptr, &output, &sync);
-            if (status != MFX_WRN_DEVICE_BUSY || sync) break;
+            if (sync || output) break;
+            if (status == MFX_WRN_VIDEO_PARAM_CHANGED) {
+                // Resume at the decoder's offset. Never resubmit consumed bytes
+                // or spin on the same sequence header without making progress.
+                if (!stream.DataLength || stream.DataLength == headerBytesLeft) break;
+                headerBytesLeft = stream.DataLength;
+                continue;
+            }
+            if (status != MFX_WRN_DEVICE_BUSY) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         } while (Clock::now() < deadline);
         latest_.reset(output);

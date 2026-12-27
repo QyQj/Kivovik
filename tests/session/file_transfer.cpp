@@ -119,7 +119,10 @@ void checkFileTransfer()
             && !controller.startFiles({FileOperation::download, {}, path("download"), {drive}}),
             "A drive list is neither a transfer target nor a selectable folder");
     FileRequest upload{FileOperation::upload, path("host"), {}, {path("local/资料"), path("local/empty")}};
-    require(controller.startFiles(upload), "Start multi-file upload");
+    upload.limitMbps = 1001;
+    require(!controller.startFiles(upload), "Reject a manual file limit above 1000 Mbps");
+    upload.limitMbps = 0;
+    require(controller.startFiles(upload), "Start unlimited multi-file upload");
     finish();
     same("host/资料/内容.bin", data);
     same("host/empty", "old");

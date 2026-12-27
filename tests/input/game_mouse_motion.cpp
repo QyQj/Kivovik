@@ -61,6 +61,68 @@ void checkCursorTurn()
     std::cout << "Cursor turn: 400 single-pixel steps and one 400-pixel step both land at 1680.\n";
 }
 
+void checkRawMouseOrder()
+{
+    using namespace std::chrono_literals;
+    constexpr InputEvent origin{InputKind::absoluteMove, 1234, 5678};
+    const auto now = GameMouseTurn::Clock::now();
+    GameMouseTurn gui;
+    GameMouseTurn capture = gui;
+    using Step = std::pair<InputKind, int>;
+    std::vector<Step> steps;
+    const auto report = [&](std::uint32_t ms, int dx, bool down, bool up) {
+        capture.rawReport(down, up, {now + std::chrono::milliseconds(ms), dx, 0, ms},
+            [&](InputKind kind) { steps.emplace_back(kind, 0); },
+            [&](const RawMouseSample& raw) {
+                steps.emplace_back(capture.pressed() ? InputKind::rawTurn : InputKind::relativeMove, raw.dx);
+            });
+    };
+
+    report(10, 0, true, false);
+    report(11, 18, false, false);
+    report(12, -18, false, false);
+    report(13, 0, false, true);
+    report(14, 4, false, false);
+    require(steps == std::vector<Step>{{InputKind::buttonDown, 0}, {InputKind::rawTurn, 18},
+            {InputKind::rawTurn, -18}, {InputKind::buttonUp, 0}, {InputKind::relativeMove, 4}},
+            "Finish a right turn and resume free motion before the GUI catches up");
+
+    gui = capture;
+    require(!gui.guiButton(MouseMode::desktop, true, origin, 10, now + 52ms)
+            && !gui.guiButton(MouseMode::desktop, false, origin, 13, now + 53ms)
+            && gui.guiButton(MouseMode::desktop, true, origin, 54, now + 54ms),
+            "Reject queued game clicks after handoff but accept a fresh desktop press");
+    gui.update(MouseMode::game);
+    capture = gui;
+    steps.clear();
+    report(55, 3, true, false);
+    report(56, 5, false, true);
+    report(57, 9, false, false);
+    report(58, -7, true, false);
+    report(59, 0, false, true);
+    require(steps == std::vector<Step>{{InputKind::rawTurn, 3}, {InputKind::rawTurn, 5},
+            {InputKind::buttonUp, 0}, {InputKind::buttonDown, 0}, {InputKind::rawTurn, -7}, {InputKind::buttonUp, 0}},
+            "Keep motion inside each drag and accept a new press during cursor restoration");
+    gui = capture;
+    const auto restored = gui.update(MouseMode::desktop);
+    require(restored && restored->x == origin.x && restored->y == origin.y
+            && !gui.update(MouseMode::desktop) && !gui.guiButton(MouseMode::desktop, false, origin, 59, now + 80ms),
+            "A raw release restores the desktop press point exactly once");
+
+    steps.clear();
+    capture.reset();
+    constexpr auto tick = std::numeric_limits<std::uint32_t>::max();
+    report(tick, 8, true, true);
+    report(tick, 0, false, true);
+    require(steps == std::vector<Step>{{InputKind::buttonDown, 0}, {InputKind::rawTurn, 8}, {InputKind::buttonUp, 0}}
+            && !capture.pressed(), "Dispatch a combined report once even if the release is repeated");
+    gui = capture;
+    require(!gui.guiButton(MouseMode::desktop, true, origin, tick - 1, now)
+            && gui.guiButton(MouseMode::desktop, true, origin, 1, now),
+            "Accept a new desktop press across the Windows message clock wrap");
+    std::cout << "Raw mouse: delayed GUI, combined reports, handoff and cursor restoration passed.\n";
+}
+
 void checkGameMouseTurn()
 {
     using namespace std::chrono_literals;
@@ -115,6 +177,7 @@ void checkGameMouseMotion()
 {
     checkCursorTurn();
     checkGameMouseTurn();
+    checkRawMouseOrder();
     GameMouseMotion motion;
     const auto expect = [&](std::int32_t x, std::int32_t y, std::int32_t expectedX, std::int32_t expectedY) {
         require(motion.scale(x, y) == std::pair{expectedX, expectedY}, "Scale signed game mouse counts");

@@ -57,6 +57,8 @@ void receiveFiles(FileStream& stream, const Directory& destination, const std::v
             check(stream.number(count) == index && stream.number(size) == offset, "文件数据偏移不一致。");
             const auto bytes = unsigned(stream.number(std::min<std::uint64_t>(chunkBytes, size - offset)));
             check(bytes > 0, "文件数据块为空。");
+            // Pacing reads at the controller also slows a sender in the separate tray process via TCP.
+            stream.progress.pace(bytes, 0);
             file.write(stream.read(bytes));
             stream.progress.advance(bytes);
             offset += bytes;

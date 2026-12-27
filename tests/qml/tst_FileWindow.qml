@@ -28,7 +28,7 @@ Item {
         property bool refuseNavigation: false
         function localName(url) { return url.toString().startsWith("file:///") ? url.toString().slice(8) : "" }
         property bool busy: false
-        property int limitMbps: 8
+        property int limitMbps: 0
         property var task: ({})
         property string error: ""
         property var sent: []
@@ -55,6 +55,7 @@ Item {
         property var panel
         function init() {
             model.reset()
+            model.limitMbps = 0
             model.refuseNavigation = false
             model.remoteLocations = model.hostFolders
             model.localPath = "C:/example"
@@ -71,6 +72,38 @@ Item {
             comp.destroy()
         }
         function cleanup() { if (panel) panel.destroy() }
+        function test_transferLimit() {
+            const limit = findChild(panel.contentItem, "limit")
+            verify(!!limit, "Object exists")
+            compare(limit.displayText, qsTr("不限速"))
+            compare(model.limitMbps, 0)
+            mouseClick(limit.up.indicator)
+            tryCompare(model, "limitMbps", 1)
+            model.busy = true
+            tryCompare(limit, "enabled", false)
+            model.busy = false
+            tryCompare(limit, "enabled", true)
+            dragBetween("localRow0", "remotePane")
+            tryCompare(model, "sent", [true, "本地.txt", 1, false])
+            mouseClick(limit.down.indicator)
+            tryCompare(model, "limitMbps", 0)
+            tryCompare(limit, "displayText", qsTr("不限速"))
+        }
+        function test_editTransferLimit() {
+            const limit = findChild(panel.contentItem, "limit")
+            verify(!!limit, "Object exists")
+            panel.requestActivate()
+            tryCompare(panel, "active", true)
+            mouseClick(limit.contentItem)
+            tryCompare(limit.contentItem, "selectedText", qsTr("不限速"))
+            for (const mbps of [1000, 0]) {
+                limit.contentItem.forceActiveFocus()
+                limit.contentItem.text = String(mbps)
+                keyClick(Qt.Key_Return)
+                tryCompare(model, "limitMbps", mbps)
+            }
+            tryCompare(limit, "displayText", qsTr("不限速"))
+        }
         function test_retryNotice() {
             const notice = findChild(panel, "retainedNotice")
             verify(notice)
@@ -100,7 +133,7 @@ Item {
             tryCompare(dialog, "opened", true)
             compare(model.sent.length, 0)
             mouseClick(findChild(dialog, "confirmFiles"))
-            tryCompare(model, "sent", [true, "C:/example/文件.bin", 8, true])
+            tryCompare(model, "sent", [true, "C:/example/文件.bin", 0, true])
         }
         function test_longDestinationAndMultipleFiles() {
             panel.height = panel.minimumHeight
@@ -122,7 +155,7 @@ Item {
             mouseWheel(destination.contentItem, 40, 20, 0, -240)
             tryVerify(() => destination.contentItem.contentY > 0)
             mouseClick(findChild(dialog, "confirmFiles"))
-            tryCompare(model, "sent", [true, paths[0], 8, true])
+            tryCompare(model, "sent", [true, paths[0], 0, true])
             tryCompare(panel, "incoming", [])
             model.externalFiles(paths)
             tryCompare(dialog, "opened", true)
@@ -362,11 +395,11 @@ Item {
         }
         function test_upload() {
             dragBetween("localRow0", "remotePane")
-            tryCompare(model, "sent", [true, "本地.txt", 8, false])
+            tryCompare(model, "sent", [true, "本地.txt", 0, false])
         }
         function test_download() {
             dragBetween("remoteRow0", "localPane")
-            tryCompare(model, "sent", [false, "远端.txt", 8, false])
+            tryCompare(model, "sent", [false, "远端.txt", 0, false])
         }
     }
 }

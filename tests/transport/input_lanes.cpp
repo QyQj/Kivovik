@@ -7,6 +7,7 @@ module;
 module kivovik.tests;
 
 import std;
+import kivovik.game_mouse_turn;
 import kivovik.session;
 import kivovik.transport;
 
@@ -218,6 +219,29 @@ void checkDesktopBacklog(const InputMasterKey& keys)
             "Skip obsolete drag positions but preserve the landing point");
 }
 
+void queueRawReversal(InputLink& controller)
+{
+    GameMouseTurn gui;
+    bool sent = true;
+    std::jthread capture([&, turn = gui]() mutable {
+        const auto edge = [&](InputKind kind) {
+            sent &= controller.send({kind, std::to_underlying(MouseButton::right), 0, 2});
+        };
+        const auto move = [&](const RawMouseSample& raw) {
+            sent &= controller.send({InputKind::relativeMove, raw.dx, raw.dy, 2}, raw);
+        };
+        turn.rawReport(true, false, {InputClock::now(), 0, 0, 20}, edge, move);
+        turn.rawReport(false, false, {InputClock::now(), 30, 0, 21}, edge, move);
+        turn.rawReport(false, false, {InputClock::now(), -30, 0, 22}, edge, move);
+        turn.rawReport(false, true, {InputClock::now(), 0, 0, 23}, edge, move);
+        turn.rawReport(false, false, {InputClock::now(), 3, 1, 24}, edge, move);
+    });
+    capture.join();
+    require(sent && !gui.guiButton(MouseMode::game, true, {}, 20, InputClock::now())
+            && !gui.guiButton(MouseMode::game, false, {}, 23, InputClock::now()),
+            "Queue the entire turn without replaying delayed GUI edges");
+}
+
 void checkMotionLoss(const InputMasterKey& keys, bool cursorTurnFences)
 {
     std::vector<InputEvent> events;
@@ -361,11 +385,7 @@ void checkMotionLoss(const InputMasterKey& keys, bool cursorTurnFences)
 
     // Both movements and the release overtake the next press. A zero net
     // displacement must not hide the two buffered reports in opposite directions.
-    require(controller.send({InputKind::buttonDown, right, 0, 2})
-            && controller.send({InputKind::relativeMove, 30, 0, 2})
-            && controller.send({InputKind::relativeMove, -30, 0, 2})
-            && controller.send({InputKind::buttonUp, right, 0, 2})
-            && controller.send({InputKind::relativeMove, 3, 1, 2}), "Reverse while the press is missing");
+    queueRawReversal(controller);
     const auto nextPress = packet(0, 5);
     const auto outward = packet(2, 6);
     const auto returning = packet(2, 7);

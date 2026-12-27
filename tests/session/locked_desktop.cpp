@@ -39,6 +39,32 @@ void checkDisplayHandoff()
 void checkLockedDesktop()
 {
     checkDisplayHandoff();
+    const auto unlockedAt = std::chrono::steady_clock::now();
+    host::Reply frame{.accepted = 1, .payloadSize = 1, .keyFrame = 1, .hasTiming = true};
+    frame.timing.acquired = unlockedAt - 1ms;
+    frame.timing.accumulatedFrames = 1;
+    require(!host::currentUserFrame(frame, unlockedAt, true), "Discard a queued lock-screen image");
+    frame.timing.acquired = unlockedAt;
+    frame.timing.accumulatedFrames = 0;
+    require(!host::currentUserFrame(frame, unlockedAt, true), "Scaling a retained texture is not an unlock image");
+    frame.timing.accumulatedFrames = 1;
+    frame.timing.reused = true;
+    require(!host::currentUserFrame(frame, unlockedAt, true) && host::currentUserFrame(frame, unlockedAt, false),
+            "Permit repeated frames only after a new desktop image");
+    frame.timing.reused = false;
+    require(host::currentUserFrame(frame, unlockedAt, true), "Start input on the first new independent image");
+    frame.keyFrame = 0;
+    require(!host::currentUserFrame(frame, unlockedAt, true), "Do not resume input on a dependent frame");
+    frame.keyFrame = 1;
+    frame.hasTiming = false;
+    require(!host::currentUserFrame(frame, unlockedAt, true), "Do not refresh the previous compatibility texture");
+    frame.newImage = frame.picked = true;
+    require(!host::currentUserFrame(frame, unlockedAt, true), "A pointer alone cannot promote the desktop");
+    frame.pickup.accumulatedFrames = 1;
+    frame.pickup.pickedAt = unlockedAt - 1ms;
+    require(!host::currentUserFrame(frame, unlockedAt, true), "Reject a pre-unlock compatibility capture");
+    frame.pickup.pickedAt = unlockedAt;
+    require(host::currentUserFrame(frame, unlockedAt, true), "Accept a fresh compatibility capture");
     using enum host::DesktopTarget;
     require(host::canResumeUserDesktop(host::Desktop::user, user, true, false)
         && !host::canResumeUserDesktop(host::Desktop::signIn, user, true, false)

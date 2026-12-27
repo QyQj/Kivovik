@@ -10,6 +10,7 @@
 #include <QIcon>
 #include <QImage>
 #include <QPainter>
+#include <QScopeGuard>
 #include <QTimer>
 #include <QWindow>
 
@@ -81,6 +82,16 @@ public:
     {
         if (std::exchange(quitting, true)) return;
         emit exitingChanged();
+        if (checking) {
+            // MessageBox runs its own loop. Decline an open update prompt before exiting Qt.
+            const auto dialog = GetWindow(icon.hWnd, GW_ENABLEDPOPUP);
+            if (dialog && dialog != icon.hWnd && GetWindow(dialog, GW_OWNER) == icon.hWnd) {
+                if (const auto no = GetDlgItem(dialog, IDNO))
+                    PostMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDNO, BN_CLICKED), reinterpret_cast<LPARAM>(no));
+                else
+                    PostMessageW(dialog, WM_CLOSE, 0, 0);
+            }
+        }
         // Only the explicit Disconnect command may end a service-owned session.
         QCoreApplication::quit();
     }
@@ -134,26 +145,33 @@ private:
 
     QNetworkAccessManager* updates = nullptr;
     bool checking = false;
+    static constexpr qint64 maxReleaseBytes = 256 * 1024;
 
     void checkForUpdate()
     {
-        if (checking) return;
+        if (checking || quitting) return;
         if (!updates) updates = new QNetworkAccessManager(this);
         QNetworkRequest request(QUrl(QStringLiteral("https://api.github.com/repos/QyQj/Kivovik/releases/latest")));
         request.setRawHeader("User-Agent", "Kivovik/" + QCoreApplication::applicationVersion().toUtf8());
         request.setTransferTimeout(15000);
         checking = true;
         auto* reply = updates->get(request);
+        reply->setReadBufferSize(maxReleaseBytes + 1);
+        connect(reply, &QNetworkReply::readyRead, this, [reply] {
+            if (reply->bytesAvailable() > maxReleaseBytes) reply->abort();
+        });
         connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const auto done = qScopeGuard([this] { checking = false; });
             reply->deleteLater();
-            checking = false;
             if (quitting) return;
-            const auto release = QJsonDocument::fromJson(reply->readAll()).object();
+            QJsonObject release;
+            if (reply->error() == QNetworkReply::NoError && reply->bytesAvailable() <= maxReleaseBytes)
+                release = QJsonDocument::fromJson(reply->readAll()).object();
             const auto tag = release.value("tag_name").toString();
             const auto latest = QVersionNumber::fromString(tag.mid(1));
             const auto current = QCoreApplication::applicationVersion();
             QString message;
-            if (reply->error() != QNetworkReply::NoError || release.value("draft").toBool(true)
+            if (release.value("draft").toBool(true)
                 || release.value("prerelease").toBool(true) || latest.segmentCount() != 3
                 || tag != QStringLiteral("v") + latest.toString()) {
                 message = QStringLiteral("无法获取最新版本。是否在浏览器中打开 GitHub 发布页？");
@@ -167,7 +185,7 @@ private:
             }
             if (MessageBoxW(icon.hWnd, message.toStdWString().c_str(), L"Kivovik · 检查更新",
                             MB_YESNO | MB_ICONQUESTION) == IDYES
-                && !QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/QyQj/Kivovik/releases/latest"))))
+                && !quitting && !QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/QyQj/Kivovik/releases/latest"))))
                 MessageBoxW(icon.hWnd, L"无法打开浏览器，请访问 github.com/QyQj/Kivovik/releases。", L"Kivovik", MB_ICONERROR);
         });
     }

@@ -240,7 +240,6 @@ private:
                     if (!dxgi->hasRetainedFrame()) retained.reset();
                     next = dxgi->acquire();
                     if (next) {
-                        const auto acquired = Clock::now();
                         if (options_.authorizeDxgi && !options_.authorizeDxgi()) {
                             // No unverified image may become an encoder reference.
                             gpu_.wait(sourceFence_);
@@ -251,7 +250,7 @@ private:
                         }
                         sourceTime = dxgi->sourceTime();
                         if (sourceTime && dxgi->accumulatedFrames() && options_.observeDxgi)
-                            options_.observeDxgi({acquired, sourceTime->count(), dxgi->accumulatedFrames()});
+                            options_.observeDxgi({next->acquiredAt, sourceTime->count(), dxgi->accumulatedFrames()});
                     }
                     lostAt.reset();
                 } catch (const winrt::hresult_error& error) {
@@ -352,7 +351,7 @@ private:
             const bool probe = bypassed && (idleProbe || encode_.probeDue(capturedAt));
             const bool compare = !fullFrameDirty && (!bypassed || probe);
             const bool clear = compare && (probe || !previousCompared_ || pickEpoch != previousEpoch_);
-            PipelineFrameTiming timing{.acquired = capturedAt,
+            PipelineFrameTiming timing{.acquired = source.acquiredAt,
                 .sourceUs = sourceTime ? sourceTime->count() : -1, .accumulatedFrames = accumulatedFrames,
                 .compared = compare, .bypassed = bypassed, .probe = probe, .gpu = gpuTiming};
             const auto lockStart = Clock::now();

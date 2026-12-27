@@ -114,7 +114,7 @@ public:
         }
         const auto timestamp = present ? present : info.LastMouseUpdateTime.QuadPart;
         sourceTime_.reset();
-        accumulatedFrames_ = info.AccumulatedFrames;
+        accumulatedFrames_ = present ? info.AccumulatedFrames : 0;
         if (timestamp)
             sourceTime_ = std::chrono::microseconds(ticksUs(timestamp));
         const bool desktopChanged = present != 0;
@@ -122,7 +122,8 @@ public:
         if (!desktopChanged && (!desktop_ || !includeCursor_ || !info.LastMouseUpdateTime.QuadPart)) return {};
         auto cursor = pointer_;
         if (!pointerVisible_) cursor.mode = FusedCursorMode::none;
-        return CaptureSourceFrame{desktopChanged ? resource.as<ID3D11Texture2D>() : desktop_, size_, std::move(cursor)};
+        return CaptureSourceFrame{desktopChanged ? resource.as<ID3D11Texture2D>() : desktop_, size_,
+                                  std::move(cursor), acquiredAt};
     }
 
     // Called after DRS selects the output dimensions. Only owned pixels may outlive ReleaseFrame.

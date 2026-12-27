@@ -19,4 +19,3 @@ kivovik_host_process(KivovikStream stream_main.cpp)
 kivovik_host_process(KivovikWorker worker_service.cpp)
 target_sources(KivovikWorker PRIVATE FILE_SET CXX_MODULES FILES desktop_worker.ixx input_desktop.ixx
     display_broker.ixx desktop_layout.ixx)
-target_link_libraries(KivovikWorker PRIVATE Qt6::Gui)

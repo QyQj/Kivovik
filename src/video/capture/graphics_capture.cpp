@@ -387,7 +387,7 @@ private:
         QueryPerformanceCounter(&counter);
         const auto sourceUs = counterUs(desktopTime ? desktopTime : info.LastMouseUpdateTime.QuadPart);
         pickup = CapturePickup{std::chrono::steady_clock::now(), sourceUs, counterUs(counter.QuadPart) - sourceUs,
-                               waited, info.AccumulatedFrames > 1, {}, 0, info.AccumulatedFrames};
+                               waited, info.AccumulatedFrames > 1, {}, 0, desktopTime ? info.AccumulatedFrames : 0};
 
         context->CopyResource(desktopTexture.get(), resource.as<ID3D11Texture2D>().get());
         if (includeCursor && separateCursor) {

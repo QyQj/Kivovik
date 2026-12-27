@@ -122,6 +122,10 @@ public:
         const auto ownTag = L"[" + std::wstring(selfId.substr(0, 8)) + L"]";
         std::map<std::wstring_view, const Entry*> byId, pending;
         std::set<std::wstring_view> identifiedNames;
+        const auto usable = [now](const Entry& entry) {
+            return entry.srvUntil > now && entry.addressUntil > now && entry.port && entry.address
+                && entry.version == std::to_wstring(protocolVersion);
+        };
         for (const auto& [key, entry] : entries) {
             if (entry.ptrUntil <= now) continue;
             // Windows may suffix the instance on re-registration and deliver PTR before TXT.
@@ -137,7 +141,10 @@ public:
                 continue;
             }
             auto& selected = identified ? byId[entry.id] : pending[name];
-            if (!selected || selected->announced < entry.announced) selected = &entry;
+            // Aliases announced together have no ordering. Prefer the one we can resolve now.
+            if (!selected || selected->announced < entry.announced
+                || (identified && selected->announced == entry.announced && usable(entry) && !usable(*selected)))
+                selected = &entry;
         }
 
         std::vector<NearbyDevice> devices;

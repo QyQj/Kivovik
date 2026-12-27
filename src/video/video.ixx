@@ -500,6 +500,7 @@ public:
     static int probeHardware(std::string_view stage);
     VideoCapabilities capabilities(std::string& error, SessionEncoders* known = nullptr,
                                    std::optional<CaptureBackend> backend = {});
+    void refreshDisplayModes(VideoCapabilities& capabilities) const;
     bool capturedNewImage() const;
     bool virtualDisplayIntact() const;
     void suspendCapture();

@@ -3,7 +3,6 @@ module;
 #include <timeapi.h>
 #include <QScopeGuard>
 #include <QCoreApplication>
-#include <QGuiApplication>
 #include <QTimer>
 #include <QWinEventNotifier>
 
@@ -182,17 +181,22 @@ int serveSignIn(DesktopExchange& exchange, DesktopLayout& layout)
         const auto after = desktop.publish();
         if (layout.stopping() || (frame && !layout.canCapture())) break;
         if (after == DesktopTarget::none && !resume()) break;
+        const bool firstUserImage = data.visibleTarget != DesktopTarget::user;
         const bool stale = data.target == DesktopTarget::user && (before != DesktopTarget::user
-            || (reply.hasTiming && reply.timing.acquired < desktop.userSince));
+            || (reply.payloadSize && !currentUserFrame(reply, desktop.userSince, firstUserImage)));
         if (frame && (stale || (after == DesktopTarget::none && !screen.pipelined()))) {
             // No response has been signalled yet. The consumer cannot own this slot.
-            if (reply.payloadSize) data.produced = reply.slot;
+            if (reply.payloadSize) {
+                data.produced = reply.slot;
+                // A static desktop may never send another update. Reopen only
+                // after a stale refresh so the next request acquires real pixels.
+                if (stale && firstUserImage && reply.keyFrame) screen.discardCapture();
+            }
             reply = {.accepted = 1};
         }
         // Both approved targets share the encrypted sign-in stream. Only a new
         // image can enable input after a change. A repeated frame cannot.
-        if (frame && reply.payloadSize && before == after
-            && (reply.hasTiming ? !reply.timing.reused && reply.timing.accumulatedFrames : reply.newImage))
+        if (frame && reply.payloadSize && before == after && newDesktopImage(reply))
             data.visibleTarget = after;
         data.reply = reply;
         data.responseId = id;
@@ -200,6 +204,73 @@ int serveSignIn(DesktopExchange& exchange, DesktopLayout& layout)
     }
     exchange.close();
     return ERROR_SUCCESS;
+}
+
+int serveDesktop(DesktopExchange& exchange, DesktopLayout& layout, bool user)
+{
+    auto& data = exchange.state();
+    if (user && bootTarget() != data.session) return ERROR_ACCESS_DENIED;
+    // The stream process's timer period does not cover this worker. Without
+    // its own request a 1 ms DXGI poll can take a full 15.6 ms system tick.
+    const bool precise = timeBeginPeriod(1) == TIMERR_NOERROR;
+    const auto restoreTimer = qScopeGuard([precise] { if (precise) timeEndPeriod(1); });
+    int count = 1;
+    char program[] = "KivovikWorker";
+    char* arguments[]{program, nullptr};
+    QCoreApplication app(count, arguments);
+    QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
+    std::jthread input([&](std::stop_token stop) { playInput(stop, exchange); });
+    if (!user) {
+        // Keep Qt's hidden windows on the main thread so the dispatcher,
+        // input and DXGI threads can bind their own desktops.
+        std::packaged_task<int()> serve([&] { return serveSignIn(exchange, layout); });
+        auto completed = serve.get_future();
+        std::jthread dispatch(std::move(serve));
+        dispatch.join();
+        return completed.get();
+    }
+    InputDesktop desktop(data);
+    if (desktop.publish() != DesktopTarget::user) return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION;
+    layout.update();
+    std::optional<std::jthread> audioThread;
+    std::uintptr_t previous = std::numeric_limits<std::uintptr_t>::max();
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, [&] {
+        if (layout.stopping() || desktop.current() != DesktopTarget::user) {
+            exchange.close();
+            QCoreApplication::quit();
+            return;
+        }
+        layout.update();
+        updateFeedback(exchange, previous, audioThread);
+    });
+    poll.start(16ms);
+
+    WorkerVideo screen(exchange);
+    QWinEventNotifier capture(exchange.event(Signal::capture));
+    QObject::connect(&capture, &QWinEventNotifier::activated, [&] {
+        const auto id = data.requestId.load();
+        if (layout.stopping() || desktop.current() != DesktopTarget::user) {
+            exchange.close();
+            QCoreApplication::quit();
+            return;
+        }
+        if (id == data.responseId) return;
+        const bool frame = data.request.operation == Operation::capture || data.request.operation == Operation::output;
+        const auto reply = data.request.operation == Operation::checkDesktop
+            ? Reply{.accepted = layout.canCapture() ? 1u : 0u}
+            : frame && !layout.canCapture() ? Reply{} : screen.process(data.request);
+        if (layout.stopping() || desktop.current() != DesktopTarget::user) {
+            exchange.close();
+            QCoreApplication::quit();
+            return;
+        }
+        data.reply = frame && !layout.canCapture() ? Reply{} : reply;
+        data.responseId = id;
+        exchange.signal(Signal::reply);
+    });
+    data.ready = true;
+    return app.exec();
 }
 }
 
@@ -215,78 +286,17 @@ export int runDesktopWorker(std::wstring name, bool user)
 {
     if (!systemAccount()) return ERROR_ACCESS_DENIED;
     const auto exchange = DesktopExchange::join(name, user);
-    auto& data = exchange->state();
-    DesktopLayout layout(name.substr(0, 32));
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    if (user && bootTarget() != data.session) return ERROR_ACCESS_DENIED;
-    // The stream process's timer period does not cover this worker. Without
-    // its own request a 1 ms DXGI poll can take a full 15.6 ms system tick.
-    const bool precise = timeBeginPeriod(1) == TIMERR_NOERROR;
-    const auto restoreTimer = qScopeGuard([precise] { if (precise) timeEndPeriod(1); });
-    int count = 1;
-    char program[] = "KivovikWorker";
-    char* arguments[]{program, nullptr};
-    std::unique_ptr<QCoreApplication> app;
-    if (user) app = std::make_unique<QGuiApplication>(count, arguments);
-    else app = std::make_unique<QCoreApplication>(count, arguments);
-    QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
-    std::jthread input([&](std::stop_token stop) { playInput(stop, *exchange); });
-    if (!user) {
-        // Keep Qt's hidden windows on the main thread so the dispatcher,
-        // input and DXGI threads can bind their own desktops.
-        std::packaged_task<int()> serve([&] { return serveSignIn(*exchange, layout); });
-        auto completed = serve.get_future();
-        std::jthread dispatch(std::move(serve));
-        dispatch.join();
-        const int result = completed.get();
-        exchange->close();
-        layout.finish();
-        return result;
+    std::optional<DesktopLayout> layout;
+    int result = ERROR_GEN_FAILURE;
+    try {
+        layout.emplace(std::wstring_view(name).substr(0, 32));
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        result = serveDesktop(*exchange, *layout, user);
+    } catch (const std::exception& error) {
+        qWarning("Desktop worker stopped: %s", error.what());
     }
-    InputDesktop desktop(data);
-    if (desktop.publish() != DesktopTarget::user) return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION;
-    layout.update();
-    std::optional<std::jthread> audioThread;
-    std::uintptr_t previous = std::numeric_limits<std::uintptr_t>::max();
-    QTimer poll;
-    QObject::connect(&poll, &QTimer::timeout, [&] {
-        if (layout.stopping() || desktop.current() != DesktopTarget::user) {
-            exchange->close();
-            app->quit();
-            return;
-        }
-        layout.update();
-        updateFeedback(*exchange, previous, audioThread);
-    });
-    poll.start(16ms);
-
-    WorkerVideo screen(*exchange);
-    QWinEventNotifier capture(exchange->event(Signal::capture));
-    QObject::connect(&capture, &QWinEventNotifier::activated, [&] {
-        const auto id = data.requestId.load();
-        if (layout.stopping() || desktop.current() != DesktopTarget::user) {
-            exchange->close();
-            app->quit();
-            return;
-        }
-        if (id == data.responseId) return;
-        const bool frame = data.request.operation == Operation::capture || data.request.operation == Operation::output;
-        const auto reply = data.request.operation == Operation::checkDesktop
-            ? Reply{.accepted = layout.canCapture() ? 1u : 0u}
-            : frame && !layout.canCapture() ? Reply{} : screen.process(data.request);
-        if (layout.stopping() || desktop.current() != DesktopTarget::user) {
-            exchange->close();
-            app->quit();
-            return;
-        }
-        data.reply = frame && !layout.canCapture() ? Reply{} : reply;
-        data.responseId = id;
-        exchange->signal(Signal::reply);
-    });
-    data.ready = true;
-    const auto result = app->exec();
     exchange->close();
-    layout.finish();
+    if (layout) layout->finish();
     return result;
 }
 }
