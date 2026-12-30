@@ -330,6 +330,78 @@ void checkScheduledOutput()
     std::cout << "v2 scheduled capture: immediate notification and source gap " << changed->sourceGapMs << " ms.\n";
 }
 
+void checkStaticRefinement()
+{
+    constexpr DisplayResolution size{640, 360};
+    const VideoCaptureRate rate{.bitrate = 8'000'000, .frameRate = 60};
+    CapturePipeline pipeline({.encoder = {.frameRate = 60, .bitrateBps = rate.bitrate,
+        .preference = EncoderPreference::software}, .externallyScheduled = true,
+        .refinement = RefinementMode::twoPass});
+    auto pixels = std::vector<std::uint32_t>(size.width * size.height, 0xff333333u);
+    pipeline.submitBgra(size, pixels);
+    pipeline.requestFrame(rate);
+    auto first = pipeline.waitFrame(3s);
+    require(first && first->result.isKeyFrame && pipeline.stats().refinementPending, "Schedule retained native input");
+    first.reset();
+    pipeline.requestFrame(rate);
+    require(!pipeline.waitFrame(145ms), "No standalone output against a ticket older than the deadline");
+    auto busy = rate;
+    busy.pendingMs = 21;
+    pipeline.requestFrame(busy);
+    pipeline.submitBgra(size, pixels);
+    require(!pipeline.waitFrame(35ms), "An unchanged WGC-style input must not override backpressure");
+    busy.pendingMs = 0;
+    busy.budget.state = congestion::State::Drain;
+    pipeline.requestFrame(busy);
+    require(!pipeline.waitFrame(45ms), "No extra frame while congestion control drains");
+    const auto refine = [&] {
+        // Drain can defer selection past the first healthy budget. Keep the 60 Hz ticks running.
+        const auto until = std::chrono::steady_clock::now() + 500ms;
+        std::optional<PipelineEncodedFrame> pass;
+        do {
+            pipeline.requestFrame(rate);
+            pass = pipeline.waitFrame(16ms);
+        } while (!pass && std::chrono::steady_clock::now() < until);
+        require(pass && pass->timing.reused && pass->sourceGapMs == 0 && !pass->result.isKeyFrame
+            && !pass->dirtyBlocks && pass->result.refinedBlocks == pass->totalBlocks
+            && !pass->result.roiAttached && !pass->result.appliedMinQp,
+            "Refine retained pixels without old motion parameters or source statistics");
+    };
+    refine();
+    std::this_thread::sleep_for(135ms);
+    refine();
+    require(!pipeline.stats().refinementPending, "Stop after two passes");
+    const auto quietUntil = std::chrono::steady_clock::now() + 2s;
+    do {
+        pipeline.requestFrame(rate);
+        require(!pipeline.waitFrame(16ms), "No idle refresh loop with live budgets");
+    } while (std::chrono::steady_clock::now() < quietUntil);
+    const auto edit = [&](unsigned at) {
+        pixels[at] = 0xffffffffu;
+        pipeline.submitBgra(size, pixels);
+        pipeline.requestFrame(rate);
+        const auto fresh = pipeline.waitFrame(1s);
+        require(fresh && !fresh->timing.reused && fresh->dirtyBlocks, "Take the next real edit immediately");
+    };
+    edit(0);
+    std::this_thread::sleep_for(130ms);
+    pipeline.submitBgra(size, pixels);
+    refine();
+    std::this_thread::sleep_for(50ms);
+    edit(16);
+    std::this_thread::sleep_for(85ms);
+    pipeline.requestFrame(rate);
+    require(!pipeline.waitFrame(25ms), "An edit at 180 ms cancels the previous second pass");
+    pipeline.requestRecovery({});
+    pipeline.requestFrame(rate);
+    auto restored = pipeline.waitFrame(1s);
+    require(restored && restored->result.isKeyFrame && !pipeline.stats().refinementPending,
+        "Reference recovery clears remaining work");
+    pipeline.requestFrame(rate);
+    require(!pipeline.waitFrame(200ms), "No refinement after a recovery request");
+    std::cout << "Static refinement: stale tickets, pressure, repeated pixels, two quiet seconds, preemption and recovery passed.\n";
+}
+
 void checkOverlappingTickets()
 {
     constexpr DisplayResolution size{640, 360};
@@ -512,10 +584,8 @@ void checkV2CapturePipeline()
     decode(up, size, true);
 
     const auto nativeTicks = pipeline.stats().staticTicks;
-    pipeline.setRefinementPending(true);
     require(!pipeline.waitFrame(150ms) && pipeline.stats().staticTicks == nativeTicks,
-        "A legacy pending hint leaves the native capture timer asleep");
-    pipeline.setRefinementPending(false);
+        "Disabled refinement leaves the native capture timer asleep");
 
     CapturePipeline roiPipeline({.encoder = {.bitrateBps = 12'000'000, .preference = EncoderPreference::software},
         .enableRoi = true});
@@ -591,6 +661,7 @@ void checkV2CapturePipeline()
     checkRateAndResolution(VideoCodec::av1);
     checkFrameRateAndDirtyBudget();
     checkScheduledOutput();
+    checkStaticRefinement();
     checkOverlappingTickets();
     checkAutoDrs();
 }

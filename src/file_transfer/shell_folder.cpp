@@ -8,6 +8,7 @@ module;
 module kivovik.shell_folder;
 
 import std;
+import kivovik.desktop_geometry;
 
 namespace kivovik::files {
 namespace {
@@ -95,8 +96,9 @@ std::uintptr_t shellViewAt(int screenX, int screenY)
 std::uintptr_t shellView(int x, int y)
 {
     if (x < 0 || y < 0) return reinterpret_cast<std::uintptr_t>(visibleView(GetForegroundWindow()));
-    return shellViewAt(MulDiv(x, GetSystemMetrics(SM_CXSCREEN) - 1, 65535),
-                       MulDiv(y, GetSystemMetrics(SM_CYSCREEN) - 1, 65535));
+    const auto layout = desktopGeometry();
+    const auto p = layout ? layout->point(x, y) : std::nullopt;
+    return p ? shellViewAt(p->x, p->y) : 0;
 }
 
 std::wstring shellDirectory(std::uintptr_t view)

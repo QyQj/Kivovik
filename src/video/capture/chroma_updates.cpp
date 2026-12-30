@@ -14,6 +14,7 @@ class ChromaUpdates {
     Time firstDeferred_{};
 
 public:
+    Words pending() const { return pending_; }
     bool due(Time now) const { return now >= deadline_; }
     std::chrono::milliseconds delay(Time now) const
     {

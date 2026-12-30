@@ -177,8 +177,8 @@ public:
     const std::wstring& computerName() const;
     const std::string& deviceId() const;
     std::vector<TrustedDevice> trustedDevices() const;
-    bool setStartup(bool enabled);
-    bool startupEnabled() const;
+    bool setUnattended(bool enabled);
+    bool unattendedEnabled() const;
     const std::wstring& hostSettingMessage() const;
     bool usesHostService() const;
 
@@ -295,7 +295,7 @@ struct ControllerProgress {
 class SessionService {
 public:
     using Command = std::function<void(Session&)>;
-    using FrameSource = std::function<std::optional<EncodedVideoFrame>(VideoSettings, bool forceKeyFrame)>;
+    using FrameSource = std::function<std::optional<EncodedVideoFrame>(VideoSettings, VideoCaptureRate)>;
 
     explicit SessionService(std::wstring profile = L"default", Playback::Submit submit = {}, FrameSource source = {},
                             VideoCapabilities sourceCapabilities = {});

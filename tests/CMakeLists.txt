@@ -8,12 +8,15 @@ target_sources(kivovik_core
         session/desktop_files.cpp
         session/discovery_records.cpp
         session/protocol_version.cpp
+        session/regional_rectangles.cpp
+        session/refinement_transport.cpp
         transport/v2_gso_transport.cpp
         video/chroma_gpu.cpp
         video/display_topology.cpp
         video/v2_drs.cpp
         video/v2_gpu_pipeline.cpp
         video/v2_roi_refiner.cpp
+        video/region_quality.cpp
 )
 
 target_sources(kivovik_phase_one_tests
@@ -29,6 +32,7 @@ target_sources(kivovik_phase_one_tests
         settings.cpp
         test_support.cpp
         input/game_mouse_motion.cpp
+        input/pointer_mode.cpp
         input/keyboard_route.cpp
         input/paste_directory.cpp
         video_lab/run_result.cpp
@@ -53,6 +57,7 @@ target_sources(kivovik_phase_one_tests
         video/v2_codec_backends.cpp
         video/v2_hw_codecs.cpp
         video/regional_chroma.cpp
+        video/refinement_samples.cpp
         video/video_codecs.cpp
 )
 

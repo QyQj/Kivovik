@@ -17,11 +17,13 @@ ScrollView {
         x: (page.availableWidth - width) / 2
         spacing: 20
 
-        RowLayout {
+        GridLayout {
             Layout.fillWidth: true
             Layout.topMargin: 28
             Layout.bottomMargin: 8
-            spacing: 16
+            columns: page.availableWidth - 48 >= 820 ? 2 : 1
+            columnSpacing: 16
+            rowSpacing: 12
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 6
@@ -47,29 +49,55 @@ ScrollView {
                     elide: Text.ElideRight
                 }
             }
-            Switch {
-                id: startupSwitch
-                objectName: "startupSwitch"
-                text: page.bridge.startupPending ? qsTr("正在配置…") : qsTr("开机自启")
-                enabled: !page.bridge.busy && !page.bridge.startupPending
-                checked: page.bridge.startupEnabled
-                Accessible.description: ToolTip.text
-                ToolTip.text: qsTr("登录 Windows 后自动启动。只有同时开启“允许本机被控制”，已授权的设备才能在登录前连接。")
-                ToolTip.visible: hovered || visualFocus
-                onToggled: {
-                    page.bridge.setStartup(checked)
-                    checked = Qt.binding(() => page.bridge.startupEnabled)
+            GridLayout {
+                id: switches
+                Layout.alignment: Qt.AlignRight
+                columnSpacing: 12
+                rowSpacing: 6
+                columns: startupSwitch.implicitWidth + listenSwitch.implicitWidth + unattendedSwitch.implicitWidth
+                         + 2 * columnSpacing <= page.availableWidth - 48 ? 3 : 2
+                Switch {
+                    id: startupSwitch
+                    Layout.columnSpan: switches.columns === 3 ? 1 : 2
+                    objectName: "startupSwitch"
+                    text: qsTr("开机自启")
+                    enabled: !page.bridge.startupPending
+                    checked: page.bridge.startupEnabled
+                    Accessible.description: ToolTip.text
+                    ToolTip.text: qsTr("登录 Windows 后自动启动托盘程序，不改变远控权限。")
+                    ToolTip.visible: hovered || visualFocus
+                    onToggled: {
+                        page.bridge.setStartup(checked)
+                        checked = Qt.binding(() => page.bridge.startupEnabled)
+                    }
                 }
-            }
-            Switch {
-                id: listenSwitch
-                enabled: !page.bridge.startupPending
-                objectName: "listenSwitch"
-                text: qsTr("允许本机被控制")
-                checked: page.bridge.listening
-                onToggled: {
-                    page.bridge.setListening(checked)
-                    checked = Qt.binding(() => page.bridge.listening)
+                Switch {
+                    id: listenSwitch
+                    enabled: !page.bridge.startupPending
+                    objectName: "listenSwitch"
+                    text: qsTr("允许本机被控制")
+                    checked: page.bridge.listening
+                    Accessible.description: ToolTip.text
+                    ToolTip.text: qsTr("关闭后同时停用无人值守。再次开启时仅允许托盘运行期间连接。")
+                    ToolTip.visible: hovered || visualFocus
+                    onToggled: {
+                        page.bridge.setListening(checked)
+                        checked = Qt.binding(() => page.bridge.listening)
+                    }
+                }
+                Switch {
+                    id: unattendedSwitch
+                    objectName: "unattendedSwitch"
+                    text: qsTr("无人值守")
+                    enabled: !page.bridge.startupPending && (checked || (page.bridge.listening && !page.bridge.busy))
+                    checked: page.bridge.unattendedEnabled
+                    Accessible.description: ToolTip.text
+                    ToolTip.text: qsTr("允许已授权设备在登录 Windows 前或退出托盘后连接。需先允许本机被控制。")
+                    ToolTip.visible: hovered || visualFocus
+                    onToggled: {
+                        page.bridge.setUnattended(checked)
+                        checked = Qt.binding(() => page.bridge.unattendedEnabled)
+                    }
                 }
             }
         }
@@ -100,7 +128,7 @@ ScrollView {
         GridLayout {
             Layout.fillWidth: true
             Layout.bottomMargin: 24
-            columns: width >= 820 ? 2 : 1
+            columns: page.availableWidth - 48 >= 820 ? 2 : 1
             columnSpacing: 20
             rowSpacing: 20
 

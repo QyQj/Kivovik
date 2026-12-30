@@ -91,7 +91,7 @@ void installProfile(std::wstring_view listenerSid, const std::wstring& owner, bo
 {
     // Machine DPAPI requires a separate protected ACL. Only the dedicated listener may read it.
     std::wstring acl = L"D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
-    if (!listenerSid.empty()) acl += std::format(L"(A;CI;KR;;;{})", listenerSid);
+    acl += std::format(L"(A;CI;KR;;;{})", listenerSid);
     // Owner access is confined to flags and the original settings path on the root.
     const auto rootAcl = acl + std::format(L"(A;;0x0001;;;{})", owner);
     PSECURITY_DESCRIPTOR security{};
@@ -141,13 +141,8 @@ void changeStart(SC_HANDLE service, DWORD mode)
 }
 }
 
-void configureLogon(bool enable, bool loopback)
+static std::wstring prepareHostDirectory()
 {
-    const auto owner = currentOwner();
-    if (!enable) {
-        if (sign_in::bootOwner()) setLogonStart(false, owner, installedDirectory());
-        return;
-    }
     HKEY profile{};
     const auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, host::settingsKey, 0, KEY_QUERY_VALUE, &profile);
     if (status == ERROR_SUCCESS) {
@@ -156,24 +151,19 @@ void configureLogon(bool enable, bool loopback)
     } else if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) {
         failed("无法查询开机配置", status);
     }
-    const auto directory = installFiles();
-    const auto listening = sign_in::bootStatus();
-    if (!listening && listening.error() != ERROR_FILE_NOT_FOUND && listening.error() != ERROR_PATH_NOT_FOUND)
-        failed("读取开机服务状态失败", listening.error());
-    installProfile(listening.value_or(false) ? host::serviceSid() : std::wstring{}, owner, loopback);
-    setLogonStart(true, owner, directory);
+    return installFiles();
 }
 
 void configureHost(bool enable, bool loopback)
 {
-    if (!sign_in::bootOwner()) throw std::runtime_error("本机开机访问由另一 Windows 帐户管理。");
+    if (!enable && !sign_in::bootOwner()) throw std::runtime_error("本机无人值守由另一 Windows 帐户管理。");
     const Service manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE), CloseServiceHandle);
     if (!manager) failed("管理开机程序需要管理员权限");
     if (!enable) {
         const Service boot(OpenServiceW(manager.get(), host::serviceName, SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS), CloseServiceHandle);
         if (boot) changeStart(boot.get(), SERVICE_DISABLED);
         else if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST) failed("停用开机服务失败");
-        // The listener also exits on Enabled=0. It may already be stopping when SCM receives our request.
+        // The listener also exits on Unattended=0. It may already be stopping when SCM receives our request.
         for (unsigned retry = 0; boot; ++retry) {
             SERVICE_STATUS current{};
             if (!QueryServiceStatus(boot.get(), &current)) failed("读取远程连接服务状态失败");
@@ -188,7 +178,7 @@ void configureHost(bool enable, bool loopback)
         }
         return;
     }
-    const auto directory = installedDirectory();
+    const auto directory = prepareHostDirectory();
     const auto boot = install(manager.get(), directory, true);
     const auto screen = install(manager.get(), directory, false);
     alignas(DWORD) BYTE sid[SECURITY_MAX_SID_SIZE]{};

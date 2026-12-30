@@ -5,6 +5,7 @@ target_sources(kivovik_core
         control/audio_sync.ixx
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES FILES
         session_state.cpp
+        video/regional_rectangles.cpp
         control/reconnect_plan.cpp
         control/session_identity.cpp
         control/session_listener.cpp

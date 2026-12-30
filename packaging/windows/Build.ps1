@@ -16,9 +16,12 @@ $cache = Get-Content "$Build\CMakeCache.txt" -Raw
 if ($cache -notmatch '(?m)^CMAKE_BUILD_TYPE:\w+=Release\s*$') { throw 'Build a Release tree first.' }
 if (!$Qt -and $cache -match '(?m)^Qt6_DIR:\w+=(.+)$') { $Qt = Join-Path $Matches[1].Trim() '..\..\..' }
 $Qt = (Resolve-Path $Qt).Path
-$version = (Get-Item "$Build\Kivovik.exe").VersionInfo.ProductVersion
-if ($version -notmatch '^\d+\.\d+\.\d+$' -or
-    !(Select-String -SimpleMatch "project(Kivovik VERSION $version " -Path "$root\CMakeLists.txt")) {
+$info = (Get-Item "$Build\Kivovik.exe").VersionInfo
+$version = $info.ProductVersion
+$project = Get-Content -LiteralPath "$root\CMakeLists.txt" -Raw
+if ($version -notmatch '^\d+\.\d+\.\d+$' -or !$project.Contains("project(Kivovik VERSION $version ") -or
+    $project -notmatch 'set\(KIVOVIK_PRERELEASE "(-preview\.[1-9]\d*|)"\)' -or
+    $info.FileVersion -cne "$version$($Matches[1])") {
     throw 'Rebuild Kivovik before packaging.'
 }
 $stage = Join-Path $Output ("stage-" + [guid]::NewGuid().ToString('N'))
@@ -59,7 +62,7 @@ Get-ChildItem -LiteralPath $stage -File -Recurse |
         "$relative|$content"
     } |
     Set-Content -LiteralPath "$stage-RuntimeFiles.txt" -Encoding UTF8
-$argsForCompiler = @("/DDriver=$Driver","/DStage=$stage","/DVersion=$version","/DOutput=$Output")
+$argsForCompiler = @("/DDriver=$Driver","/DStage=$stage","/DVersion=$version","/DDisplayVersion=$($info.FileVersion)","/DOutput=$Output")
 if ($Chinese) { $argsForCompiler += "/DChinese=$((Resolve-Path $Chinese).Path)" }
 & $ISCC @argsForCompiler "$PSScriptRoot\Setup.iss"
 if ($LASTEXITCODE) { throw 'Inno Setup compilation failed.' }

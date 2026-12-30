@@ -1,6 +1,5 @@
 module;
 #include <windows.h>
-#include <QScopeGuard>
 
 module kivovik.input;
 
@@ -8,8 +7,15 @@ import std;
 
 namespace kivovik {
 namespace {
-bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, MouseInjection& injection)
+bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, MouseInjection& injection,
+                   const std::optional<DesktopGeometry>& bound)
 {
+    const bool release = event.kind == InputKind::buttonUp || event.kind == InputKind::keyUp;
+    const auto layout = release ? std::nullopt : desktopGeometry();
+    if (!release && (!layout || (bound && *bound != *layout))) {
+        injection.skipped = true;
+        return true;
+    }
     INPUT input{};
     input.type = INPUT_MOUSE;
     const auto move = [&] {
@@ -24,23 +30,30 @@ bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, Mous
     };
     switch (event.kind) {
     case InputKind::absoluteMove:
-        input.mi.dx = event.x;
-        input.mi.dy = event.y;
-        input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+    case InputKind::cursorDelta: {
+        std::optional<PixelPoint> point;
+        if (event.kind == InputKind::absoluteMove) {
+            point = layout->point(event.x, event.y);
+        } else {
+            // Games may recenter between reports, so always use the current physical origin.
+            POINT origin{};
+            if (!GetPhysicalCursorPos(&origin)) return false;
+            point = layout->turn({origin.x, origin.y}, event.x, event.y);
+        }
+        if (!point) return false;
+        const auto target = layout->injection(*point);
+        if (!target) return false;
+        input.mi.dx = target->x;
+        input.mi.dy = target->y;
+        input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         if (buttons.contains(std::to_underlying(MouseButton::right)))
             input.mi.dwFlags |= MOUSEEVENTF_MOVE_NOCOALESCE;
-        break;
-    case InputKind::cursorDelta: {
-        // A game can recenter its cursor between reports. Never integrate from our last target.
-        POINT origin{};
-        if (!GetPhysicalCursorPos(&origin)) return false;
-        const auto x = cursorTurnCoordinate(origin.x, event.x, GetSystemMetrics(SM_CXSCREEN));
-        const auto y = cursorTurnCoordinate(origin.y, event.y, GetSystemMetrics(SM_CYSCREEN));
-        if (!x || !y) return false;
-        input.mi.dx = *x;
-        input.mi.dy = *y;
-        input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-        return move();
+        if (!move()) return false;
+        if (event.kind == InputKind::absoluteMove) {
+            injection.dx = point->x;
+            injection.dy = point->y;
+        }
+        return true;
     }
     case InputKind::rawTurn:
     case InputKind::relativeMove:
@@ -75,7 +88,9 @@ bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, Mous
     default:
         return false;
     }
-    return SendInput(1, &input, sizeof(input)) == 1;
+    if (SendInput(1, &input, sizeof(input)) != 1) return false;
+    injection.started = std::chrono::steady_clock::now();
+    return true;
 }
 
 std::optional<DWORD> integrityLevel(HANDLE process)
@@ -92,13 +107,6 @@ std::optional<DWORD> integrityLevel(HANDLE process)
     const auto sid = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(data.data())->Label.Sid;
     return *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
 }
-
-std::int32_t normalizePixel(int position, int extent)
-{
-    if (extent <= 1) return 0;
-    return static_cast<std::int32_t>(static_cast<std::int64_t>(std::clamp(position, 0, extent - 1))
-                                     * 65535 / (extent - 1));
-}
 }
 
 Playback::Playback(Submit callback) : submit(std::move(callback))
@@ -107,7 +115,7 @@ Playback::Playback(Submit callback) : submit(std::move(callback))
         if (signIn) {
             if (const auto result = signIn(event, injection)) return *result;
         }
-        return submitWindows(event, buttons, injection);
+        return submitWindows(event, buttons, injection, boundLayout);
     };
 }
 
@@ -130,12 +138,23 @@ bool Playback::apply(InputEvent event, std::optional<GameTurnMode> turnMode)
         if (!down && !pressed.contains(event.x)) return true;
         if (down && !key && pressed.contains(event.x)) return true;
         if (!submit(event)) return false;
+        if (injection.skipped && down) return true;
+        if (!injection.skipped) recordApplied(event);
+        else if (!key && event.x == std::to_underlying(MouseButton::right)) {
+            // The worker switched desktops before the release arrived.
+            // Clear old evidence without recording a successful input.
+            const std::lock_guard lock(activityMutex);
+            applied.rightDown = false;
+            applied.rightChanged = {};
+        }
         if (down) pressed.insert(event.x);
         else pressed.erase(event.x);
         return true;
     }
     case InputKind::absoluteMove:
-        return event.x >= 0 && event.x <= 65535 && event.y >= 0 && event.y <= 65535 && submit(event);
+        if (event.x < 0 || event.x > 65535 || event.y < 0 || event.y > 65535 || !submit(event)) return false;
+        if (!injection.skipped && injection.sent) recordApplied(event);
+        return true;
     case InputKind::relativeMove:
         if (event.x < -maxRelativeMoveCounts || event.x > maxRelativeMoveCounts
             || event.y < -maxRelativeMoveCounts || event.y > maxRelativeMoveCounts) return false;
@@ -159,7 +178,40 @@ bool Playback::releaseAll()
 {
     std::erase_if(keys, [this](auto key) { return submit({InputKind::keyUp, key}); });
     std::erase_if(buttons, [this](auto button) { return submit({InputKind::buttonUp, button}); });
+    {
+        const std::lock_guard lock(activityMutex);
+        previousTarget.reset();
+        applied = {};
+    }
     return keys.empty() && buttons.empty();
+}
+
+void Playback::recordApplied(InputEvent event)
+{
+    const auto now = injection.started == std::chrono::steady_clock::time_point{}
+        ? std::chrono::steady_clock::now() : injection.started + std::chrono::microseconds(injection.costUs);
+    const std::lock_guard lock(activityMutex);
+    if (event.kind == InputKind::absoluteMove) {
+        PixelPoint target{injection.dx, injection.dy};
+        if (previousTarget && target != *previousTarget) {
+            applied.distance += static_cast<std::uint64_t>(std::lround(std::hypot(
+                double(target.x) - previousTarget->x, double(target.y) - previousTarget->y)));
+            applied.lastMove = now;
+        }
+        previousTarget = target;
+    } else if (event.kind == InputKind::keyDown || event.kind == InputKind::keyUp) {
+        applied.lastKey = now;
+    } else if (event.x == std::to_underlying(MouseButton::right)) {
+        applied.rightDown = event.kind == InputKind::buttonDown;
+        applied.rightChanged = now;
+    }
+}
+
+PointerActivity Playback::activity() const
+{
+    // Never hold this lock across SendInput or a desktop-worker round trip.
+    const std::lock_guard lock(activityMutex);
+    return applied;
 }
 
 bool foregroundRequiresHigherIntegrity()
@@ -173,86 +225,5 @@ bool foregroundRequiresHigherIntegrity()
     const auto local = integrityLevel(GetCurrentProcess());
     const auto active = integrityLevel(foreground.get());
     return local && active && *active > *local;
-}
-
-std::optional<CursorAppearance> cursorChange(std::uintptr_t& lastHandle, bool useSystemArrow)
-{
-    CURSORINFO pointer{sizeof(CURSORINFO)};
-    if (!GetCursorInfo(&pointer)) return {};
-    const auto monitor = MonitorFromPoint(pointer.ptScreenPos, MONITOR_DEFAULTTONULL);
-    const auto primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    const auto shape = (pointer.flags & CURSOR_SHOWING) && monitor == primary ? pointer.hCursor : nullptr;
-    const auto handle = reinterpret_cast<std::uintptr_t>(shape);
-    if (handle == std::exchange(lastHandle, handle)) return {};
-    if (!shape) return CursorAppearance{};
-    if (useSystemArrow && shape == LoadCursorW(nullptr, IDC_ARROW))
-        return CursorAppearance{.systemArrow = true};
-
-    const auto copy = CopyIcon(shape);
-    if (!copy) return CursorAppearance{};
-    const auto freeIcon = qScopeGuard([&] { DestroyIcon(copy); });
-    ICONINFO icon{};
-    if (!GetIconInfo(copy, &icon)) return CursorAppearance{};
-    const auto bitmaps = qScopeGuard([&] {
-        if (icon.hbmColor) DeleteObject(icon.hbmColor);
-        DeleteObject(icon.hbmMask);
-    });
-    BITMAP bitmap{};
-    if (!GetObjectW(icon.hbmColor ? icon.hbmColor : icon.hbmMask, sizeof(bitmap), &bitmap))
-        return CursorAppearance{};
-    CursorAppearance result{bitmap.bmWidth, icon.hbmColor ? bitmap.bmHeight : bitmap.bmHeight / 2,
-                            static_cast<int>(icon.xHotspot), static_cast<int>(icon.yHotspot)};
-    if (!validCursorGeometry(result.width, result.height, result.hotX, result.hotY)) return CursorAppearance{};
-
-    const auto dc = CreateCompatibleDC(nullptr);
-    if (!dc) return CursorAppearance{};
-    const auto freeDc = qScopeGuard([&] { DeleteDC(dc); });
-    BITMAPINFO dib{};
-    dib.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    dib.bmiHeader.biWidth = result.width;
-    dib.bmiHeader.biHeight = -result.height;
-    dib.bmiHeader.biPlanes = 1;
-    dib.bmiHeader.biBitCount = 32;
-    void* pixels = nullptr;
-    const auto surface = CreateDIBSection(dc, &dib, DIB_RGB_COLORS, &pixels, nullptr, 0);
-    if (!surface) return CursorAppearance{};
-    const auto freeSurface = qScopeGuard([&] { DeleteObject(surface); });
-    const auto previous = SelectObject(dc, surface);
-    if (!previous) return CursorAppearance{};
-    const auto deselect = qScopeGuard([&] { SelectObject(dc, previous); });
-
-    const std::span rendered(static_cast<std::uint32_t*>(pixels), result.width * result.height);
-    const auto draw = [&](std::uint32_t background) {
-        std::ranges::fill(rendered, background);
-        const bool drawn = DrawIconEx(dc, 0, 0, copy, result.width, result.height, 0, nullptr, DI_NORMAL);
-        GdiFlush();
-        return drawn;
-    };
-    if (!draw(0)) return CursorAppearance{};
-    result.premultipliedArgb.assign(rendered.begin(), rendered.end());
-    if (!draw(0xffffff)) return CursorAppearance{};
-
-    // The change between black and white gives alpha for both color and monochrome cursors.
-    // shortcut: inverse-mask pixels render solid until the transport supports an inverse mask.
-    for (std::size_t i = 0; i < rendered.size(); ++i) {
-        const auto black = result.premultipliedArgb[i];
-        const auto white = rendered[i];
-        const auto difference = [black, white](int shift) {
-            return static_cast<int>((white >> shift) & 255) - static_cast<int>((black >> shift) & 255);
-        };
-        const auto alpha = 255 - std::max({0, difference(0), difference(8), difference(16)});
-        result.premultipliedArgb[i] = (static_cast<std::uint32_t>(alpha) << 24) | (black & 0xffffff);
-    }
-    return result;
-}
-
-std::optional<PointerState> observePointer()
-{
-    CURSORINFO cursor{sizeof(CURSORINFO)};
-    if (!GetCursorInfo(&cursor)) return {};
-    return PointerState{
-        (cursor.flags & CURSOR_SHOWING) != 0,
-        normalizePixel(cursor.ptScreenPos.x, GetSystemMetrics(SM_CXSCREEN)),
-        normalizePixel(cursor.ptScreenPos.y, GetSystemMetrics(SM_CYSCREEN))};
 }
 }

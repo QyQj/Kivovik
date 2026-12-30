@@ -61,10 +61,7 @@ void session_detail::Context::updateSignIn()
     }
     if (view.audioSupported && view.audioSharing)
         sendControl({{"type", "audioPermission"}, {"allowed", !required}});
-    if (remoteCaptured && !sourcePending) {
-        const auto pointer = required ? std::nullopt : desktopPointer();
-        publishMode(required ? MouseMode::desktop : mouseModeForPointer(requestedMode, pointer, MouseMode::desktop), pointer);
-    }
+    if (remoteCaptured && !sourcePending) beginPointerMode();
     publishSignIn();
 }
 

@@ -1,4 +1,5 @@
 export module kivovik.input;
+export import kivovik.desktop_geometry;
 
 import std;
 
@@ -74,14 +75,14 @@ private:
     std::atomic<std::shared_ptr<Impl>> impl;
 };
 
-// Aim at the center of a physical pixel. Rounding to its left edge can lose a
-// one-pixel move on every report when the next origin is read from Windows.
-constexpr std::optional<std::int32_t> cursorTurnCoordinate(int origin, int delta, int extent)
-{
-    if (extent <= 0) return {};
-    const auto pixel = std::clamp<std::int64_t>(std::int64_t{origin} + delta, 0, extent - 1);
-    return static_cast<std::int32_t>(((2 * pixel + 1) * 32768) / extent);
-}
+enum class MouseEvidence : std::uint8_t { unknown, absent, local };
+
+struct PointerActivity {
+    using Time = std::chrono::steady_clock::time_point;
+    Time rightChanged{}, lastKey{}, lastMove{};
+    bool rightDown = false;
+    std::uint64_t distance = 0;
+};
 
 struct MouseInjection {
     std::chrono::steady_clock::time_point started{};
@@ -89,6 +90,7 @@ struct MouseInjection {
     std::int32_t dx{}, dy{};
     InputKind kind{};
     std::uint32_t count{}, sent{};
+    bool skipped = false;
 };
 
 class Playback {
@@ -105,9 +107,16 @@ public:
     bool apply(InputEvent event, std::optional<GameTurnMode> turnMode = {});
     const MouseInjection& lastInjection() const { return injection; }
     bool releaseAll();
+    PointerActivity activity() const;
+    void bindDesktop(std::optional<DesktopGeometry> layout) { boundLayout = layout; }
     bool leftDown() const { return buttons.contains(std::to_underlying(MouseButton::left)); }
 
 private:
+    void recordApplied(InputEvent event);
+    mutable std::mutex activityMutex;
+    PointerActivity applied;
+    std::optional<PixelPoint> previousTarget;
+    std::optional<DesktopGeometry> boundLayout;
     MouseInjection injection;
     Submit submit;
     Route signIn;
@@ -116,17 +125,22 @@ private:
 };
 
 struct PointerState {
-    bool visible;
-    std::int32_t horizontalPosition;
-    std::int32_t verticalPosition;
-};
+    std::uint64_t sequence{};
+    std::chrono::steady_clock::time_point sampled{};
+    DesktopGeometry layout;
+    PixelPoint position;
+    PixelRect clip;
+    std::uintptr_t handle{};
+    MouseEvidence mouse = MouseEvidence::unknown;
+    bool visible{}, suppressed{}, shell{};
 
-constexpr MouseMode mouseModeForPointer(MouseMode requested, const std::optional<PointerState>& pointer, MouseMode current)
-{
-    if (requested != MouseMode::automatic) return requested;
-    if (!pointer) return current;
-    return pointer->visible ? MouseMode::desktop : MouseMode::game;
-}
+    constexpr bool inside() const { return layout.shared.contains(position); }
+    constexpr bool locked() const
+    {
+        return clip.contains(position) && clip.width() <= 64 && clip.height() <= 64
+            && clip != layout.shared && clip != layout.desktop;
+    }
+};
 
 inline constexpr int maxCursorDimension = 256;
 
@@ -145,7 +159,7 @@ constexpr bool validCursorGeometry(int width, int height, int hotX, int hotY)
         && hotX >= 0 && hotX < width && hotY >= 0 && hotY < height;
 }
 
-std::optional<PointerState> observePointer();
+std::optional<PointerState> observePointer(bool refreshDevices = false);
 std::optional<CursorAppearance> cursorChange(std::uintptr_t& lastHandle, bool useSystemArrow);
 bool foregroundRequiresHigherIntegrity();
 }

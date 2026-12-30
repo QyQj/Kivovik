@@ -1,7 +1,7 @@
 ﻿[Setup]
 AppId=Kivovik
 AppName=Kivovik
-AppVersion={#Version}
+AppVersion={#DisplayVersion}
 AppPublisher=QyQj
 AppPublisherURL=https://github.com/QyQj/Kivovik
 AppUpdatesURL=https://github.com/QyQj/Kivovik/releases
@@ -17,10 +17,11 @@ UninstallDisplayIcon={app}\Kivovik.exe
 SetupIconFile=..\..\assets\Kivovik.ico
 VersionInfoProductName=Kivovik
 VersionInfoProductVersion={#Version}
-VersionInfoProductTextVersion={#Version}
+VersionInfoProductTextVersion={#DisplayVersion}
+VersionInfoTextVersion={#DisplayVersion}
 VersionInfoVersion={#Version}
 OutputDir={#Output}
-OutputBaseFilename=Kivovik-{#Version}-windows-x64-setup
+OutputBaseFilename=Kivovik-{#DisplayVersion}-windows-x64-setup
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 PrivilegesRequired=admin
@@ -44,7 +45,7 @@ Name: "firewall"; Description: "允许被控服务和串流通过 Windows 防火
 Name: "virtualdisplay"; Description: "启用虚拟屏（安装或复用 MttVDD 26.12.3，旧版升级另行确认）"; Flags: unchecked
 Name: "startmenuicon"; Description: "创建开始菜单快捷方式"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
-Name: "startup"; Description: "开机启动（登录 Windows 后启动 Kivovik）"; Flags: unchecked checkedonce
+Name: "startup"; Description: "开机自启（仅在登录 Windows 后启动托盘）"; Flags: unchecked checkedonce
 
 [Registry]
 Root: HKLM64; Subkey: "Software\Kivovik"; ValueType: string; ValueName: "InstallDirectory"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
@@ -78,7 +79,7 @@ Type: dirifempty; Name: "{app}"
 var
   RestartForCleanup: Boolean;
   HostRunning: Boolean;
-  StartupEnabled, ListenerEnabled, TasksInitialized, UpgradeMode: Boolean;
+  StartupEnabled, StartupRegistered, TasksInitialized, UpgradeMode: Boolean;
   LegacyInstall, DisplayConfigured, UpgradeDriver, KeepDriver: Boolean;
   EnableDisplay, ExternalConfig, UsePrivatePath, DisplayUnavailable: Boolean;
   PreviousDirectory, OldDriver, BackupDirectory: String;
@@ -90,10 +91,8 @@ var
 function InitializeSetup: Boolean;
 var
   Value: Cardinal;
+  Command: String;
 begin
-  ListenerEnabled := RegQueryDWordValue(HKLM64, 'SOFTWARE\KivovikService', 'Enabled', Value) and (Value = 1);
-  StartupEnabled := ListenerEnabled or
-    (RegQueryDWordValue(HKLM64, 'SOFTWARE\KivovikService', 'LogonEnabled', Value) and (Value = 1));
   if not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
     'InstallLocation', PreviousDirectory) then
     RegQueryStringValue(HKLM64, 'SOFTWARE\Kivovik', 'InstallDirectory', PreviousDirectory);
@@ -101,6 +100,12 @@ begin
     PreviousDirectory := RemoveBackslashUnlessRoot(PreviousDirectory)
   else if FileExists(ExpandConstant('{commonpf64}\Kivovik.Startup\Kivovik.exe')) then
     PreviousDirectory := ExpandConstant('{commonpf64}\Kivovik.Startup');
+  StartupRegistered := RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Kivovik', Command)
+    and (CompareText(Command, '"' + PreviousDirectory + '\Kivovik.exe" --after-sign-in') = 0);
+  StartupEnabled := StartupRegistered;
+  if not StartupEnabled then
+    StartupEnabled := (RegQueryDWordValue(HKLM64, 'SOFTWARE\KivovikService', 'LogonEnabled', Value) and (Value = 1))
+      or (RegQueryDWordValue(HKLM64, 'SOFTWARE\KivovikService', 'Enabled', Value) and (Value = 1));
   Result := True;
 end;
 
@@ -125,8 +130,10 @@ begin
   if (Action = 'Prepare') and EnableDisplay then Params := Params + ' -CheckDisplayDriver';
   if (Action = 'Firewall') and WizardIsTaskSelected('firewall') then Params := Params + ' -AllowFirewall';
   if (Action = 'Prepare') or (Action = 'ClientAccess') then begin
-    if WizardIsTaskSelected('startup') and not StartupEnabled then Params := Params + ' -LogonChange logon'
-    else if StartupEnabled and not WizardSilent and not WizardIsTaskSelected('startup') then
+    if WizardIsTaskSelected('startup') or (WizardSilent and StartupEnabled) then begin
+      if not StartupRegistered or (CompareText(PreviousDirectory, ExpandConstant('{app}')) <> 0) then
+        Params := Params + ' -LogonChange logon';
+    end else if StartupEnabled then
       Params := Params + ' -LogonChange stop-logon';
   end;
   if KeepDriver then Params := Params + ' -KeepDriver';
@@ -257,7 +264,7 @@ begin
       Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Driver');
     ResumeHost;
     if not ClientReady then
-      RaiseException('无法更新主界面登录任务和配置读取权限，请重新运行安装包。');
+      RaiseException('无法更新托盘自启和配置读取权限，请重新运行安装包。');
     if (BackupDirectory <> '') and not WizardSilent then
       MsgBox('旧驱动和配置已备份到 ' + BackupDirectory + '。卸载时将保留备份。', mbInformation, MB_OK);
   end;

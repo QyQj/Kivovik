@@ -53,6 +53,22 @@ bool session_detail::Context::updateVideoTransport(Clock::time_point now)
         sentBps = std::max(0., traffic.sentBps - audioMetrics.sentBps);
         if (now - lastFeedback >= 2s) view.videoPacketLossPercent.reset();
         applyCongestionDecision();
+
+        // No successor will expose a completely lost final picture on a still desktop.
+        // Allow for pacing and the 20 ms feedback interval before sending one control hint.
+        if (!unconfirmedVideoTail) return true;
+        if (videoPaused || recoveryRequest || unconfirmedVideoTail == confirmedFrameId) {
+            unconfirmedVideoTail = 0;
+        } else if (traffic.pending > 0us) {
+            videoDrainedAt = {};
+        } else if (videoDrainedAt == Clock::time_point{}) {
+            videoDrainedAt = now;
+        } else if (now - videoDrainedAt >= std::max(80ms, mediaRtt * 2 + 25ms)) {
+            const auto tail = std::exchange(unconfirmedVideoTail, 0u);
+            if (udpTimings) udpTimings->add("video_tail", tail, udpTimings->us(now));
+            sendControl({{"type", "ping"}, {"videoTail", qint64(tail)}});
+            return transport != nullptr;
+        }
     }
     return true;
 }

@@ -15,6 +15,8 @@ namespace kivovik::stream {
 using namespace std::chrono_literals;
 
 struct UdpReceiver::Impl {
+    static constexpr std::size_t reorderWindow = 16;
+
     Impl(const UdpTransportConfig& config, std::function<void()> notify)
         : udp({config.localAddress, UdpReceiveMode::EventDriven}), protection(config.keys.videoC2H, config.keys.videoH2C),
           pmtu(PmtuRole::Controller, udp.ipv6(), protection), frameReady(std::move(notify)),
@@ -90,7 +92,6 @@ struct UdpReceiver::Impl {
             && (!waitingKeyframe || (header->flags & keyframeFlag))
             && wrappedDifference(header->frameId, expectedFrame) >= 0) {
             // A missing frame must still be able to enter a full reorder window on retransmission.
-            constexpr std::size_t reorderWindow = 16;
             const auto limit = reorderWindow + (header->frameId == expectedFrame ? 2u
                 : (header->flags & keyframeFlag) ? 1u + frames.contains(expectedFrame) : 0u);
             if (frames.size() < limit || frames.contains(header->frameId)) {
@@ -240,19 +241,26 @@ struct UdpReceiver::Impl {
                 laterComplete |= !frame.missing;
             }
             if (current == frames.end()) {
+                // A control hint is evidence only for an absent frame inside the reorder window.
+                // Never jump the decode sequence or restart the timeout on repeated hints.
                 if (laterAt == TransportTime::max()) {
-                    absent.reset();
-                    break;
-                }
-                if (rtt >= 150ms) {
-                    absent.reset();
-                    if (laterComplete || now - laterAt >= 120ms) lose(expectedFrame, now);
-                    break;
+                    auto tail = announcedTail.load();
+                    const auto distance = wrappedDifference(tail, expectedFrame);
+                    if (!tail || distance < 0 || std::cmp_greater(distance, reorderWindow)) {
+                        if (tail) announcedTail.compare_exchange_strong(tail, 0);
+                        absent.reset();
+                        break;
+                    }
+                    laterAt = absent.frameId == expectedFrame ? absent.laterAt : now;
                 }
                 if (absent.frameId != expectedFrame)
                     absent = {expectedFrame, laterAt, laterAt, {}, 0};
                 else
-                    absent.laterAt = laterAt;
+                    laterAt = absent.laterAt = std::min(absent.laterAt, laterAt);
+                if (rtt >= 150ms) {
+                    if (laterComplete || now - laterAt >= 120ms) lose(expectedFrame, now);
+                    break;
+                }
                 const auto abandonAfter = std::max(rtt * 5 / 2 + 15ms, std::chrono::microseconds(70ms));
                 if (now - laterAt >= abandonAfter) {
                     lose(expectedFrame, now);
@@ -343,6 +351,7 @@ struct UdpReceiver::Impl {
     std::atomic<std::int64_t> rttUs{};
     std::atomic<int> error{};
     std::atomic<std::uint32_t> requestedLoss{};
+    std::atomic<std::uint32_t> announcedTail{};
     DecodeQueue decode;
     std::unordered_map<std::uint32_t, FrameAssembly> frames;
     ReceiveFeedback feedback;
@@ -412,6 +421,13 @@ std::optional<TransportFrame> UdpReceiver::takeFrame()
     auto result = impl_->decode.pop();
     if (result) impl_->udp.wake();
     return result;
+}
+
+void UdpReceiver::noteVideoTail(std::uint32_t frameId)
+{
+    if (!frameId) return;
+    impl_->announcedTail = frameId;
+    impl_->udp.wake();
 }
 
 void UdpReceiver::requestRecovery(std::uint32_t frame)

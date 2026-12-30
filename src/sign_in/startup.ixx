@@ -3,7 +3,8 @@ export module kivovik.startup;
 import std;
 
 export namespace kivovik::startup {
-void configureLogon(bool enable, bool loopback);
+bool trayStartupEnabled();
+void setTrayStartup(bool enabled);
 void configureHost(bool enable, bool loopback);
 bool startHost();
 std::wstring currentOwner();
@@ -12,7 +13,5 @@ bool installedRuntime();
 }
 
 namespace kivovik::startup {
-std::wstring installedDirectory();
 std::wstring installFiles();
-void setLogonStart(bool enabled, const std::wstring& owner, const std::wstring& directory);
 }

@@ -10,6 +10,7 @@ module;
 module kivovik.session:state;
 
 import kivovik.session;
+import kivovik.pointer_mode;
 import kivovik.congestion;
 import kivovik.session_display;
 import kivovik.host_ipc;
@@ -26,6 +27,7 @@ import :reconnect_plan;
 import :listener;
 import :file_channel;
 import :stream_log;
+import :regional_rectangles;
 import std;
 
 namespace kivovik {
@@ -42,7 +44,7 @@ inline constexpr int streamSessionVersion = 21;
 inline constexpr qsizetype mediaKeyBytes = 32;
 enum class Phase { hello, reveal, approval, authorization, offer, input, delegated };
 
-enum class HostChange { logon, logonAndHost, stopLogon, enable, disable, start, grant, revoke, forget };
+enum class HostChange { enable, disable, start, grant, revoke, forget };
 bool validPeerId(std::string_view id);
 void changeHost(HostChange change, bool loopback, std::string_view peer = {});
 
@@ -114,7 +116,8 @@ struct Context : QObject {
     bool forwardClipboard(const QByteArray& record);
     bool writeControl(const QByteArray& bytes);
     void readWorker(host::UserData& data);
-    std::optional<PointerState> desktopPointer() const;
+    std::optional<PointerState> desktopPointer(bool refreshDevices = false) const;
+    void beginPointerMode();
     std::wstring ticket;
     bool peerSystemAudio = false;
     QHostAddress forwardedLocal, forwardedPeer;
@@ -152,6 +155,8 @@ struct Context : QObject {
     struct LtrMark { std::uint32_t frameId{}; std::uint64_t token{}; };
     std::array<LtrMark, 2> ltrMarks;
     std::uint32_t confirmedFrameId{};
+    std::uint32_t unconfirmedVideoTail{};
+    Clock::time_point videoDrainedAt{};
     double avgFrameWireBytes{};
     bool drsAtLowestTier = false;
     std::uint64_t previousSettled = 0, previousLost = 0;
@@ -251,9 +256,12 @@ struct Context : QObject {
     std::uint32_t peerDecoder444 = 0;
     std::uint32_t peerNative444Codecs = 0;
     std::uint32_t peerRegional444Codecs = 0;
+    std::uint32_t peerRegionalRects = 0;
+    std::uint32_t advertisedRegionalRects = 0;
+    RegionalRectangles regionalRects;
     MouseMode requestedMode = MouseMode::automatic;
-    int stableModeSamples = 0;
-    MouseMode pendingMode = MouseMode::desktop;
+    PointerModeDetector detector;
+    std::optional<DesktopGeometry> pointerLayout;
     Context(std::wstring profile, Playback::Submit submit, AuthorizationPolicy policy);
     ~Context() override;
 

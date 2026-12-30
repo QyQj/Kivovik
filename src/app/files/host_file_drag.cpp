@@ -10,6 +10,7 @@ module kivovik.clipboard_sync:host_file_drag;
 import std;
 import kivovik.session;
 import kivovik.shell_folder;
+import kivovik.desktop_geometry;
 import kivovik.drag_image;
 import :drag_source;
 
@@ -37,10 +38,15 @@ public:
         if (last == drag) return;
         last = drag;
         if (drag.x >= 0) {
+            const auto layout = desktopGeometry();
+            const auto p = layout ? layout->point(drag.x, drag.y) : std::nullopt;
+            if (!p) {
+                if (image) image->hide();
+                last = {};
+                return;
+            }
             if (!image) image.emplace();
-            image->follow(drag, MulDiv(drag.x, GetSystemMetrics(SM_CXSCREEN) - 1, 65535),
-                          MulDiv(drag.y, GetSystemMetrics(SM_CYSCREEN) - 1, 65535),
-                          files::shellView(drag.x, drag.y) != 0);
+            image->follow(drag, p->x, p->y, files::shellViewAt(p->x, p->y) != 0);
             return;
         }
         if (image) image->hide();
@@ -70,7 +76,9 @@ private:
     bool openTarget()
     {
         POINT point{};
-        if (GetAsyncKeyState(VK_LBUTTON) >= 0 || !GetCursorPos(&point)) return false;
+        const auto layout = desktopGeometry();
+        if (!layout || GetAsyncKeyState(VK_LBUTTON) >= 0 || !GetPhysicalCursorPos(&point)
+            || !layout->shared.contains({point.x, point.y})) return false;
         GUITHREADINFO gui{sizeof(gui)};
         if (GetGUIThreadInfo(0, &gui) && (gui.flags & GUI_INMOVESIZE)) return false;
         initialized = SUCCEEDED(OleInitialize(nullptr));
@@ -85,8 +93,9 @@ private:
             || FAILED(RegisterDragDrop(target, source.Get()))) return false;
         ShowWindow(target, SW_SHOWNOACTIVATE);
         // OLE re-evaluates WindowFromPoint on motion. No further UDP move is expected.
-        const auto nextX = point.x + (point.x + 1 < GetSystemMetrics(SM_CXSCREEN) ? 1 : -1);
-        return SetCursorPos(nextX, point.y) != FALSE;
+        if (layout->shared.width() < 2) return false;
+        const auto nextX = point.x + (point.x + 1 < layout->shared.right ? 1 : -1);
+        return SetPhysicalCursorPos(nextX, point.y) != FALSE;
     }
 
     void reply(std::vector<std::wstring> paths)

@@ -19,6 +19,7 @@ import :hardware_probe;
 import :encoder_cache;
 import :d3d11_encoder;
 import :desktop_cursor;
+import kivovik.desktop_geometry;
 import std;
 
 namespace kivovik {
@@ -94,7 +95,10 @@ struct DesktopVideo::Impl {
 
     bool captureDesktop()
     {
-        const QSize size(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        const auto layout = desktopGeometry();
+        if (!layout) return false;
+        const auto& source = layout->shared;
+        const QSize size(static_cast<int>(source.width()), static_cast<int>(source.height()));
         // RDP can resize the desktop to an odd number of pixels. Keep the full image in a 4:2:0 frame.
         const auto [width, height] = evenVideoSize({size.width(), size.height()});
         const QSize output(width, height);
@@ -108,9 +112,9 @@ struct DesktopVideo::Impl {
 
         // shortcut: GDI covers ordinary desktop windows; use GPU capture for exclusive fullscreen.
         if (!StretchBlt(target, 0, 0, frameSize.width(), frameSize.height(),
-                        screen, 0, 0, size.width(), size.height(), SRCCOPY | CAPTUREBLT))
+                        screen, source.left, source.top, size.width(), size.height(), SRCCOPY | CAPTUREBLT))
             return false;
-        if (!settings.localCursor) drawDesktopCursor(target, size.width(), size.height(), frameSize);
+        if (!settings.localCursor) drawDesktopCursor(target, source, frameSize);
         GdiFlush();
         return true;
     }
@@ -352,7 +356,8 @@ struct DesktopVideo::Impl {
                     .desktopSource = settings.capture, .localCursor = settings.localCursor,
                     .allowDynamicResolution = true, .softwareFallback = softwareFallback, .enableRoi = settings.roiEnabled,
                     .allowEncodeSkipping = settings.allowEncodeSkipping,
-                    .externallyScheduled = true, .enableAutoDrs = true, .outputReady = std::move(rate.outputReady),
+                    .externallyScheduled = true, .enableAutoDrs = true, .refinement = RefinementMode::automatic,
+                    .outputReady = std::move(rate.outputReady),
                     .observeDxgi = std::move(rate.observeDxgi), .authorizeDxgi = std::move(rate.authorizeDxgi)});
             });
         }

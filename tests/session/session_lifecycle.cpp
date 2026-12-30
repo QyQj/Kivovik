@@ -8,6 +8,7 @@ module kivovik.tests;
 
 import std;
 import kivovik.session;
+import kivovik.pointer_mode;
 
 namespace kivovik::tests {
 using namespace std::chrono_literals;
@@ -296,11 +297,9 @@ void checkSessionLifecycle()
 
 void checkInputRejection()
 {
-    constexpr PointerState hidden{false, 0, 0};
-    constexpr PointerState visible{true, 0, 0};
-    static_assert(mouseModeForPointer(MouseMode::automatic, hidden, MouseMode::desktop) == MouseMode::game);
-    static_assert(mouseModeForPointer(MouseMode::automatic, visible, MouseMode::game) == MouseMode::desktop);
-    static_assert(mouseModeForPointer(MouseMode::desktop, hidden, MouseMode::game) == MouseMode::desktop);
+    static_assert(PointerModeDetector::initial(MouseMode::automatic, false) == MouseMode::desktop);
+    static_assert(PointerModeDetector::initial(MouseMode::game, false) == MouseMode::game);
+    static_assert(PointerModeDetector::initial(MouseMode::game, true) == MouseMode::desktop);
 
     std::vector<InputKind> submitted;
     std::promise<void> dragEnded, turnApplied, rawApplied;

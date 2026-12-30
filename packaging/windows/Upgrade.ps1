@@ -16,22 +16,13 @@
     }
 }
 
-function Move-LegacyInstall($Services, $Folder) {
+function Move-LegacyInstall($Services) {
     Test-LegacyLayout
     foreach ($service in $Services) {
         $command = '"{0}\{1}.exe"' -f $homeDir,$service.Name
         if ($service.PathName -eq $command) { continue }
         $result = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{ PathName = $command }
         if ($result.ReturnValue) { throw "无法更新 $($service.Name) 的服务路径。($($result.ReturnValue))" }
-    }
-    if ($Folder) {
-        $name = 'Kivovik - Desktop'
-        $definition = $Folder.GetTask($name).Definition
-        $action = $definition.Actions.Item(1)
-        $action.Path = "$homeDir\Kivovik.exe"
-        $action.WorkingDirectory = $homeDir
-        # TASK_UPDATE keeps the original interactive logon principal and triggers.
-        [void]$Folder.RegisterTaskDefinition($name,$definition,4,$definition.Principal.UserId,$null,3,$null)
     }
     foreach ($name in 'Kivovik.ini','logs') {
         if (Test-Path -LiteralPath "$legacyDir\$name") {

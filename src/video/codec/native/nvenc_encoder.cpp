@@ -74,7 +74,16 @@ public:
         settings_ = preset.presetCfg;
         configureCodec();
         setRate(settings_.rcParams, config.bitrateBps);
-        checkNv(api_.nvEncInitializeEncoder(session_, &init_), "initialize");
+        if (config.regionalWeights && config.regionalChroma && config.codec != VideoCodec::av1) {
+            settings_.rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
+        }
+        auto status = api_.nvEncInitializeEncoder(session_, &init_);
+        if (settings_.rcParams.qpMapMode == NV_ENC_QP_MAP_DELTA &&
+            (status == NV_ENC_ERR_INVALID_PARAM || status == NV_ENC_ERR_UNSUPPORTED_PARAM)) {
+            settings_.rcParams.qpMapMode = NV_ENC_QP_MAP_DISABLED;
+            status = api_.nvEncInitializeEncoder(session_, &init_);
+        }
+        checkNv(status, "initialize");
         NV_ENC_CREATE_BITSTREAM_BUFFER bitstream{NV_ENC_CREATE_BITSTREAM_BUFFER_VER};
         checkNv(api_.nvEncCreateBitstreamBuffer(session_, &bitstream), "create output");
         output_ = bitstream.bitstreamBuffer;
@@ -86,6 +95,8 @@ public:
     EncoderBackendCaps caps() const noexcept override
     {
         return {.inputMemory = config_.native444 ? EncoderInputMemory::GpuD3d11Rgb : EncoderInputMemory::GpuD3d11Nv12,
+            .roiBlockSize = static_cast<std::uint16_t>(settings_.rcParams.qpMapMode == NV_ENC_QP_MAP_DELTA
+                ? (config_.codec == VideoCodec::hevc ? 32 : 16) : 0),
             .supportsLiveBitrate = true, .reportsFrameQp = config_.codec != VideoCodec::av1};
     }
 
@@ -113,6 +124,17 @@ public:
         picture.outputBitstream = output_;
         const bool force = !sequence_ || params.refMode == ReferenceMode::ForceKeyFrame;
         if (force) picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+        const unsigned cell = caps().roiBlockSize;
+        if (!force && cell && !params.roiBlocks.empty()
+            && params.roiBlocks.size() == std::size_t((init_.encodeWidth + cell - 1) / cell)
+                * ((init_.encodeHeight + cell - 1) / cell)) {
+            qpOffsets_.resize(params.roiBlocks.size());
+            std::ranges::transform(params.roiBlocks, qpOffsets_.begin(), [](RoiBlockClass block) -> std::int8_t {
+                return block == RoiBlockClass::StaticRefine ? -6 : 0;
+            });
+            picture.qpDeltaMap = qpOffsets_.data();
+            picture.qpDeltaMapSize = static_cast<std::uint32_t>(qpOffsets_.size());
+        }
         checkNv(api_.nvEncEncodePicture(session_, &picture), "encode picture");
 
         NV_ENC_LOCK_BITSTREAM lock{NV_ENC_LOCK_BITSTREAM_VER};
@@ -130,7 +152,7 @@ public:
         return EncodeFrameResult{.payloadBytes = data.size(), .isKeyFrame = key, .isHardware = true,
             .avgQp = static_cast<std::uint8_t>(lock.frameAvgQP),
             .encodeTimeUs = static_cast<unsigned>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()),
-            .appliedBitrateBps = config_.bitrateBps,
+            .appliedBitrateBps = config_.bitrateBps, .roiAttached = picture.qpDeltaMap != nullptr,
             .qpReported = config_.codec != VideoCodec::av1 && lock.frameAvgQP <= 51};
     }
 
@@ -229,6 +251,7 @@ private:
 
     const NV_ENCODE_API_FUNCTION_LIST& api_ = nvencApi();
     EncoderConfig config_;
+    std::vector<std::int8_t> qpOffsets_;
     NV_ENC_INITIALIZE_PARAMS init_{NV_ENC_INITIALIZE_PARAMS_VER};
     NV_ENC_CONFIG settings_{NV_ENC_CONFIG_VER};
     void* session_ = nullptr;

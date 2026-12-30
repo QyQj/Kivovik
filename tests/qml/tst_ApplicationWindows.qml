@@ -36,11 +36,18 @@ Item {
         property bool authorizing: false
         property bool listening: false
         property bool startupEnabled: false
+        property bool unattendedEnabled: false
+        property bool refuseUnattended: false
+        function setUnattended(value) { if (!refuseUnattended) unattendedEnabled = value }
         property bool startupPending: false
         function setStartup(value) { if (!refuseStartup) startupEnabled = value }
         property bool refuseStartup: false
         property bool refuseListening: false
-        function setListening(value) { if (!refuseListening) listening = value }
+        function setListening(value) {
+            if (refuseListening) return
+            listening = value
+            if (!value) unattendedEnabled = false
+        }
         property bool audioPlaying: false
         property bool mouseActive: false
         property bool keyboardActive: false
@@ -202,6 +209,7 @@ Item {
             bridge.files.dragEvents = []
             bridge.capturing = bridge.inputEngaged = false
             bridge.listening = bridge.refuseListening = false
+            bridge.unattendedEnabled = bridge.refuseUnattended = false
             bridge.startupEnabled = bridge.startupPending = bridge.refuseStartup = false
             bridge.statusText = ""
             bridge.desktopItem.implicitWidth = bridge.desktopItem.implicitHeight = 0
@@ -249,6 +257,8 @@ Item {
                 Qt.application.version = "1.2.34"
                 tryCompare(version, "text", qsTr("v1.2.34"))
                 tryCompare(version, "visible", true)
+                Qt.application.version = "1.2.35-preview.1"
+                tryCompare(version, "text", qsTr("v1.2.35-preview.1"))
             } finally {
                 Qt.application.version = original
             }
@@ -257,7 +267,7 @@ Item {
             const control = findChild(main, "startupSwitch")
             const listening = findChild(main, "listenSwitch")
             verify(!!control && !!listening)
-            verify(control.Accessible.description.includes("只有同时开启"))
+            verify(control.Accessible.description.includes("托盘"))
             bridge.refuseStartup = true
             mouseClick(control)
             tryCompare(control, "checked", false)
@@ -282,6 +292,55 @@ Item {
             tryCompare(control, "checked", false)
             compare(bridge.listening, true)
             bridge.listening = false
+        }
+        function test_unattendedIndependentOfStartup() {
+            const control = findChild(main, "startupSwitch")
+            const listening = findChild(main, "listenSwitch")
+            const unattended = findChild(main, "unattendedSwitch")
+            verify(!!unattended)
+            compare(unattended.enabled, false)
+            mouseClick(listening)
+            tryCompare(unattended, "enabled", true)
+            compare(unattended.checked, false)
+            bridge.refuseUnattended = true
+            mouseClick(unattended)
+            tryCompare(unattended, "checked", false)
+            bridge.refuseUnattended = false
+            mouseClick(unattended)
+            tryCompare(unattended, "checked", true)
+            compare(control.checked, false)
+            mouseClick(control)
+            tryCompare(control, "checked", true)
+            compare(unattended.checked, true)
+            bridge.startupPending = true
+            tryCompare(unattended, "enabled", false)
+            bridge.startupPending = false
+            mouseClick(unattended)
+            tryCompare(unattended, "checked", false)
+            compare(listening.checked, true)
+            mouseClick(unattended)
+            mouseClick(listening)
+            tryCompare(unattended, "checked", false)
+            compare(unattended.enabled, false)
+            compare(control.checked, true)
+            mouseClick(listening)
+            compare(unattended.checked, false)
+        }
+        function test_startupSwitchesAtMinimumWidth() {
+            verify(waitForRendering(main.contentItem))
+            main.width = main.minimumWidth
+            tryCompare(main.contentItem, "width", main.minimumWidth)
+            const startup = findChild(main, "startupSwitch")
+            const listening = findChild(main, "listenSwitch")
+            const unattended = findChild(main, "unattendedSwitch")
+            tryVerify(() => {
+                for (const item of [startup, listening, unattended]) {
+                    const left = item.mapToItem(main.contentItem, 0, 0).x
+                    if (left < 0 || left + item.width > main.width) return false
+                }
+                return (startup.y + startup.height <= listening.y || startup.x + startup.width <= listening.x)
+                    && listening.x + listening.width <= unattended.x
+            })
         }
         function test_rejectedListening() {
             const control = findChild(main, "listenSwitch")

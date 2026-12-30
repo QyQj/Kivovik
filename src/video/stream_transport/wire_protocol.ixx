@@ -218,6 +218,7 @@ public:
     std::uint16_t mtu() const;
     UdpReceiverStats stats() const;
     std::optional<TransportFrame> takeFrame();
+    void noteVideoTail(std::uint32_t frameId);
     void requestRecovery(std::uint32_t lostFrameId);
     void updateRtt(std::chrono::microseconds rtt);
 

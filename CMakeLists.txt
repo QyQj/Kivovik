@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 4.5)
-project(Kivovik VERSION 0.6.3 LANGUAGES C CXX)
+project(Kivovik VERSION 0.6.4 LANGUAGES C CXX)
+set(KIVOVIK_PRERELEASE "-preview.2")
+set(KIVOVIK_VERSION "${PROJECT_VERSION}${KIVOVIK_PRERELEASE}")
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_GENERATOR MATCHES "^Ninja")
     message(FATAL_ERROR "Kivovik requires Windows, MSVC and Ninja.")
@@ -90,7 +92,7 @@ block()
 endblock()
 
 add_library(kivovik_core STATIC)
-target_compile_definitions(kivovik_core PRIVATE KIVOVIK_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(kivovik_core PRIVATE KIVOVIK_VERSION="${KIVOVIK_VERSION}")
 target_include_directories(kivovik_core SYSTEM PRIVATE
     "${nvcodec_SOURCE_DIR}/include"
     "${FFMPEG_ROOT}/include"
@@ -111,7 +113,7 @@ set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/Kivovik.rc" PROPERTY OBJECT_DEP
 qt_add_executable(Kivovik WIN32
     "${CMAKE_CURRENT_BINARY_DIR}/Kivovik.rc"
 )
-target_compile_definitions(Kivovik PRIVATE KIVOVIK_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(Kivovik PRIVATE KIVOVIK_VERSION="${KIVOVIK_VERSION}")
 if(Qt6_VERSION VERSION_GREATER_EQUAL 6.11.1)
     set_property(TARGET Kivovik PROPERTY QT_WINDOWS_APP_PROJECT_EXECUTION_LEVEL asInvoker)
 else()

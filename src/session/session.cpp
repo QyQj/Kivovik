@@ -50,7 +50,7 @@ session_detail::Context::Context(std::wstring profile, Playback::Submit submit, 
             throw std::runtime_error("远程访问只能由 Windows 服务启动。");
         panel = std::make_unique<HostPanel>(true);
         store.setFallbacksEnabled(false);
-        if (store.value("Enabled").toInt() != 1)
+        if (!sign_in::bootEnabled())
             throw std::runtime_error("开机访问已关闭。");
     }
     identity = loadIdentity(store, onService());
@@ -133,7 +133,8 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     congestionControl.reset();
     recoveryRequest.reset();
     ltrMarks = {};
-    confirmedFrameId = 0;
+    confirmedFrameId = unconfirmedVideoTail = 0;
+    videoDrainedAt = {};
     avgFrameWireBytes = 0;
     drsAtLowestTier = false;
     previousRxBytes = 0;
@@ -192,8 +193,8 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     hostInputGeneration = 0;
     requestedMode = MouseMode::automatic;
     lastCursorHandle = 0;
-    stableModeSamples = 0;
-    pendingMode = MouseMode::desktop;
+    detector.reset(Clock::now());
+    pointerLayout.reset();
     requestedVideo.reset();
     videoSampleStart = {};
     receivedVideoBytes = 0;
@@ -203,6 +204,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     peerDecoder444 = 0;
     peerNative444Codecs = 0;
     peerRegional444Codecs = 0;
+    peerRegionalRects = advertisedRegionalRects = 0;
     revertingChroma = false;
     peerLocalCursor = recheckDecoder = explicitVideoRequest = false;
     hostUsingUnconfirmedNative = false;
@@ -285,7 +287,7 @@ bool Session::setListening(bool enabled, std::uint16_t port, ListenScope scope)
     try {
         if (stopService) {
             impl->disableBootListener();
-        } else if (enabled && port == sessionPort && startupEnabled()) {
+        } else if (enabled && port == sessionPort && unattendedEnabled()) {
             impl->enableBootListener();
         } else if (enabled && !impl->listener.listen(address, port)) {
             impl->view.message = impl->listener.errorString().toStdWString();

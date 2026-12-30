@@ -9,9 +9,10 @@ namespace {
 void checkCursorTurn()
 {
     const auto target = [](int x, int dx, int width) {
-        const auto absolute = cursorTurnCoordinate(x, dx, width);
-        require(absolute && *absolute >= 0 && *absolute <= 65535, "Normalize a valid cursor target");
-        return static_cast<int>(std::int64_t{*absolute} * width / 65536);
+        const DesktopGeometry geometry{{0, 0, width, 1}, {0, 0, width, 1}};
+        const auto absolute = geometry.injection(geometry.turn({x, 0}, dx, 0).value());
+        require(absolute && absolute->x >= 0 && absolute->x <= 65535, "Normalize a valid cursor target");
+        return static_cast<int>(std::int64_t{absolute->x} * width / 65536);
     };
     for (const int width : {1366, 1920, 2560, 3840}) {
         for (int x = 0; x < width; ++x) {
@@ -20,7 +21,40 @@ void checkCursorTurn()
                         "Hit the requested physical pixel, including one-pixel steps and screen edges");
         }
     }
-    require(!cursorTurnCoordinate(0, 1, 0), "Reject missing display geometry");
+    require(!DesktopGeometry{}.turn({}, 1, 0), "Reject missing display geometry");
+    const DesktopGeometry primary{{0, 0, 1920, 1080}, {-1920, 0, 1920, 1080}};
+    require(primary.injection({0, 0})->x == 32776, "Offset the primary by the left display before normalizing");
+    require(target(8, 0, 40000) == 8, "Keep pixel 8 on a 40000-pixel virtual desktop");
+    require(!DesktopGeometry{{0, 0, 1, 1}, {-32768, 0, 32769, 1}}.injection({0, 0}),
+        "Reject an axis wider than the absolute input coordinate range");
+    const auto checkLayout = [](const DesktopGeometry& layout) {
+        const auto& s = layout.shared;
+        const auto& v = layout.desktop;
+        for (int i = 0; i < std::max(s.width(), s.height()); ++i) {
+            const PixelPoint p{static_cast<int>(s.left + i % s.width()), static_cast<int>(s.top + i % s.height())};
+            const auto n = layout.normalized(p);
+            require(n && layout.point(n->x, n->y) == p, "Invert shared pixel normalization on both axes");
+            const auto a = layout.injection(p);
+            require(a && v.left + a->x * v.width() / 65536 == p.x && v.top + a->y * v.height() / 65536 == p.y,
+                "Virtual desktop centers hit every pixel at negative and mixed origins");
+        }
+        require(!layout.normalized({s.right, s.bottom}) && !layout.point(-1, 0) && !layout.point(0, 65536),
+            "Keep off-screen coordinates and drag sentinel values out of SendInput");
+        require(layout.turn({s.left, s.top}, -1, -1) == PixelPoint{s.left, s.top}
+            && layout.turn({s.right, s.bottom}, 1, 1) == PixelPoint{s.right - 1, s.bottom - 1},
+            "Clamp curved turns to the shared screen");
+    };
+    checkLayout(primary);
+    checkLayout({{-1537, -1025, 0, 0}, {-1537, -1025, 2560, 1440}});
+    checkLayout({{0, 0, 3840, 2160}, {-1920, -1200, 3840, 2160}});
+    checkLayout({{-1, -1, 0, 0}, {-1, -1, 0, 0}});
+    for (const auto bounds : {PixelRect{-20000, -32767, 20000, 32768}, PixelRect{-32768, -32768, 32768, 32768}})
+        checkLayout({bounds, bounds});
+    if (const auto local = desktopGeometry()) {
+        checkLayout(*local);
+        std::cout << "Shared " << local->shared.width() << 'x' << local->shared.height()
+            << " on virtual desktop " << local->desktop.width() << 'x' << local->desktop.height() << '\n';
+    }
     int slow = 1280;
     for (int i = 0; i < 400; ++i) slow = target(slow, 1, 2560);
     require(slow == 1680 && target(1280, 400, 2560) == slow && target(1280, -400, 2560) == 880,
@@ -176,6 +210,7 @@ void checkGameMouseTurn()
 void checkGameMouseMotion()
 {
     checkCursorTurn();
+    checkAutomaticPointerMode();
     checkGameMouseTurn();
     checkRawMouseOrder();
     GameMouseMotion motion;

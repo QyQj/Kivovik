@@ -396,6 +396,14 @@ extern "C" void checkChromaGpu(kivovik::VideoCodec codec)
     std::cout << "Legacy and regional 4:4:4 composition, resize and resync passed.\n";
     requireGpu(maximumError <= 6, std::format("Compare all paired 4:4:4 test pixels with the RGB source (maximum error {})", maximumError));
 
+    // Composition and software references above also apply to decode-only adapters.
+    std::string capabilityError;
+    const auto caps = DesktopVideo{}.capabilities(capabilityError);
+    if (!caps.canUseWgc && !caps.canUseDxgi) throw std::runtime_error(capabilityError);
+    if (!(caps.paired444Codecs & codecBit(codec))) {
+        std::cout << "No paired encoder on the display adapter for this codec.\n";
+        return;
+    }
     VideoSettings settings;
     settings.preference = EncoderPreference::hardware;
     settings.chroma444 = true;

@@ -36,6 +36,15 @@ DesktopExchange::DesktopExchange(std::wstring_view name, bool create, bool tray)
     // The paging file provides zeroed storage. Default initialization leaves
     // the large video slots untouched until the first encoded frame arrives.
     if (create) ::new (region_.data()) DesktopData;
+    // Keep the original region size for mixed versions. A tray worker has no
+    // input channel. Older streams leave pointerFormat zero.
+    if (!tray && (create || state().pointerFormat == 1)) {
+        pointers_.emplace(workerSection(name, L"Desktop.Pointer.1"), sizeof(PointerPublication), create);
+        if (create) {
+            ::new (pointers_->data()) PointerPublication;
+            state().pointerFormat = 1;
+        }
+    }
 }
 
 DesktopExchange::~DesktopExchange() = default;

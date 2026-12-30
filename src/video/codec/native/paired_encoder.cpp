@@ -15,7 +15,9 @@ namespace kivovik {
 class PairedEncoder final : public VideoEncoderBackend {
 public:
     PairedEncoder(std::unique_ptr<VideoEncoderBackend> backend, const EncoderConfig& config)
-        : encoder_(std::move(backend)), regional_(config.regionalChroma), packer_(*static_cast<ID3D11Device*>(config.nativeD3d11Device))
+        : encoder_(std::move(backend)), regional_(config.regionalChroma),
+          weightSize_(config.regionalWeights ? encoder_->caps().roiBlockSize : 0),
+          packer_(*static_cast<ID3D11Device*>(config.nativeD3d11Device))
     {
         auto* device = static_cast<ID3D11Device*>(config.nativeD3d11Device);
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -38,8 +40,10 @@ public:
     EncoderBackendCaps caps() const noexcept override
     {
         return {.inputMemory = EncoderInputMemory::GpuD3d11Rgb,
+            .roiBlockSize = weightSize_,
             .supportsLiveBitrate = encoder_->caps().supportsLiveBitrate,
-            .reportsFrameQp = encoder_->caps().reportsFrameQp};
+            .reportsFrameQp = encoder_->caps().reportsFrameQp,
+            .maxRoiRectangles = encoder_->caps().maxRoiRectangles};
     }
 
     std::optional<EncodeFrameResult> encode(const EncodeFrameInput& input, const EncodeFrameParams& params,
@@ -73,6 +77,7 @@ public:
         std::size_t mainSize = 0, auxSize = 0;
         if (sendMain) {
             auto request = params;
+            if (!regional) request.roiBlocks = {};
             if (regional && encoder_->caps().maxLtrFrames >= 2) {
                 if (afterAux_ && mainSlot_ >= 0) {
                     request.refMode = ReferenceMode::RecoverFromLtr;
@@ -102,6 +107,7 @@ public:
             auto request = params;
             request.refMode = ReferenceMode::NormalP;
             if (regional_) request.minQp = 0;
+            request.roiBlocks = regional ? params.auxRoiBlocks : std::span<const RoiBlockClass>{};
             const auto aux = picture(1, request);
             if (!aux) return {};
             auxSize = aux->payloadBytes;
@@ -122,6 +128,7 @@ public:
                     result.maxQp = std::max(result.maxQp, aux->maxQp);
                 }
             }
+            result.auxRoiAttached = aux->roiAttached;
             if (aux->isKeyFrame) mainSlot_ = -1;
         }
         // Paired LTRs are local prediction hints, never transport recovery points.
@@ -136,6 +143,7 @@ public:
             else std::memset(maps.data(), 0, half);
             std::memcpy(maps.data() + half, params.auxTiles.data(), half);
         }
+        result.auxiliaryBytes = auxSize;
         result.payloadBytes = chromaSubframeHeaderBytes + (regional ? mapBytes : 0) + mainSize + auxSize;
         return result;
     }
@@ -143,6 +151,7 @@ public:
 private:
     std::unique_ptr<VideoEncoderBackend> encoder_;
     bool regional_;
+    std::uint16_t weightSize_;
     bool afterAux_ = false;
     int mainSlot_ = -1;
     Chroma444Packer packer_;

@@ -1,4 +1,5 @@
 export module kivovik.desktop_exchange;
+export import kivovik.pointer_publication;
 
 import std;
 import kivovik.host_ipc;
@@ -138,7 +139,7 @@ struct DesktopData {
     std::atomic_uint32_t inputId{}, appliedId{};
     DesktopTarget inputTarget{};
     InputEvent input{};
-    std::uint32_t reservedInput{}; // Keep the reply offsets used by older desktop workers.
+    std::uint32_t pointerFormat{}; // Previously reserved. All subsequent offsets stay unchanged.
     bool accepted{};
     std::atomic_uint32_t playbackError{};
     std::atomic_bool survey{}, cursorEnabled{}, systemArrow{};
@@ -158,6 +159,10 @@ public:
     DesktopExchange(std::wstring_view name, bool create, bool tray = false);
     ~DesktopExchange();
     DesktopData& state() const { return *static_cast<DesktopData*>(region_.data()); }
+    PointerPublication* pointers() const
+    {
+        return pointers_ ? static_cast<PointerPublication*>(pointers_->data()) : nullptr;
+    }
     void* event(Signal signal) const;
     void signal(Signal signal) const;
     bool wait(Signal signal, unsigned timeoutMs) const;
@@ -165,6 +170,7 @@ public:
     static std::shared_ptr<DesktopExchange> join(std::wstring_view name, bool user);
 private:
     SharedRegion region_;
+    std::optional<SharedRegion> pointers_;
     struct Events;
     std::unique_ptr<Events> events_;
 };

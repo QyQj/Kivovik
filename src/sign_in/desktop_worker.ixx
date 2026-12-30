@@ -41,7 +41,9 @@ void playInput(std::stop_token stop, DesktopExchange& exchange)
     auto& data = exchange.state();
     InputDesktop desktop(data);
     Playback playback;
+    if (auto* channel = exchange.pointers()) channel->reportsInput = true;
     auto previous = DesktopTarget::none;
+    std::uint32_t inputEpoch = 0;
     while (!stop.stop_requested() && !data.closing) {
         if (!exchange.wait(Signal::input, 40)) continue;
         const auto id = data.inputId.load();
@@ -56,30 +58,41 @@ void playInput(std::stop_token stop, DesktopExchange& exchange)
             ? target != DesktopTarget::user || data.target != DesktopTarget::user
             : !signInInputReady(target, data.inputTarget, data.target, data.visibleTarget));
         // Ignore stale packets without revoking the controller's input grant.
-        if (!switching && target != previous) {
+        const auto nextEpoch = exchange.pointers() ? exchange.pointers()->inputEpoch.load() : 0;
+        if (!switching && (target != previous || nextEpoch != inputEpoch)) {
             playback.releaseAll();
+            playback.bindDesktop(data.user ? desktopGeometry() : std::nullopt);
             previous = target;
+            inputEpoch = nextEpoch;
         }
         SetLastError(ERROR_SUCCESS);
-        data.accepted = switching || playback.apply(event, data.user ? turn : std::nullopt);
+        const bool applied = !switching && playback.apply(event, data.user ? turn : std::nullopt);
+        data.accepted = switching || applied;
         if (!data.accepted) {
             const auto error = GetLastError();
             if (!desktop.stillActive() || data.closing || !data.presented) data.accepted = true;
             else data.playbackError = error ? error : ERROR_GEN_FAILURE;
         }
-        data.injection = switching || !data.user ? MouseInjection{} : playback.lastInjection();
+        data.injection = !applied || !data.user ? MouseInjection{.skipped = true} : playback.lastInjection();
         data.appliedId = id;
         exchange.signal(Signal::applied);
     }
 }
 
-void samplePointer(DesktopData& data, std::uintptr_t& previous)
+void samplePointer(DesktopExchange& exchange, std::uintptr_t& previous)
 {
+    auto& data = exchange.state();
     if (data.survey) {
-        if (const auto pointer = observePointer()) {
-            data.pointerX = pointer->horizontalPosition;
-            data.pointerY = pointer->verticalPosition;
-            data.pointerVisible = pointer->visible;
+        auto* channel = exchange.pointers();
+        const auto pointer = observePointer(channel && channel->refreshDevices.exchange(false));
+        if (channel) channel->publish(pointer);
+        else if (pointer) {
+            const auto pos = pointer->layout.normalized(pointer->position);
+            if (pos) {
+                data.pointerX = pos->x;
+                data.pointerY = pos->y;
+            }
+            data.pointerVisible = pointer->visible || pointer->suppressed || !pos;
         }
     }
     if (!data.cursorEnabled) return;
@@ -112,7 +125,7 @@ void captureAudio(std::stop_token stop, DesktopExchange& exchange)
 void updateFeedback(DesktopExchange& exchange, std::uintptr_t& previous, std::optional<std::jthread>& audioThread)
 {
     auto& data = exchange.state();
-    samplePointer(data, previous);
+    samplePointer(exchange, previous);
     if (data.recording && !audioThread && !data.audioFailed)
         audioThread.emplace([&exchange](std::stop_token stop) { captureAudio(stop, exchange); });
     if (!data.recording || data.audioFailed) audioThread.reset();

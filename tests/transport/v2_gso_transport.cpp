@@ -599,6 +599,82 @@ void checkSingleShardLossAt40msRtt(const UdpTransportConfig& config)
     require(receiver.stats().lostFrames == 17 && relay.lossRequests.empty(),
         "Accept a complete IDR after 16 successors when the missing prediction cannot be repaired");
 }
+
+void checkMissingVideoTail(const UdpTransportConfig& config)
+{
+    LoopbackRelay relay(config);
+    relay.oneWayDelay = 20ms;
+    UdpReceiver receiver(config);
+    UdpGsoSender sender(config, {config.localAddress, relay.host.localPort()});
+    require(relay.host.setPeer({config.localAddress, sender.localPort()})
+        && relay.controller.setPeer({config.localAddress, receiver.localPort()})
+        && receiver.start({config.localAddress, relay.controller.localPort()}), "Connect the still desktop relay");
+    sender.setPacingRate(20'000'000);
+    sender.setFec(10, 0);
+    waitFor(relay, [&] { return sender.mtu() == maxProbeMtu && receiver.mtu() == maxProbeMtu; },
+        "Converge PMTU before losing the last picture");
+    const auto pace = [&](std::chrono::milliseconds delay) {
+        const auto until = TransportClock::now() + delay;
+        waitFor(relay, [&] { return TransportClock::now() >= until; }, "Advance the idle desktop clock");
+    };
+    expectFrame(relay, receiver, 1, enqueue(sender, 1, 125, true));
+
+    // A still desktop has no next frame to expose a missing final picture.
+    const auto beforeTail = receiver.stats();
+    relay.dropFrame = 2;
+    relay.dropShards = {0};
+    const auto still = enqueue(sender, 2, 220);
+    receiver.noteVideoTail(1);
+    pace(50ms);
+    receiver.noteVideoTail(19);
+    pace(50ms);
+    require(!receiver.takeFrame() && receiver.stats().nacks == beforeTail.nacks && relay.lossRequests.empty(),
+        "Ignore completed and out-of-window hints without inventing missing frames");
+    receiver.noteVideoTail(2);
+    expectFrame(relay, receiver, 2, still);
+    const auto afterTail = receiver.stats();
+    require(afterTail.nacks > beforeTail.nacks && afterTail.lostFrames == beforeTail.lostFrames,
+        "Retransmit an entirely absent still picture without a successor or an IDR");
+    receiver.noteVideoTail(2);
+    pace(80ms);
+    require(receiver.stats().nacks == afterTail.nacks && relay.lossRequests.empty(),
+        "A repeated hint after successful reassembly must keep the desktop quiet");
+
+    relay.dropFrame = 3;
+    relay.dropRetx = true;
+    enqueue(sender, 3, 230);
+    pace(90ms);
+    receiver.noteVideoTail(3);
+    waitFor(relay, [&] { return relay.lossRequests.size() >= 2; }, "Request recovery while the desktop stays still");
+    require(relay.lossRequests.front().lastCompletedFrame == 2 && relay.lossRequests.front().lostFrameId == 3
+        && receiver.stats().nacks == afterTail.nacks + 2, "Bound tail retries and preserve the last complete reference");
+    pace(40ms);
+    expectFrame(relay, receiver, 4, enqueue(sender, 4, 300, true));
+
+    relay.dropRetx = false;
+    relay.dropFrame = 5;
+    const auto first = enqueue(sender, 5, 240);
+    pace(40ms);
+    relay.dropFrame = 6;
+    const auto last = enqueue(sender, 6, 250);
+    pace(90ms);
+    receiver.noteVideoTail(6);
+    expectFrame(relay, receiver, 5, first);
+    expectFrame(relay, receiver, 6, last);
+    require(receiver.stats().lostFrames == 1, "Recover two missing pictures in order from one tail hint");
+
+    receiver.updateRtt(400ms);
+    const auto beforeHighRtt = receiver.stats();
+    const auto requests = relay.lossRequests.size();
+    relay.dropFrame = 7;
+    enqueue(sender, 7, 260);
+    pace(90ms);
+    receiver.noteVideoTail(7);
+    waitFor(relay, [&] { return relay.lossRequests.size() > requests; }, "Recover a missing tail at high RTT");
+    require(receiver.stats().nacks == beforeHighRtt.nacks && relay.lossRequests.back().lastCompletedFrame == 6
+        && relay.lossRequests.back().lostFrameId == 7, "Skip NACKs for a high-latency idle tail");
+    std::cout << "v2 idle tail: retransmit, burst, stale hints and high RTT recovery passed.\n";
+}
 }
 
 extern "C" void checkV2GsoTransport()
@@ -753,6 +829,7 @@ extern "C" void checkV2GsoTransport()
     checkSlowPrediction(config);
     checkBacklogRecovery(config);
     checkSingleShardLossAt40msRtt(config);
+    checkMissingVideoTail(config);
 
     LoopbackRelay ccRelay(config);
     std::atomic<unsigned> burstGroups{};

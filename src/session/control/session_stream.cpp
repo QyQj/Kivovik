@@ -93,6 +93,9 @@ std::uint32_t Session::desktopGeneration() const { return impl->sourceRevision; 
 void session_detail::Context::resetSource()
 {
     hostInputCaptured = false;
+    detector.reset(Clock::now());
+    pointerLayout.reset();
+    clearFileDrag();
     releaseHeldInput();
     if (keepDesktopInput) {
         sourcePending = true;

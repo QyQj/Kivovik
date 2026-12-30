@@ -281,6 +281,9 @@ struct PipelineFrameTiming {
     unsigned accumulatedFrames = 0;
     unsigned replaced = 0;
     bool reused = false;
+    // Use the old alignment gap before submitLock. Desktop workers share this structure.
+    std::uint8_t refinementWeights = 0;
+    std::uint32_t refinedBlocks = 0;
     Time::duration submitLock{}, submit{}, fenceWait{}, readLock{}, dirtyRead{}, roiBuild{};
     bool compared = false, bypassed = false, probe = false, roiBuilt = false;
     unsigned dirtyMapBusy = 0;
@@ -524,6 +527,8 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+enum class RefinementMode : std::uint8_t { off, predictive, weighted, twoPass, automatic };
+
 struct CapturePipelineOptions {
     EncoderConfig encoder;
     // Empty selects the injectable offscreen source.
@@ -539,6 +544,7 @@ struct CapturePipelineOptions {
     bool allowEncodeSkipping = true;
     bool externallyScheduled = false;
     bool enableAutoDrs = false;
+    RefinementMode refinement = RefinementMode::off;
     // Called by the encoder thread after publishing a frame.
     std::function<void()> outputReady;
     std::function<void(DxgiObservation)> observeDxgi;
@@ -586,7 +592,6 @@ public:
     void setFrameRate(int frameRate);
     void setAllowEncodeSkipping(bool allow);
     bool restoreLocalCursor();
-    void setRefinementPending(bool pending);
     void setPendingMs(double pendingMs);
     void setEncoderRate(std::uint32_t targetBitrateBps, std::uint8_t minQp);
     void requestReference(ReferenceMode mode, std::uint8_t ltrSlot = 0);

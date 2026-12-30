@@ -9,6 +9,8 @@ import std;
 import kivovik.video;
 import :capture_gpu;
 import :chroma_updates;
+import :region_quality;
+import :refinement_policy;
 import :surface_pool;
 import :preprocess_readback;
 import :frame_slab_pool;
@@ -20,6 +22,7 @@ import :drs_controller;
 
 namespace kivovik {
 class EncodeStage {
+    enum class Work { source, reuse, refine };
 public:
     using Clock = RoiRefiner::Clock;
 
@@ -57,6 +60,10 @@ public:
         if (options.offscreenAdapterLuid && *options.offscreenAdapterLuid != std::bit_cast<std::uint64_t>(description.AdapterLuid))
             throw std::runtime_error("D3D11 encoder device does not match the selected adapter");
         config_.adapterVendorId = description.VendorId;
+        if (options.enableDirtyTracking && (!config_.pairedChroma || config_.regionalChroma)) {
+            qualityMode_ = options.refinement;
+            config_.regionalWeights = requestRegionalWeights(config_, qualityMode_);
+        }
         config_.nativeD3d11Device = &gpu.device();
     }
 
@@ -68,6 +75,10 @@ public:
         }
         if (allow) slotAvailable_.notify_one();
     }
+
+    // A retained surface is already obsolete while its replacement is being
+    // uploaded. Offscreen producers can have one pending and one in preparation.
+    void sourceQueued() { ++preparingSources_; }
 
     // Epoch selection, submission, and publication are one transaction.
     template<class Prepare>
@@ -85,6 +96,7 @@ public:
                 frame.timing.replaced = latest_->timing.replaced + 1;
                 ++overwritten_;
             }
+            if (frame.fromSource) --preparingSources_;
             latest_ = std::move(frame);
             ++preprocessed_;
         }
@@ -92,6 +104,15 @@ public:
     }
 
     void idleTick() { ++staticTicks_; }
+    void invalidateSource()
+    {
+        {
+            std::scoped_lock lock(mailbox_);
+            lostSource_ = true;
+            latest_.reset();
+        }
+        notify();
+    }
 
     std::pair<DisplayResolution, bool> drsTarget(DisplayResolution source, Clock::time_point at)
     {
@@ -161,7 +182,9 @@ public:
             const auto oldPendingMs = pendingMs_.exchange(rate.pendingMs);
             const auto threshold = 1'200.0 / activeFrameRate_.load();
             wake = !ticketInFlight_ && (!ticket_ || (oldPendingMs > threshold && rate.pendingMs <= threshold));
-            if (!ticket_) requestedAt_ = Clock::now();
+            ticketUpdated_ = Clock::now();
+            wake |= !ticketInFlight_ && ticketUpdated_ >= quality_.idleDeadline();
+            if (!ticket_) requestedAt_ = ticketUpdated_;
             ticket_ = rate;
             ticket_->outputReady = {};
         }
@@ -178,7 +201,7 @@ public:
     {
         std::scoped_lock lock(drsMutex_);
         return {preprocessed_.load(), overwritten_.load(), staticTicks_.load(), frames_.size(), pendingMs_.load(),
-            roiBypassed(), RoiRefiner::pending(), roiProbes_.load(), drs_.tier(),
+            roiBypassed(), quality_.pending(), roiProbes_.load(), drs_.tier(),
             enableAutoDrs_ && drs_.sourceSize() != DisplayResolution{} && drs_.atLowestTier()};
     }
 
@@ -233,17 +256,32 @@ public:
         winrt::check_bool(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
         while (!stopped_.load()) {
             DWORD timeout = INFINITE;
+            if (lostSource_.exchange(false)) {
+                lastEncoded_.reset();
+                lastChangedSourceTime_.reset();
+                quality_.reset();
+                chroma_.reset();
+            }
             if (frames_.size() < EncodedFrameQueue::capacity && slabs_.available()
                 && (!externallyScheduled_ || (frames_.size() == 0 && canTakeTicket()))
                 && pendingMs_.load() <= 1'200.0 / activeFrameRate_.load()) {
                 if (auto latest = pick()) {
-                    encode(*latest, false);
+                    encode(*latest, Work::source);
                     continue;
                 }
-                const auto delay = chroma_.delay(Clock::now());
+                const auto now = Clock::now();
+                auto delay = chroma_.delay(now);
                 if (lastEncoded_ && (referencePending() || frameRateChangePending() || delay.count() <= 0)) {
-                    encode(*lastEncoded_, true);
+                    encode(*lastEncoded_, Work::reuse);
                     continue;
+                }
+                if (lastEncoded_ && quality_.pending() && !preparingSources_) {
+                    if (now >= quality_.idleDeadline() && hasCurrentBudget()) {
+                        encode(*lastEncoded_, Work::refine);
+                        continue;
+                    }
+                    if (!externallyScheduled_)
+                        delay = std::min(delay, std::chrono::ceil<std::chrono::milliseconds>(quality_.idleDeadline() - now));
                 }
                 if (delay != std::chrono::milliseconds::max()) timeout = static_cast<DWORD>(delay.count());
             }
@@ -255,11 +293,19 @@ private:
     std::optional<PreparedFrame> pick()
     {
         std::scoped_lock lock(mailbox_);
-        if (!latest_) return {};
+        if (lostSource_ || !latest_) return {};
         ++pickEpoch_;
         if (latest_->roiProbe) nextProbe_.store(Clock::time_point::max());
         if (!allowEncodeSkipping_) slotAvailable_.notify_one();
         return std::exchange(latest_, std::nullopt);
+    }
+
+    bool hasCurrentBudget()
+    {
+        if (preparingSources_) return false;
+        if (!externallyScheduled_) return true;
+        std::scoped_lock lock(parameters_);
+        return ticket_ && ticketUpdated_ >= quality_.idleDeadline();
     }
 
     bool canTakeTicket()
@@ -304,8 +350,11 @@ private:
         return 38;
     }
 
-    void encode(const PreparedFrame& frame, bool reuseSurface)
+    void encode(const PreparedFrame& frame, Work work)
     {
+        if (lostSource_) return;
+        const bool reuseSurface = work != Work::source;
+        const bool isolated = work == Work::refine;
         auto timing = frame.timing;
         timing.picked = Clock::now();
         timing.reused = reuseSurface;
@@ -361,6 +410,9 @@ private:
             if (!dirtyCount && frame.dirtyMeasured && !newEncoder && !awaitingInput_ && !referencePending()
                 && !chroma_.due(Clock::now())) {
                 observeDrsFrame(frame, dirtyCount, blockCount, 0, {});
+                const auto now = Clock::now();
+                if (lastEncoded_ && now >= quality_.idleDeadline() && hasCurrentBudget())
+                    encode(*lastEncoded_, Work::refine);
                 return;
             }
         }
@@ -368,8 +420,33 @@ private:
         EncodeFrameParams params;
         std::optional<VideoCaptureRate> ticket;
         std::optional<VideoRecovery> recovery;
+        bool selected = false;
+        if (isolated) {
+            std::optional<VideoCaptureRate> rate;
+            {
+                std::scoped_lock lock(parameters_);
+                rate = ticket_;
+            }
+            if (!quality_.select(Clock::now(), {}, chroma_.pending(), rate ? &*rate : nullptr,
+                    rate && rate->bitrate ? rate->bitrate : config_.bitrateBps)) return;
+            // The newest desktop has priority even if it arrived while choosing tiles.
+            std::scoped_lock lock(mailbox_);
+            if (latest_ || preparingSources_ || lostSource_) {
+                quality_.defer(Clock::now());
+                return;
+            }
+            selected = true;
+        }
         {
             std::scoped_lock lock(parameters_);
+            if (isolated && (recovery_ || params_.refMode != ReferenceMode::NormalP || frameRateChangePending()
+                || pendingMs_.load() > 1'200.0 / activeFrameRate_.load()
+                || (ticket_ && ticket_->bitrate && lastTarget_ > ticket_->bitrate + 1'000u)
+                || (ticket_ && (ticket_->budget.state == congestion::State::Drain
+                    || ticket_->budget.signal != congestion::CongestionSignal::None)))) {
+                quality_.defer(Clock::now());
+                return;
+            }
             params = params_;
             params_.refMode = ReferenceMode::NormalP;
             recovery = std::exchange(recovery_, {});
@@ -383,13 +460,24 @@ private:
         if (recovery || params.refMode != ReferenceMode::NormalP) {
             sourceGapMs = 0;
         }
+        if (isolated) {
+            // Keep the current encoder configuration. A new target can make
+            // oneVPL reset the reference chain or reopen a software encoder.
+            params.targetBitrateBps = 0;
+            params.minQp = 0;
+        }
         newEncoder |= encoder_.needsRateRestart(params.targetBitrateBps);
+        if (newEncoder || recovery || awaitingInput_ || frame.size != frame.sourceSize
+            || (!reuseSurface && (frame.fullFrameDirty || !frame.dirtyMeasured || timing.dirtyMapSkipped)))
+            quality_.reset();
         if (newEncoder) {
             if (params.targetBitrateBps) config_.bitrateBps = params.targetBitrateBps;
             params.refMode = ReferenceMode::ForceKeyFrame;
             config_.width = frame.size.width;
             config_.height = frame.size.height;
             encoder_.open(config_);
+            if (config_.regionalChroma)
+                quality_.configure((frame.size.width + 15) / 16, encoder_.caps());
             encoderSize_ = frame.size;
             encoderFrameRate_ = config_.frameRate;
             stillFrames_ = 0;
@@ -439,7 +527,7 @@ private:
             const double bpp = double(effectiveBitrate) / (double(frame.size.width) * frame.size.height * config_.frameRate);
             // ROI_DATA can override AMF's normal rate allocation on large or tightly budgeted changes.
             const bool hevc = config_.codec == VideoCodec::hevc;
-            if (enableRoi_ && !dirtyWords_.empty() && encoder_.caps().roiBlockSize == (hevc ? 64 : 16)
+            if (enableRoi_ && !config_.pairedChroma && !dirtyWords_.empty() && encoder_.caps().roiBlockSize == (hevc ? 64 : 16)
                 && dirtyRatio <= 0.25 && bpp >= 0.04 && !(postIdle && dirtyRatio > 0.10)) {
                 const auto buildStart = Clock::now();
                 params.roiBlocks = hevc ? roi_.selectHevc(dirtyWords_, (frame.size.width + 15) / 16)
@@ -455,17 +543,30 @@ private:
             }
         }
         if (config_.codec != VideoCodec::h264) params.minQp = 0;
+        bool includedMain = false, includedColor = false;
         if (config_.regionalChroma) {
             if (!reuseSurface && dirtyWords_.empty()) params.refMode = ReferenceMode::ForceKeyFrame;
-            chroma_.plan(params, reuseSurface ? std::span<const std::uint32_t>{} : std::span(dirtyWords_), Clock::now());
+            const auto now = Clock::now();
+            chroma_.plan(params, reuseSurface ? std::span<const std::uint32_t>{} : std::span(dirtyWords_), now);
+            if (params.refMode == ReferenceMode::NormalP) {
+                if (!isolated && quality_.pending())
+                    selected = quality_.select(now, params.mainTiles, chroma_.pending(),
+                        ticket ? &*ticket : nullptr, effectiveBitrate);
+                if (selected) {
+                    includedMain = std::ranges::any_of(params.mainTiles, [](auto w) { return w != 0; });
+                    includedColor = params.sendAux;
+                    quality_.combine(params, chroma_.pending());
+                }
+            }
         }
         const bool opening = newEncoder;
         timing.encodeStart = Clock::now();
-        const auto result = encoder_.encode(prepareInput, params,
+        auto result = encoder_.encode(prepareInput, params,
             {slab.get() + PipelineEncodedFrame::headerBytes, maxDesktopFrameBytes}, newEncoder);
         timing.encodeFinish = Clock::now();
         timing.vplReset = result.vplReset;
         if (result.needsInput) {
+            quality_.reset();
             awaitingInput_ = true;
             pendingStart_ |= newEncoder;
             std::scoped_lock lock(parameters_);
@@ -473,6 +574,28 @@ private:
             if (!ticket_) ticket_ = ticket;
             return;
         }
+        if (!isolated) lastTarget_ = std::max(effectiveBitrate, result.appliedBitrateBps);
+        const auto mode = chooseRefinement(config_, qualityMode_, encoder_.caps(), result);
+        if (mode != RefinementMode::off) {
+            if (result.isKeyFrame || lostSource_) quality_.reset();
+            else if (selected) {
+                quality_.delivered(timing.encodeFinish, result, quality_.cost(result, includedMain, includedColor),
+                    isolated ? timing.encodeStart : Clock::time_point{});
+                if (!config_.regionalChroma) result.refinedBlocks = static_cast<std::uint32_t>(blockCount);
+                timing.refinedBlocks = result.refinedBlocks;
+                timing.refinementWeights = (result.roiAttached ? 1 : 0) | (result.auxRoiAttached ? 2 : 0);
+            }
+            if (!selected) quality_.observe(result);
+            if (!lostSource_ && !reuseSurface && !recovery && !timing.dirtyMapSkipped && frame.size == frame.sourceSize
+                && (newEncoder || (!result.isKeyFrame && dirtyCount && !dirtyWords_.empty()))) {
+                // Single-view codecs only refine a still desktop. One logical
+                // unit invalidates the entire pending pass on the next edit.
+                if (config_.regionalChroma)
+                    quality_.changed(blockCount, newEncoder ? std::span<const std::uint32_t>{} : std::span(dirtyWords_),
+                        timing.encodeFinish, timing.acquired);
+                else quality_.changed(1, {}, timing.encodeFinish, timing.acquired, mode == RefinementMode::twoPass);
+            }
+        } else if (quality_.pending()) quality_.reset();
         if (config_.regionalChroma && (params.sendAux || result.isKeyFrame)) chroma_.reset();
         awaitingInput_ = false;
         newEncoder |= std::exchange(pendingStart_, false);
@@ -486,15 +609,21 @@ private:
             std::scoped_lock lock(gpu_);
             frame.surface->timing.read(gpu_.context(), timing.gpu);
         }
-        if (dirtyRatio >= 0.05) {
-            stillFrames_ = 0;
-            lastActiveDirtyAt_ = frame.capturedAt;
-        } else if (!newEncoder) ++stillFrames_;
-        if (!guardApplied && result.qpReported && result.avgQp <= 28) ++lowQpFrames_;
-        else if (guardApplied || (result.qpReported && result.avgQp > 28)) lowQpFrames_ = 0;
-        if (!reuseSurface && !timing.dirtyMapSkipped) observeDrsFrame(frame, dirtyCount, blockCount,
-            result.appliedBitrateBps ? result.appliedBitrateBps
-                : (params.targetBitrateBps ? params.targetBitrateBps : config_.bitrateBps), result);
+        if (!reuseSurface) {
+            if (dirtyRatio >= 0.05) {
+                stillFrames_ = 0;
+                lastActiveDirtyAt_ = frame.capturedAt;
+            } else if (!newEncoder) ++stillFrames_;
+            if (!guardApplied && result.qpReported && result.avgQp <= 28) ++lowQpFrames_;
+            else if (guardApplied || (result.qpReported && result.avgQp > 28)) lowQpFrames_ = 0;
+        }
+        if (!reuseSurface && !timing.dirtyMapSkipped) {
+            // A hardware minimum above the network target is not extra bandwidth.
+            // DRS must still be able to lower that minimum by reducing the image.
+            auto available = result.appliedBitrateBps ? result.appliedBitrateBps : effectiveBitrate;
+            if (result.isHardware) available = std::min(available, effectiveBitrate);
+            observeDrsFrame(frame, dirtyCount, blockCount, available, result);
+        }
         lastEncoded_ = frame;
         const bool recovered = !result.isKeyFrame && params.refMode == ReferenceMode::RecoverFromLtr;
         const auto token = encoder_.caps().maxLtrFrames >= 2 ? ltr_.record(result, recovered, params.ltrSlot) : 0;
@@ -544,10 +673,15 @@ private:
     std::mutex parameters_;
     EncodeFrameParams params_;
     std::optional<VideoRecovery> recovery_;
-    Clock::time_point requestedAt_{};
+    Clock::time_point requestedAt_{}, ticketUpdated_{};
     std::optional<VideoCaptureRate> ticket_;
     bool ticketInFlight_ = false;
     ChromaUpdates chroma_;
+    RefinementMode qualityMode_ = RefinementMode::off;
+    RegionQuality quality_;
+    unsigned lastTarget_ = 0;
+    std::atomic<unsigned> preparingSources_{};
+    std::atomic<bool> lostSource_{false};
     LtrTracker ltr_;
     const bool externallyScheduled_;
     const std::function<void()> outputReady_;

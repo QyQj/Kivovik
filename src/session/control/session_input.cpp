@@ -7,6 +7,7 @@ module;
 module kivovik.session;
 
 import :state;
+import kivovik.pointer_mode;
 import :mouse_packets;
 import kivovik.sign_in;
 import :identity;
@@ -88,10 +89,9 @@ void session_detail::Context::publishMode(MouseMode mode, const std::optional<Po
         hostInputMode = mode;
         generation = ++hostInputGeneration;
     }
-    auto position = pointer
-        ? (static_cast<std::uint32_t>(pointer->horizontalPosition) << 16)
-            | static_cast<std::uint32_t>(pointer->verticalPosition)
-        : 0u;
+    const auto normalized = pointer ? pointer->layout.normalized(pointer->position) : std::nullopt;
+    const auto position = normalized
+        ? (static_cast<std::uint32_t>(normalized->x) << 16) | static_cast<std::uint32_t>(normalized->y) : 0u;
     sendInputProtocol({InputKind::modeChanged, std::to_underlying(mode),
                        std::bit_cast<std::int32_t>(position), generation});
 }
@@ -108,6 +108,9 @@ void session_detail::Context::closeInput()
         ++inputEpoch;
     }
     hostInputCaptured = false;
+    detector.reset(Clock::now());
+    pointerLayout.reset();
+    if (desktopClient) desktopClient->stopPointer();
     input.close();
     mouseTimings.reset();
 }
@@ -171,11 +174,9 @@ void session_detail::Context::receiveOnHost(InputEvent event)
             return;
         }
         view.inputMessage.clear();
-        stableModeSamples = 0;
-        const auto pointer = view.signInDesktop ? std::nullopt : desktopPointer();
         remoteCaptured = true;
         lastCursorHandle = std::numeric_limits<std::uintptr_t>::max();
-        publishMode(view.signInDesktop ? MouseMode::desktop : mouseModeForPointer(requestedMode, pointer, MouseMode::desktop), pointer);
+        beginPointerMode();
         hostInputCaptured = !sourcePending;
         sendInputProtocol({InputKind::acquired, event.x});
         return;
@@ -188,7 +189,7 @@ void session_detail::Context::receiveOnHost(InputEvent event)
             || event.x > std::to_underlying(MouseMode::game))
             return;
         requestedMode = static_cast<MouseMode>(event.x);
-        stableModeSamples = 0;
+        detector.reset(Clock::now());
         if (!view.signInDesktop && remoteCaptured && requestedMode != MouseMode::automatic && requestedMode != view.mode)
             publishMode(requestedMode, desktopPointer());
         return;
@@ -242,28 +243,54 @@ void session_detail::Context::sampleInputActivity(Clock::time_point now)
     view.mouseActive = !sentButtonsDown.empty() || now - lastMouseInput < hold;
 }
 
-std::optional<PointerState> session_detail::Context::desktopPointer() const
+std::optional<PointerState> session_detail::Context::desktopPointer(bool refreshDevices) const
 {
-    return desktopClient ? desktopClient->pointer() : observePointer();
+    return desktopClient ? desktopClient->pointer(refreshDevices) : observePointer(refreshDevices);
+}
+
+void session_detail::Context::beginPointerMode()
+{
+    detector.reset(Clock::now());
+    const auto pointer = view.signInDesktop ? std::nullopt : desktopPointer(true);
+    pointerLayout = pointer ? std::optional(pointer->layout) : std::nullopt;
+    if (!desktopClient) {
+        if (!pointerLayout && !view.signInDesktop) pointerLayout = desktopGeometry();
+        const std::lock_guard lock(playbackMutex);
+        playback.bindDesktop(pointerLayout);
+    }
+    const auto initial = PointerModeDetector::initial(requestedMode, view.signInDesktop);
+    if (requestedMode == MouseMode::automatic && pointer && pointer->visible)
+        detector.sample(initial, pointer, {}, Clock::now());
+    publishMode(initial, pointer);
 }
 
 void session_detail::Context::samplePointer(Clock::time_point now)
 {
-    if (!incoming || view.signInDesktop || !remoteCaptured || requestedMode != MouseMode::automatic
-        || now - lastPointerSample < std::chrono::milliseconds(16))
-        return;
+    if (!incoming || view.signInDesktop || !remoteCaptured || sourcePending) return;
+    const auto elapsed = now - lastPointerSample;
+    if (elapsed < std::chrono::milliseconds(16)) {
+        if (elapsed < std::chrono::milliseconds(8) || requestedMode != MouseMode::automatic
+            || view.mode != MouseMode::desktop
+            || !detector.pollAfterPress(playback.activity(), lastPointerSample, now, bool(desktopClient))) return;
+    }
     lastPointerSample = now;
     const auto pointer = desktopPointer();
-    const auto mode = mouseModeForPointer(requestedMode, pointer, view.mode);
-    if (mode != pendingMode || mode == view.mode) {
-        pendingMode = mode;
-        stableModeSamples = 0;
+    if (pointer) {
+        if (pointerLayout && pointer->layout != *pointerLayout) {
+            ++sourceRevision;
+            resetSource();
+            return;
+        }
+        if (!pointerLayout && !desktopClient) {
+            const std::lock_guard lock(playbackMutex);
+            playback.bindDesktop(pointer->layout);
+        }
+        pointerLayout = pointer->layout;
     }
-    const int requiredSamples = mode == MouseMode::game ? 2 : 4;
-    if (mode != view.mode && ++stableModeSamples >= requiredSamples) {
-        stableModeSamples = 0;
-        publishMode(mode, pointer);
-    }
+    if (requestedMode != MouseMode::automatic) return;
+    const auto activity = playback.activity();
+    const auto mode = detector.sample(view.mode, pointer, activity, Clock::now());
+    if (mode != view.mode) publishMode(mode, pointer);
 }
 
 void session_detail::Context::sampleCursor(Clock::time_point now)
@@ -343,9 +370,7 @@ void session_detail::Context::resumeDesktopInput()
     if (!sourcePending) return;
     sourcePending = false;
     if (remoteCaptured) {
-        const auto pointer = view.signInDesktop ? std::nullopt : desktopPointer();
-        publishMode(view.signInDesktop ? MouseMode::desktop
-            : mouseModeForPointer(requestedMode, pointer, MouseMode::desktop), pointer);
+        beginPointerMode();
         const std::lock_guard lock(playbackMutex);
         firstInputGeneration = hostInputGeneration.load();
         input.discardDesktopInput(firstInputGeneration);

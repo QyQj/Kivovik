@@ -14,6 +14,7 @@ struct EncoderBackendCaps {
     std::uint8_t maxLtrFrames = 0;
     bool supportsLiveBitrate = false;
     bool reportsFrameQp = false;
+    std::uint16_t maxRoiRectangles = 0;
 };
 
 enum class RoiBlockClass : std::uint8_t { MotionCompress = 0, StaticNeutral = 1, StaticRefine = 2 };
@@ -30,6 +31,8 @@ struct EncodeFrameParams {
     // Borrowed from the encode thread for one synchronous submission.
     std::span<const std::uint32_t> mainTiles, auxTiles;
     bool sendAux = true;
+    // Precomputed separately from the main picture and the two desktop masks.
+    std::span<const RoiBlockClass> auxRoiBlocks;
 };
 
 struct VplResetTiming {
@@ -57,6 +60,9 @@ struct EncodeFrameResult {
     // Input was consumed but no complete access unit is ready yet.
     bool needsInput = false;
     bool usedMainReference = false;
+    bool auxRoiAttached = false;
+    std::uint32_t refinedBlocks = 0;
+    std::size_t auxiliaryBytes = 0;
     std::optional<VplResetTiming> vplReset;
 };
 
@@ -75,6 +81,7 @@ struct EncoderConfig {
     bool native444 = false;
 
     bool regionalChroma = false;
+    bool regionalWeights = false;
 
     // A complete legacy pair consumes two pictures on every desktop tick.
     constexpr int pictureRate() const { return pairedChroma && !regionalChroma ? 2 * frameRate : frameRate; }

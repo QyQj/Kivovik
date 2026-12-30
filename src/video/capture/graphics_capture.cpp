@@ -17,6 +17,7 @@ module kivovik.video:graphics_capture;
 import kivovik.video;
 import :d3d11_encoder;
 import :desktop_cursor;
+import kivovik.desktop_geometry;
 import :dirty_roi;
 import :capture_apartment;
 import std;
@@ -394,7 +395,9 @@ private:
             const auto surface = desktopTexture.as<IDXGISurface1>();
             HDC dc;
             winrt::check_hresult(surface->GetDC(FALSE, &dc));
-            drawDesktopCursor(dc, source.Width, source.Height, {source.Width, source.Height});
+            if (const auto layout = desktopGeometry(); layout && layout->shared.width() == source.Width
+                && layout->shared.height() == source.Height)
+                drawDesktopCursor(dc, layout->shared, {source.Width, source.Height});
             winrt::check_hresult(surface->ReleaseDC(nullptr));
         }
         const bool converted = convertFrame(*desktopTexture.get(), hardwareInput);

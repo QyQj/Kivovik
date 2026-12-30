@@ -176,11 +176,6 @@ void copyRuntime(const QDir& source, const QDir& target, bool root)
 }
 }
 
-std::wstring installedDirectory()
-{
-    return QDir::toNativeSeparators(programDirectory().absolutePath()).toStdWString();
-}
-
 bool installedRuntime()
 {
     return QDir(QCoreApplication::applicationDirPath()) == programDirectory();

@@ -4,6 +4,7 @@ module;
 module kivovik.session;
 
 import :state;
+import :regional_rectangles;
 import :stream_log;
 import kivovik.transport;
 import kivovik.stream_transport;
@@ -75,7 +76,7 @@ std::optional<EncodedVideoFrame> session_detail::Context::receiveFrame(stream::T
     frame.chroma444 = chroma444;
     frame.native444 = native;
     frame.ltrRecovery = record.isLtrRecovery();
-    if (paired && !frame.chromaSubframes()) {
+    if (paired && (!regionalRects.expand(frame, advertisedRegionalRects) || !frame.chromaSubframes())) {
         waitingForKey = requireIdr = true;
         videoReceiver->requestRecovery(record.frameId);
         return {};
@@ -120,6 +121,7 @@ bool Session::needsDesktopFrame() const
 void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
 {
     if (!impl->desktopStreamActive()) return;
+    impl->unconfirmedVideoTail = 0;
     if (frame.appliedBudget) impl->congestionControl->onFrameEncoded(*frame.appliedBudget);
     if (frame.rejectedBytes || frame.bytes.size() > maxDesktopFrameBytes) {
         impl->videoSender->discardForRecovery();
@@ -170,8 +172,12 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
         .prepTimeUs = reportIntervals ? sourceGapTag | (std::min(0x7fff, effectiveSourceGap) << 16) | prepUs : prepUs,
         .captureToEnqueueUsSat = reportIntervals ? static_cast<std::uint64_t>(sendGap)
             : static_cast<std::uint64_t>(std::max(std::int64_t{0}, captureToEnqueue))},
-        frame.bytes};
-    const auto wireBytes = impl->videoSender->frameWireBytes(frame.bytes.size());
+        {}};
+    const auto packing = Clock::now();
+    impl->regionalRects.pack(frame, impl->peerRegionalRects, packet.bytes);
+    const auto packedBytes = packet.bytes.size();
+    const auto packUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - packing).count();
+    const auto wireBytes = impl->videoSender->frameWireBytes(packedBytes);
     const auto average = impl->avgFrameWireBytes;
     if (available) packet.burst = impl->congestionControl->burstBudget(frame.keyFrame, wireBytes, average ? average : wireBytes);
     if (available && !frame.keyFrame && frame.amfH264 && frame.amfH264->maxAuBytes) {
@@ -187,6 +193,10 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
     // Every produced access unit advances the codec reference sequence, even if UDP rejects it.
     if (available) impl->frameNumber = number;
     if (!impl->videoSender->enqueue(std::move(packet))) return;
+    if (available && !frame.keyFrame && !frame.ltrRecovery) {
+        impl->unconfirmedVideoTail = static_cast<std::uint32_t>(number);
+        impl->videoDrainedAt = {};
+    }
     if (available && frame.keyFrame) impl->resumeDesktopInput();
     impl->drsAtLowestTier = available && frame.drsAtLowestTier;
     if (available && impl->peerAudioClock && impl->view.audioActive)
@@ -225,9 +235,13 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
         if (impl->udpTimings) impl->udpTimings->add("roi", number, roi.dirtyBlocks, roi.outputRects, roi.addedBlocks, roi.regionUs);
     }
     if (auto& log = impl->udpTimings) {
-        log->add("enqueue", number, log->us(now), log->us(Clock::now()), frame.bytes.size(), frame.keyFrame);
+        log->add("enqueue", number, log->us(now), log->us(Clock::now()), packedBytes, frame.keyFrame);
         if (views) log->add("chroma", number, (*views)[0].size(), (*views)[1].size(),
             frame.chromaTileMaps().size(), frame.usedMainReference);
+        if (views && !frame.chromaTileMaps().empty())
+            log->add("regions", number, frame.chromaTileMaps().size(),
+                frame.chromaTileMaps().size() - (frame.bytes.size() - packedBytes), wireBytes, packUs,
+                impl->regionalRects.scratchBytes());
         if (const auto& t = frame.pipelineTiming) {
             log->add("pipeline", number, t->sourceUs, t->accumulatedFrames, t->replaced, t->reused,
                 log->us(t->acquired), log->us(t->prepared), t->requested == Clock::time_point{} ? -1 : log->us(t->requested),
@@ -235,6 +249,9 @@ void Session::sendDesktopFrame(const EncodedVideoFrame& frame)
             const auto us = [](Clock::duration elapsed) {
                 return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
             };
+            if (t->refinedBlocks)
+                log->add("refinement", number, t->refinedBlocks, t->refinementWeights, t->reused,
+                    packedBytes, wireBytes, frame.encodeTimeUs);
             if (t->labTargetBps)
                 log->add("lab_rate", number, t->labFixedBitrate, t->labTargetBps, t->labAppliedBps, t->labGpuPattern);
             if (const auto& r = t->vplReset)

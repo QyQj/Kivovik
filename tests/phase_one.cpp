@@ -29,6 +29,8 @@ extern "C" void checkAmfRoi();
 extern "C" void checkHevcRoi();
 extern "C" void checkDesktopChangesGpu();
 extern "C" void checkV2GpuPreprocess();
+extern "C++" void checkRegionQuality();
+extern "C++" void checkRegionalRectangles();
 extern "C" void checkV2GsoTransport();
 
 namespace {
@@ -213,6 +215,23 @@ void checkDecoderResetDuringLtr()
         std::cout << "v2 source wait: sourceGap=" << sourceGap << " ms, sendQueueWait=" << queueWait
             << " ms, wireGap=" << timing.sourceGapMs << " ms, event=" << (sourceGap < 90 ? "normal" : presentation.gapEvent()) << '\n';
     }
+    controller.setVideoPaused(true);
+    waitFor(controller, host, [&] { return !host.needsDesktopFrame(); }, "Stop capture on minimize");
+    controller.setVideoPaused(false);
+    waitFor(controller, host, [&] { return host.needsDesktopFrame() && hardRequest(); },
+        "Restoring a presentation requires an independent image");
+    // An LTR in flight may refer to pictures dropped while the view was paused.
+    host.sendDesktopFrame(*inFlight);
+    require(hardRequest(), "A pre-pause LTR cannot satisfy the resume request");
+    const auto resumedUntil = std::chrono::steady_clock::now() + 100ms;
+    waitFor(controller, host, [&] {
+        require(!controller.takeDesktopFrame(), "Do not return an in-flight LTR after restoring the window");
+        return std::chrono::steady_clock::now() >= resumedUntil;
+    }, "Wait for the in-flight LTR after resume");
+    host.sendDesktopFrame(*idr);
+    waitFor(controller, host, take, "Deliver the independent picture after restore");
+    require(received->keyFrame && received->bytes == idr->bytes && decoder.decode(*received) && !hardRequest(),
+        "Resume presentation only on a decodable IDR");
     std::cout << "v2 decoder reset: hard request survives in-flight LTR and true IDR resumes video.\n";
 }
 
@@ -337,6 +356,8 @@ int main(int argc, char** argv)
     }
     if (argc == 2 && std::string_view(argv[1]) == "--v2-gpu-preprocess") {
         try {
+            checkRegionQuality();
+            checkRegionalRectangles();
             checkV2GpuPreprocess();
             checkV2CapturePipeline();
             return 0;
@@ -470,6 +491,7 @@ int main(int argc, char** argv)
             } else checkNv12ChromaGpu();
             const bool verified = checkHardwareDesktop(chroma444, codec, app.arguments().contains("--dxgi"),
                                                         app.arguments().contains("--capture-motion"));
+            if (chroma444) checkRefinementSamples(codec);
             std::cout << (verified ? "Hardware desktop capture, decode and keyframe checks passed.\n"
                                   : "The selected hardware codec is not available at both endpoints.\n");
             return 0;

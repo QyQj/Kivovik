@@ -1,9 +1,9 @@
 target_sources(kivovik_core
-    PUBLIC FILE_SET CXX_MODULES FILES sign_in.ixx startup.ixx session_display.ixx worker_display.ixx host_ipc.ixx desktop_exchange.ixx user_exchange.ixx worker_video.ixx
+    PUBLIC FILE_SET CXX_MODULES FILES sign_in.ixx startup.ixx session_display.ixx worker_display.ixx host_ipc.ixx pointer_publication.ixx desktop_exchange.ixx user_exchange.ixx worker_video.ixx
     PRIVATE windows_session.cpp boot_session.cpp desktop_client.cpp session_display.cpp host_ipc.cpp
-            desktop_exchange.cpp user_exchange.cpp startup_files.cpp startup_services.cpp startup_task.cpp
+            desktop_exchange.cpp user_exchange.cpp startup_files.cpp startup_services.cpp tray_startup.cpp
 )
-target_link_libraries(kivovik_core PRIVATE wtsapi32 taskschd userenv)
+target_link_libraries(kivovik_core PRIVATE wtsapi32)
 
 function(kivovik_host_process target source)
     add_executable(${target} WIN32 ${source})

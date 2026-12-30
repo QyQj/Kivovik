@@ -19,8 +19,8 @@ import std;
 
 namespace kivovik {
 namespace {
-constexpr std::array<std::string_view, 9> operations{
-    "logon", "logon-host", "stop-logon", "enable", "disable", "start", "grant", "revoke", "forget"
+constexpr std::array<std::string_view, 6> operations{
+    "enable", "disable", "start", "grant", "revoke", "forget"
 };
 
 void flush(QSettings& boot)
@@ -55,8 +55,7 @@ void stopListener(bool local)
 {
     QSettings boot(bootProfilePath(), QSettings::NativeFormat);
     boot.setFallbacksEnabled(false);
-    boot.setValue("LogonEnabled", 1);
-    boot.setValue("Enabled", 0);
+    boot.setValue("Unattended", 0);
     flush(boot);
     boot.remove("peers");
     boot.remove("identity");
@@ -81,7 +80,7 @@ void enableListener(bool local)
             if (validPeerId(id.toStdString())) updatePeer(boot, profile, id, HostChange::grant);
         }
         if (profile.status() != QSettings::NoError) throw std::runtime_error("无法读取设备配对记录。");
-        boot.setValue("Enabled", 1);
+        boot.setValue("Unattended", 1);
         flush(boot);
         startListener();
     } catch (...) {
@@ -90,13 +89,6 @@ void enableListener(bool local)
     }
 }
 
-void logon(bool enabled, bool local)
-{
-    startup::configureLogon(enabled, local);
-    QSettings boot(bootProfilePath(), QSettings::NativeFormat);
-    boot.setValue("LogonEnabled", int(enabled));
-    flush(boot);
-}
 }
 
 // Only the fixed operation, owner SID, network scope and optional device ID cross the UAC boundary.
@@ -136,22 +128,14 @@ void applyHostSettings(std::span<char*> args)
         || args.size() != (device ? 4u : 3u) || (device && !validPeerId(args[3])))
         throw std::runtime_error("开机设置参数无效。");
 
-    if (change == HostChange::logon || change == HostChange::logonAndHost) {
-        logon(true, local);
-        if (change == HostChange::logonAndHost) {
-            try { enableListener(local); }
-            catch (...) { logon(false, local); throw; }
-        }
+    if (change == HostChange::enable) {
+        if (sign_in::bootEnabled() && sign_in::bootOwner()) startListener();
+        else enableListener(local);
         return;
     }
-    if (!sign_in::bootOwner()) throw std::runtime_error("当前帐户未配置开机自启。");
-    if (change == HostChange::enable) {
-        if (!sign_in::startAfterSignIn()) throw std::runtime_error("请先开启开机自启。");
-        if (sign_in::bootEnabled()) startListener();
-        else enableListener(local);
-    } else if (change == HostChange::stopLogon || change == HostChange::disable) {
+    if (!sign_in::bootOwner()) throw std::runtime_error("当前帐户未配置无人值守。");
+    if (change == HostChange::disable) {
         if (sign_in::bootEnabled()) stopListener(local);
-        if (change == HostChange::stopLogon) logon(false, local);
     } else if (change == HostChange::start) {
         startListener();
     } else {

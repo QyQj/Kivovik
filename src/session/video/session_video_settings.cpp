@@ -11,6 +11,7 @@ module;
 module kivovik.session;
 
 import :state;
+import :regional_rectangles;
 import :reconnect_plan;
 import :identity;
 import :stream_log;
@@ -268,6 +269,9 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
             ? peerDecoder444 & (codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc)) : 0u;
         if (message.value("decodeRegionalAv1").toBool())
             peerRegional444Codecs |= peerDecoder444 & codecBit(VideoCodec::av1);
+        const int rectangles = message.value("decodeRegionalRectsV1").toInt(0);
+        peerRegionalRects = rectangles > 0 ? static_cast<unsigned>(rectangles) & peerRegional444Codecs
+            & peerDecoderFormats & session_detail::RegionalRectangles::codecs : 0u;
         peerNative444Codecs = peerDecoderFormats
             & ((message.value("decodeHevc444Hardware").toBool() ? codecBit(VideoCodec::hevc) : 0u)
                 | (message.value("decodeAv1High").toBool() ? codecBit(VideoCodec::av1) : 0u));
@@ -456,6 +460,8 @@ void session_detail::Context::startDesktop()
     start.insert("desktopModes", true);
     start.insert("keepDesktopInput", true);
     start.insert("decodeRegional444", true);
+    advertisedRegionalRects = hardwareDecoders.paired444Codecs & decoderFormats & session_detail::RegionalRectangles::codecs;
+    start.insert("decodeRegionalRectsV1", static_cast<int>(advertisedRegionalRects));
     start.insert("decodeRegionalAv1", bool(hardwareDecoders.paired444Codecs & codecBit(VideoCodec::av1)));
     start.insert("decodeHevc444Hardware", bool(hardwareDecoders.native444Codecs & codecBit(VideoCodec::hevc)));
     start.insert("decodeAv1High", bool(hardwareDecoders.native444Codecs & codecBit(VideoCodec::av1)));
@@ -650,7 +656,9 @@ void Session::setVideoPaused(bool paused)
         impl->chromaConfirmationDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     if (!impl->desktopStarted) return;
     if (impl->videoReceiver) while (impl->videoReceiver->takeFrame()) {}
-    impl->waitingForKey = true;
+    // Presentation discards queued pictures on minimize. An LTR that was
+    // already in flight cannot restart that reference chain.
+    impl->waitingForKey = impl->requireIdr = true;
     impl->sendControl({{"type", "videoPause"}, {"paused", paused}});
 }
 }

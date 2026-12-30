@@ -196,6 +196,11 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
     }
     if (type == "ping") {
         if (phase != Phase::input) return false;
+        if (!incoming && videoReceiver && !videoPaused) {
+            const auto tail = message.value("videoTail").toInteger();
+            if (tail > 0 && tail <= std::numeric_limits<std::uint32_t>::max())
+                videoReceiver->noteVideoTail(static_cast<std::uint32_t>(tail));
+        }
         if (const auto probe = message.value("probe").toInteger(); incoming && probe > 0) {
             QJsonObject pong{{"type", "pong"}, {"probe", probe}};
             const auto now = Clock::now();

@@ -72,6 +72,7 @@ struct CapturePipeline::Impl {
         {
             std::scoped_lock lock(sourceMutex_);
             const auto sourceTime = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch());
+            if (!pendingSource_) encode_.sourceQueued();
             pendingSource_ = OffscreenFrame{size, std::move(pixels), gpuSequence,
                 pendingSource_ ? std::nullopt : std::optional(sourceTime)};
         }
@@ -228,6 +229,7 @@ private:
                     if (!dxgi) {
                         if (options_.authorizeDxgi && !options_.authorizeDxgi()) {
                             const auto now = Clock::now();
+                            encode_.invalidateSource();
                             if (!lostAt) lostAt = now;
                             if (now - *lostAt > 350ms) throw std::runtime_error("DXGI capture desktop unavailable");
                             winrt::check_bool(WaitForSingleObject(wake_->get(), 3) != WAIT_FAILED);
@@ -242,7 +244,9 @@ private:
                     if (next) {
                         if (options_.authorizeDxgi && !options_.authorizeDxgi()) {
                             // No unverified image may become an encoder reference.
+                            encode_.invalidateSource();
                             gpu_.wait(sourceFence_);
+                            prevPreprocessedSlot_.reset();
                             retained.reset();
                             next.reset();
                             dxgi.reset();
@@ -265,7 +269,11 @@ private:
                     if (hr != DXGI_ERROR_ACCESS_LOST && !changingDesktop && !reopening) throw;
                     if (!lostAt) lostAt = now;
                     if (now - *lostAt > 350ms || FAILED(gpu_.device().GetDeviceRemovedReason())) throw;
+                    encode_.invalidateSource();
                     gpu_.wait(sourceFence_);
+                    // Pending color may have been invalidated before duplication was lost.
+                    // Compare only after publishing a complete replacement desktop.
+                    prevPreprocessedSlot_.reset();
                     retained.reset();
                     dxgi.reset();
                     winrt::check_bool(WaitForSingleObject(wake_->get(), 4) != WAIT_FAILED);
@@ -274,6 +282,7 @@ private:
             }
             const auto now = Clock::now();
             if (next) {
+                if (!pending) encode_.sourceQueued();
                 if (options_.enableAutoDrs && now - lastSourceAt >= idleDelay)
                     encode_.observeDrsIdle(now);
                 retained = std::move(next);
@@ -448,8 +457,6 @@ bool CapturePipeline::restoreLocalCursor() { return impl_->restoreLocalCursor();
 void CapturePipeline::setEncodedSize(DisplayResolution size) { impl_->setSize(size); }
 void CapturePipeline::setFrameRate(int frameRate) { impl_->setFrameRate(frameRate); }
 void CapturePipeline::setAllowEncodeSkipping(bool allow) { impl_->output().setAllowEncodeSkipping(allow); }
-// Kept for existing callers. Static ROI no longer schedules an encoding pass.
-void CapturePipeline::setRefinementPending(bool) {}
 
 void CapturePipeline::setPendingMs(double pendingMs)
 {

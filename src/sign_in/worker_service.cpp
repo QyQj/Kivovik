@@ -1,6 +1,4 @@
 #include <windows.h>
-#include <userenv.h>
-#include <wtsapi32.h>
 #include <shellapi.h>
 #include <QCoreApplication>
 #include <QScopeGuard>
@@ -41,15 +39,9 @@ void WINAPI control(DWORD code)
     }
 }
 
-Handle desktopToken(DWORD session, bool tray)
+Handle desktopToken(DWORD session)
 {
     HANDLE raw{};
-    if (tray) {
-        if (!WTSQueryUserToken(session, &raw)) return {nullptr, CloseHandle};
-        Handle token(raw, CloseHandle);
-        if (!registeredUser(token.get())) return {nullptr, CloseHandle};
-        return token;
-    }
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &raw)) return {nullptr, CloseHandle};
     const Handle service(raw, CloseHandle);
     HANDLE primary{};
@@ -61,34 +53,28 @@ Handle desktopToken(DWORD session, bool tray)
     return token;
 }
 
-enum class Role { capture, tray, restore };
+enum class Role { capture, restore };
 
 Handle launch(DWORD session, host::Desktop desktop, const std::wstring& ticket, Role role, std::wstring_view secure = {})
 {
-    const bool tray = role == Role::tray;
-    if (tray && desktop != host::Desktop::user) return {nullptr, CloseHandle};
-    const auto token = desktopToken(session, tray);
+    const auto token = desktopToken(session);
     if (!token) return {nullptr, CloseHandle};
     wchar_t path[MAX_PATH]{};
     const auto length = GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (!length || length >= MAX_PATH) return {nullptr, CloseHandle};
     const auto directory = std::filesystem::path(path).parent_path();
-    const auto program = directory / (tray ? L"Kivovik.exe" : L"KivovikWorker.exe");
-    const auto mode = role == Role::restore ? L"--restore-display" : tray ? L"--after-sign-in"
+    const auto program = directory / L"KivovikWorker.exe";
+    const auto mode = role == Role::restore ? L"--restore-display"
         : desktop == host::Desktop::user ? L"--desktop" : L"--sign-in";
-    auto command = std::format(L"\"{}\" {}", program.native(), mode);
-    if (!tray) command += L" " + ticket;
+    auto command = std::format(L"\"{}\" {} {}", program.native(), mode, ticket);
     STARTUPINFOW startup{sizeof(startup)};
     wchar_t login[] = L"WinSta0\\Winlogon";
     wchar_t normal[] = L"WinSta0\\Default";
     const bool wallpaper = role == Role::capture && desktop == host::Desktop::signIn && secure == L"Default";
     startup.lpDesktop = desktop == host::Desktop::user || wallpaper ? normal : login;
     PROCESS_INFORMATION child{};
-    void* environment{};
-    if (tray && !CreateEnvironmentBlock(&environment, token.get(), FALSE)) return {nullptr, CloseHandle};
-    const auto release = qScopeGuard([&] { if (environment) DestroyEnvironmentBlock(environment); });
     if (!CreateProcessAsUserW(token.get(), program.c_str(), command.data(), nullptr, nullptr, FALSE,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment, directory.c_str(), &startup, &child))
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr, directory.c_str(), &startup, &child))
         return {nullptr, CloseHandle};
     CloseHandle(child.hThread);
     return {child.hProcess, CloseHandle};
@@ -103,11 +89,9 @@ DWORD serve(std::wstring ticket)
     if (!parent || !stream || !link.live() || !bootEnabled()) return ERROR_ACCESS_DENIED;
     const HANDLE wait[]{parent.get(), stream.get(), stopEvent};
     Handle worker(nullptr, CloseHandle);
-    ULONGLONG trayStart{};
     DisplayBroker display(link);
     const auto stopWorker = [&] {
         state.worker = 0;
-        trayStart = 0;
         state.desktop = host::Desktop::waiting;
         state.session = 0;
         ++state.generation;
@@ -149,7 +133,6 @@ DWORD serve(std::wstring ticket)
         if (worker && session && state.session == session && state.desktop == host::Desktop::signIn
             && desktop == host::Desktop::user) {
             state.desktop = desktop;
-            trayStart = now + 250;
         }
         if (worker && (state.session != session || state.desktop != desktop
              || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT || state.restart == state.generation.load()))
@@ -165,19 +148,11 @@ DWORD serve(std::wstring ticket)
             retry = now + 300;
             worker = launch(session, desktop, name, Role::capture, secure);
             if (worker) {
-                if (desktop == host::Desktop::user) trayStart = now + 250;
                 state.session = session;
                 state.desktop = desktop;
                 state.worker = GetProcessId(worker.get());
                 state.generation = generation;
             }
-        }
-        // Give an existing tray two panel refreshes. A user-initiated exit must not
-        // restart the worker or respawn the tray during the same desktop generation.
-        if (trayStart && now >= trayStart) {
-            trayStart = 0;
-            if (!state.userProcess && desktop == host::Desktop::user)
-                launch(session, desktop, {}, Role::tray);
         }
         if (WaitForMultipleObjects(3, wait, FALSE, 60) != WAIT_TIMEOUT) break;
     }

@@ -74,7 +74,7 @@ bool session_detail::Context::bootListening() const
     return managesBoot && sign_in::bootOwner() && sign_in::bootEnabled();
 }
 
-bool Session::startupEnabled() const { return impl->managesBoot && sign_in::startAfterSignIn(); }
+bool Session::unattendedEnabled() const { return impl->bootListening(); }
 
 bool session_detail::Context::pairedControl() const
 {
@@ -110,35 +110,32 @@ void session_detail::Context::enableBootListener()
     attachPanel();
 }
 
-bool Session::setStartup(bool enabled)
+bool Session::setUnattended(bool enabled)
 {
-    if (!impl->managesBoot || (enabled && impl->view.state != SessionState::idle)) return false;
-    if (enabled == startupEnabled()) return true;
-    const bool listening = impl->view.listenEnabled;
-    const auto scope = impl->loopback ? ListenScope::loopback : ListenScope::lan;
-    const bool handoff = enabled && impl->listener.isListening();
-    if (handoff) {
-        impl->listener.close();
-        impl->view.listenEnabled = false;
+    if (!impl->managesBoot) return false;
+    if (enabled == unattendedEnabled()) return true;
+    if (enabled && (impl->view.state != SessionState::idle || !impl->listener.isListening())) {
+        impl->view.message = L"请先允许本机被控制，并在空闲时开启无人值守。";
+        return false;
     }
+
+    const auto scope = impl->loopback ? ListenScope::loopback : ListenScope::lan;
     try {
-        const auto change = !enabled ? HostChange::stopLogon
-            : listening ? HostChange::logonAndHost : HostChange::logon;
-        changeHost(change, impl->loopback);
-        if (enabled && listening) {
+        if (enabled) {
+            // The service and the tray listen on the same port. Only one may own it.
+            impl->listener.close();
+            impl->view.listenEnabled = false;
             impl->enableBootListener();
             impl->view.listenEnabled = true;
-        } else if (!enabled) {
-            impl->panel.reset();
-            impl->view.listenEnabled = impl->listener.isListening();
-            if (listening && !setListening(true, sessionPort, scope)) return false;
+            impl->view.message = L"已开启无人值守。退出托盘后，已授权设备仍可连接。";
+        } else {
+            impl->disableBootListener();
+            if (!setListening(true, sessionPort, scope)) return false;
+            impl->view.message = L"已关闭无人值守。退出托盘后将停止接受连接。";
         }
-        if (!enabled) impl->view.message = L"已关闭开机自启。";
-        else if (listening) impl->view.message = L"已开启开机自启，已授权的设备可在 Windows 登录前连接。";
-        else impl->view.message = L"登录 Windows 后将自动启动，未开启本机被控。";
         return true;
     } catch (const std::exception& error) {
-        if (handoff && !impl->bootListening() && !setListening(true, sessionPort, scope)) return false;
+        if (enabled && !unattendedEnabled() && !setListening(true, sessionPort, scope)) return false;
         impl->view.message = QString::fromUtf8(error.what()).toStdWString();
         return false;
     }

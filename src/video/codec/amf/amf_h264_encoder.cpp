@@ -84,7 +84,8 @@ public:
                 && read(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES) == 2
                 && read(AMF_VIDEO_ENCODER_LTR_MODE) == AMF_VIDEO_ENCODER_LTR_MODE_KEEP_UNUSED ? 2 : 0),
             .supportsLiveBitrate = true, .reportsFrameQp = true};
-        if (roi && !config.pairedChroma) roi_.allocate(*context_, config, 16);
+        if (roi && (!config.pairedChroma || (config.regionalChroma && config.regionalWeights)))
+            roi_.allocate(*context_, config, 16);
         caps_.roiBlockSize = roi_.blockSize();
         waitsForOutput_ &= read(AMF_VIDEO_ENCODER_QUERY_TIMEOUT) == 2;
         if (infiniteGop_ && read(AMF_VIDEO_ENCODER_IDR_PERIOD) != 0) {

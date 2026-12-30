@@ -11,10 +11,8 @@ export namespace kivovik::sign_in {
 enum class SessionState { unavailable, unlocked, locked, disconnected, welcome };
 
 bool bootOwner();
-bool registeredUser(void* token);
 std::expected<bool, std::uint32_t> bootStatus();
 bool bootEnabled();
-bool startAfterSignIn();
 bool localConnectionsOnly();
 std::optional<std::uint32_t> bootTarget();
 bool displayConsole(std::uint32_t session);
@@ -40,7 +38,8 @@ public:
                                              std::optional<CapturePickup>& pickup);
     bool capturedNewImage() const;
     std::optional<CapturePipelineStats> pipelineStats() const;
-    std::optional<PointerState> pointer() const;
+    std::optional<PointerState> pointer(bool refreshDevices = false) const;
+    void stopPointer() const;
     std::optional<CursorAppearance> cursor(std::uintptr_t& last, bool systemArrow) const;
     audio::Devices devices() const;
 

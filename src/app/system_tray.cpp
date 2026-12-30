@@ -175,7 +175,8 @@ private:
                 || release.value("prerelease").toBool(true) || latest.segmentCount() != 3
                 || tag != QStringLiteral("v") + latest.toString()) {
                 message = QStringLiteral("无法获取最新版本。是否在浏览器中打开 GitHub 发布页？");
-            } else if (latest <= QVersionNumber::fromString(current)) {
+            } else if (latest < QVersionNumber::fromString(current) || latest.toString() == current) {
+                // A stable tag supersedes a preview with the same numeric version.
                 const auto status = QStringLiteral("当前版本 %1 已是最新版本。").arg(current);
                 MessageBoxW(icon.hWnd, status.toStdWString().c_str(), L"Kivovik · 检查更新", MB_OK | MB_ICONINFORMATION);
                 return;

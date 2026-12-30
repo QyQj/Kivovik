@@ -9,7 +9,7 @@
 
 import std;
 import kivovik.session;
-import kivovik.sign_in;
+import kivovik.startup;
 import kivovik.app;
 import kivovik.display_refresh;
 import kivovik.video;
@@ -34,7 +34,7 @@ int main(int argc, char** argv)
     }
 
     const bool background = argc == 2 && std::string_view(argv[1]) == "--after-sign-in";
-    if (background && !kivovik::sign_in::startAfterSignIn()) return 0;
+    if (background && !kivovik::startup::trayStartupEnabled()) return 0;
 
     const auto instance = CreateMutexW(nullptr, FALSE, L"Global\\Kivovik.Application");
     const auto instanceError = GetLastError();

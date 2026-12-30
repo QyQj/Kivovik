@@ -4,15 +4,15 @@ module;
 #include <QScopeGuard>
 
 module kivovik.video:desktop_cursor;
+import kivovik.desktop_geometry;
 
 namespace kivovik {
 
-void drawDesktopCursor(HDC target, int sourceWidth, int sourceHeight, QSize frameSize)
+void drawDesktopCursor(HDC target, PixelRect source, QSize frameSize)
 {
     CURSORINFO cursor{sizeof(CURSORINFO)};
     if (!GetCursorInfo(&cursor) || (cursor.flags & CURSOR_SHOWING) == 0
-        || cursor.ptScreenPos.x < 0 || cursor.ptScreenPos.x >= sourceWidth
-        || cursor.ptScreenPos.y < 0 || cursor.ptScreenPos.y >= sourceHeight)
+        || (cursor.flags & CURSOR_SUPPRESSED) || !source.contains({cursor.ptScreenPos.x, cursor.ptScreenPos.y}))
         return;
 
     ICONINFO icon{};
@@ -21,8 +21,8 @@ void drawDesktopCursor(HDC target, int sourceWidth, int sourceHeight, QSize fram
         if (icon.hbmMask) DeleteObject(icon.hbmMask);
         if (icon.hbmColor) DeleteObject(icon.hbmColor);
     });
-    const int x = MulDiv(cursor.ptScreenPos.x, frameSize.width(), sourceWidth) - static_cast<int>(icon.xHotspot);
-    const int y = MulDiv(cursor.ptScreenPos.y, frameSize.height(), sourceHeight) - static_cast<int>(icon.yHotspot);
+    const int x = MulDiv(cursor.ptScreenPos.x - source.left, frameSize.width(), static_cast<int>(source.width())) - static_cast<int>(icon.xHotspot);
+    const int y = MulDiv(cursor.ptScreenPos.y - source.top, frameSize.height(), static_cast<int>(source.height())) - static_cast<int>(icon.yHotspot);
     DrawIconEx(target, x, y, cursor.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
 }
 }

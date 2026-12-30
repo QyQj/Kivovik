@@ -39,12 +39,16 @@ target_sources(kivovik_core
         codec/decoder_backend.ixx
         codec/encoder_backend.ixx
         congestion/ejycc.ixx
+        preprocessing/tile_rectangles.ixx
         stream_transport/wire_protocol.ixx
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES FILES
         capture/capture_apartment.cpp
         capture/capture_gpu.cpp
         capture/capture_source.cpp
         capture/chroma_updates.cpp
+        capture/region_quality.cpp
+        capture/refinement_policy.cpp
+        capture/refinement_budget.cpp
         capture/desktop_cursor.cpp
         capture/dxgi_pipeline_source.cpp
         capture/encode_stage.cpp
@@ -62,6 +66,7 @@ target_sources(kivovik_core
 
         codec/encoding_session.cpp
         codec/native/paired_encoder.cpp
+        codec/native/paired_weights.cpp
         codec/native/vpl_session.cpp
         codec/frame_payload.cpp
         codec/h264_au_tracker.cpp

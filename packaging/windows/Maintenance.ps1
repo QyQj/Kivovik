@@ -20,6 +20,8 @@ $upgrade = $Action -in 'Prepare','Stop','Migrate','Resume' -and $legacyDir -ne $
     (Test-Path -LiteralPath "$legacyDir\Kivovik.exe")
 $bootSubkey = 'SOFTWARE\KivovikService'
 $bootKey = "HKLM:\$bootSubkey"
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$trayCommand = '"{0}\Kivovik.exe" --after-sign-in' -f $homeDir
 function Assert-Directory([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force
     if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -119,10 +121,19 @@ function Get-LogonFolder {
         if ($task.Name -ne 'Kivovik - Desktop') { continue }
         $actions = $task.Definition.Actions
         $paths = @("$homeDir\Kivovik.exe")
-        if ($upgrade) { $paths += "$legacyDir\Kivovik.exe" }
+        if ($upgrade -or ($Action -eq 'ClientAccess' -and $Previous)) { $paths += "$legacyDir\Kivovik.exe" }
         if ($actions.Count -ne 1 -or $actions.Item(1).Path -notin $paths -or
             $actions.Item(1).Arguments -ne '--after-sign-in') {
             throw 'Unexpected Kivovik - Desktop task.'
+        }
+        if ($Action -eq 'Prepare') {
+            $principal = $task.Definition.Principal.UserId
+            if ($principal -notmatch '^S-1-') {
+                $principal = [Security.Principal.NTAccount]::new($principal).Translate([Security.Principal.SecurityIdentifier]).Value
+            }
+            if ($principal -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+                throw '请使用原托盘自启帐户升级，以便迁移该用户的登录任务。'
+            }
         }
         return $folder
     }
@@ -136,28 +147,54 @@ function ConvertTo-ClientOwner($Value) {
 }
 function Assert-ClientAccess {
     $configured = if (Test-Path -LiteralPath $bootKey) {
-        ConvertTo-ClientOwner (Get-ItemProperty -LiteralPath $bootKey).Owner
+        $settings = Get-ItemProperty -LiteralPath $bootKey
+        ConvertTo-ClientOwner $settings.Owner
     }
     if (!$LogonChange) { return }
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $shell = Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" | Select-Object -First 1
     if (!$shell -or (Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid).Sid -ne $owner) {
-        throw '请在当前登录帐户下使用同一帐户的管理员权限更改开机启动。'
+        throw '请在当前登录帐户下使用同一帐户的管理员权限更改托盘自启。'
     }
-    if ($configured -and $configured.Value -ne $owner) { throw '开机启动由另一 Windows 帐户管理。' }
+    if ($configured -and $null -eq $settings.Unattended -and $configured.Value -ne $owner) {
+        throw '请使用原管理帐户迁移旧版开机设置。'
+    }
 }
-function Set-LogonStart {
-    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $settings = if (Test-Path -LiteralPath $bootKey) { Get-ItemProperty -LiteralPath $bootKey }
-    $scope = if ($settings.Loopback) { 'local' } else { 'lan' }
-    $options = @{
-        FilePath = "$homeDir\Kivovik.exe"
-        WorkingDirectory = $homeDir
-        ArgumentList = "--host-settings $LogonChange $owner $scope"
+function Set-LogonStart([bool]$Enable, [switch]$CheckOnly) {
+    $existing = if (Test-Path -LiteralPath $runKey) {
+        (Get-Item -LiteralPath $runKey).GetValue('Kivovik')
     }
-    $app = Start-Process @options -WindowStyle Hidden -Wait -PassThru
-    if ($app.ExitCode) { throw "无法更改开机启动。($($app.ExitCode))" }
+    $previousCommand = '"{0}\Kivovik.exe" --after-sign-in' -f $legacyDir
+    if ($existing -and $existing -ne $trayCommand -and (!$Previous -or $existing -ne $previousCommand)) {
+        if ($Enable) { throw '另一程序路径已使用 Kivovik 自启项，请先核对。' }
+        return
+    }
+    if (!$Enable) {
+        if ($existing -and !$CheckOnly) { Remove-ItemProperty -LiteralPath $runKey -Name Kivovik }
+        return
+    }
+    if ($existing -eq $trayCommand) { return }
+    if ($trayCommand.Length -gt 260) { throw '程序路径过长，无法设置托盘自启。' }
+    if ($CheckOnly) { return }
+    if (!(Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey | Out-Null }
+    New-ItemProperty -LiteralPath $runKey -Name Kivovik -Value $trayCommand -PropertyType String -Force | Out-Null
+}
+function Disable-LegacyListener {
+    if (!(Test-Path -LiteralPath $bootKey)) { return }
+    $settings = Get-ItemProperty -LiteralPath $bootKey
+    if ($null -eq $settings.Unattended -and $null -ne $settings.Enabled) {
+        $service = Get-ManagedServices | Where-Object Name -eq 'KivovikService'
+        if ($service) { Set-Service -Name KivovikService -StartupType Disabled }
+        foreach ($group in 'peers','identity') {
+            $path = Join-Path $bootKey $group
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+        }
+        New-ItemProperty -LiteralPath $bootKey -Name Unattended -Value 0 -PropertyType DWord -Force | Out-Null
+    }
+    foreach ($name in 'LogonEnabled','Enabled') {
+        if ($null -ne $settings.$name) { Remove-ItemProperty -LiteralPath $bootKey -Name $name }
+    }
 }
 function Update-ClientAccess {
     $folder = Get-LogonFolder
@@ -177,14 +214,9 @@ function Update-ClientAccess {
             $key.SetAccessControl($acl)
         } finally { $key.Dispose() }
     }
-    if ($folder) {
-        $name = 'Kivovik - Desktop'
-        $definition = $folder.GetTask($name).Definition
-        if ($definition.Principal.RunLevel -ne 0) {
-            $definition.Principal.RunLevel = 0
-            [void]$folder.RegisterTaskDefinition($name,$definition,4,$definition.Principal.UserId,$null,3,$null)
-        }
-    }
+    if ($LogonChange) { Set-LogonStart ($LogonChange -eq 'logon') }
+    if ($folder) { $folder.DeleteTask('Kivovik - Desktop',0) }
+    Disable-LegacyListener
 }
 function Stop-HostProcesses($Services) {
     $clientPaths = @("$homeDir\Kivovik.exe")
@@ -291,6 +323,7 @@ if (!(& { $cleanup })) {
     exit 3010
 }
 function Remove-Host($Services,$Folder) {
+    Set-LogonStart $false
     if ($Folder) { $Folder.DeleteTask('Kivovik - Desktop',0) }
     foreach ($service in $Services) {
         & "$env:SystemRoot\System32\sc.exe" delete $service.Name
@@ -309,12 +342,14 @@ function Remove-Host($Services,$Folder) {
 }
 try {
     if ($Action -eq 'Prepare') { Assert-InstallPath }
-    if ($Action -in 'Prepare','ClientAccess') { Assert-ClientAccess }
+    if ($Action -in 'Prepare','ClientAccess') {
+        Assert-ClientAccess
+        if ($Action -eq 'Prepare' -and $LogonChange) { Set-LogonStart ($LogonChange -eq 'logon') -CheckOnly }
+    }
     if ($upgrade) { Initialize-InstallDirectory $legacyDir }
     if ($Action -ne 'Prepare') { Initialize-InstallDirectory $homeDir }
     if ($Action -eq 'ClientAccess') {
         Update-ClientAccess
-        if ($LogonChange) { Set-LogonStart }
         exit 0
     }
     if ($Action -eq 'Firewall') {
@@ -346,7 +381,7 @@ try {
             Test-LegacyLayout
             Write-Output 'LegacyInstall'
         } else {
-            Move-LegacyInstall $services $folder
+            Move-LegacyInstall $services
             exit 0
         }
     }

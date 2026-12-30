@@ -59,16 +59,8 @@ bool displayConsole(std::uint32_t session)
         && ownerSession(session));
 }
 
-bool registeredUser(void* token) { return ownerToken(token); }
-
-std::expected<bool, std::uint32_t> bootStatus() { return flag(L"Enabled"); }
+std::expected<bool, std::uint32_t> bootStatus() { return flag(L"Unattended"); }
 bool bootEnabled() { return bootStatus().value_or(false); }
-
-bool startAfterSignIn()
-{
-    // Older installations used Enabled for both the listener and the logon task.
-    return bootOwner() && (flag(L"LogonEnabled").value_or(false) || bootEnabled());
-}
 
 bool localConnectionsOnly() { return flag(L"Loopback").value_or(false); }
 

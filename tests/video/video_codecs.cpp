@@ -160,11 +160,29 @@ static void checkHardwarePipeline(ID3D11Device& device, VideoCodec codec, bool p
         .allowDynamicResolution = true, .enableAutoDrs = paired});
     VideoDecoder decoder(&device);
     std::int64_t frameId = 0;
+    // 0.022 bits/pixel at 640x360p90, above the Intel AVC floor at 480x270.
+    constexpr unsigned motionBps = 450'000;
+    unsigned nativeFloor = 0;
     const auto check = [&](DisplayResolution size, unsigned bps, bool start, bool key) {
         const auto frame = pipeline.waitFrame(4s);
-        require(frame && frame->result.isHardware && frame->result.isKeyFrame == key && frame->streamStart == start
-            && frame->result.appliedBitrateBps == bps && frame->sourceSize == source && frame->encodedSize == size,
-            "Apply the native GPU rate, resolution and keyframe request");
+        require(frame.has_value(), "Timed out waiting for the hardware pipeline");
+        // Intel AVC can clamp a high picture-rate pair above the requested
+        // target. Verify its reported reset rate and require exact recovery
+        // at the smaller size instead of treating a clamp as extra bandwidth.
+        const auto& reset = frame->result.vplReset;
+        if (paired && codec == VideoCodec::h264 && size == source && bps == motionBps
+            && !nativeFloor && reset && reset->requestedBps == bps && reset->appliedBps > bps) {
+            nativeFloor = reset->appliedBps;
+            std::cout << "Paired rate clamped from " << bps << " to " << nativeFloor << " bps.\n";
+        }
+        if (size == source && bps == motionBps && nativeFloor) bps = nativeFloor;
+        if (!frame->result.isHardware || frame->result.isKeyFrame != key || frame->streamStart != start
+            || frame->result.appliedBitrateBps != bps || frame->sourceSize != source || frame->encodedSize != size)
+            throw std::runtime_error(std::format("GPU frame {} paired={} native={} expected {}x{} {}bps start={} key={} "
+                "received {}x{} {}bps start={} key={} reset={} reopened={}", frameId + 1, paired, native,
+                size.width, size.height, bps, start, key, frame->encodedSize.width, frame->encodedSize.height,
+                frame->result.appliedBitrateBps, frame->streamStart, frame->result.isKeyFrame,
+                bool(frame->result.vplReset), frame->result.vplReset && frame->result.vplReset->reopened));
         const auto bytes = frame->payload();
         EncodedVideoFrame compressed{size.width, size.height, {bytes.begin(), bytes.end()}, key,
             VideoEncoder::hardware, start, codec};
@@ -205,8 +223,6 @@ static void checkHardwarePipeline(ID3D11Device& device, VideoCodec codec, bool p
     pipeline.submitBgra(source, std::vector<std::uint32_t>(source.width * source.height, 0xff3377aa));
     check(source, 4'000'000, false, false);
 
-    // At 640x360 and 90 desktop FPS this gives 0.019 bits per pixel, below the DRS threshold.
-    constexpr unsigned motionBps = 400'000;
     pipeline.setEncoderRate(motionBps, 0);
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (!pipeline.stats().drsTier && std::chrono::steady_clock::now() < deadline) {

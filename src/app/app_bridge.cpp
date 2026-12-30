@@ -40,6 +40,7 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString pairingCode READ pairingCode NOTIFY statusChanged)
     Q_PROPERTY(bool listening READ listening NOTIFY statusChanged)
     Q_PROPERTY(bool startupEnabled READ startupEnabled NOTIFY statusChanged)
+    Q_PROPERTY(bool unattendedEnabled READ unattendedEnabled NOTIFY statusChanged)
     Q_PROPERTY(bool startupPending READ startupPending NOTIFY statusChanged)
     Q_PROPERTY(bool audioPlaying READ audioPlaying NOTIFY activityChanged)
     Q_PROPERTY(bool mouseActive READ mouseActive NOTIFY activityChanged)
@@ -138,7 +139,7 @@ public:
         bool validSpeed = false;
         const int speedPercent = preferences.value("input/gameMouseSpeedPercent", 100).toInt(&validSpeed);
         if (validSpeed) input.setGameMouseSpeedPercent(speedPercent);
-        if (startup ? sign_in::bootEnabled() : preferences.value("host/allowControl").toBool()) setListening(true);
+        if (unattended || preferences.value("host/allowControl").toBool()) setListening(true);
     }
 
     ~AppBridge() override
@@ -171,7 +172,8 @@ public:
     QString peerName() const { return QString::fromStdWString(view.peerName); }
     QString pairingCode() const { return QString::fromStdString(view.pairingCode); }
     bool listening() const { return view.listenEnabled; }
-    bool startupEnabled() const { return startup; }
+    bool startupEnabled() const { return trayStartup; }
+    bool unattendedEnabled() const { return unattended; }
     bool startupPending() const { return installing; }
     bool audioPlaying() const { return view.audioPlaying; }
     bool mouseActive() const { return view.mouseActive; }
@@ -351,7 +353,21 @@ public:
 
     Q_INVOKABLE void setStartup(bool enabled)
     {
-        if (!busy() && enabled != startup) configureHost(HostSetting::startup, enabled);
+        if (enabled == trayStartup || installing) return;
+        localMessage.clear();
+        try {
+            startup::setTrayStartup(enabled);
+        } catch (const std::exception& error) {
+            localMessage = QString::fromUtf8(error.what());
+        }
+        trayStartup = startup::trayStartupEnabled();
+        refreshStatus();
+    }
+
+    Q_INVOKABLE void setUnattended(bool enabled)
+    {
+        if (!installing && enabled != unattended && (!enabled || (!busy() && listening())))
+            configureHost(HostSetting::unattended, enabled);
     }
 
     Q_INVOKABLE void connectAddress(QString ipv4)
@@ -612,7 +628,8 @@ private:
     std::optional<std::pair<VideoSettings, VideoPreferenceChange>> pendingPreferences;
     bool applyInitialPreferences = false;
     const bool loopback = sign_in::bootOwner() && sign_in::localConnectionsOnly();
-    bool startup = sign_in::startAfterSignIn();
+    bool trayStartup = startup::trayStartupEnabled();
+    bool unattended = sign_in::bootOwner() && sign_in::bootEnabled();
     bool installing = false;
     QSettings preferences = openClientPreferences(QString::fromStdWString(startup::preferencesDirectory()),
         startup::installedRuntime() ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) : QString{});
@@ -670,7 +687,7 @@ private:
         refreshStatus();
     }
 
-    enum class HostSetting { listening, startup };
+    enum class HostSetting { listening, unattended };
 
     void configureHost(HostSetting setting, bool enabled)
     {
@@ -678,19 +695,19 @@ private:
         hostSettingError.clear();
         localMessage.clear();
         // Withdraw the desktop announcement before the service takes over the same DNS-SD name.
-        if (setting == HostSetting::startup && enabled) discovery.unpublish();
+        if (setting == HostSetting::unattended && enabled) discovery.unpublish();
         refreshStatus();
         const auto scope = loopback ? ListenScope::loopback : ListenScope::lan;
         session.post([this, setting, enabled, scope](Session& current) {
-            const bool applied = setting == HostSetting::startup
-                ? current.setStartup(enabled)
+            const bool applied = setting == HostSetting::unattended
+                ? current.setUnattended(enabled)
                 : current.setListening(enabled, sessionPort, scope);
-            const bool active = current.startupEnabled();
+            const bool active = current.unattendedEnabled();
             const bool accepting = current.status().listenEnabled;
             const auto message = QString::fromStdWString(current.hostSettingMessage());
             QMetaObject::invokeMethod(this, [this, applied, active, accepting, message] {
                 installing = false;
-                startup = active;
+                unattended = active;
                 view.listenEnabled = accepting;
                 if (!applied && (view.state == SessionState::hosting || view.state == SessionState::pairing))
                     hostSettingError = message;
@@ -700,7 +717,7 @@ private:
                     preferences.setValue("host/allowControl", accepting);
                     syncPreferences();
                 }
-                if (!accepting || startup) {
+                if (!accepting || unattended) {
                     discovery.unpublish();
                     discoveryMessage.clear();
                 } else if (!loopback && !discovery.publish(sessionPort)) {
@@ -792,7 +809,7 @@ private:
 
         const std::array activity{audioPlaying(), mouseActive(), keyboardActive()};
         if (std::exchange(previousActivity, activity) != activity) emit activityChanged();
-        QVariantList current{statusText(), peerName(), pairingCode(), listening(), startup, installing, busy(), pairing(),
+        QVariantList current{statusText(), peerName(), pairingCode(), listening(), trayStartup, unattended, installing, busy(), pairing(),
                              authorizing(), connected(), controlAvailable(), fileDragAvailable(), capturing(), inputEngaged(),
                              audioAllowed(), audioRequested(), audioStatus(),
                              adaptiveAudio(), audioPreference(),

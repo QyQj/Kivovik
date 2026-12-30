@@ -85,7 +85,7 @@ public:
         peerCode.clear();
         auto source = std::make_shared<lab::Source>(options);
         session.emplace(L"video-lab-sender", [](InputEvent) { return false; },
-            [source](VideoSettings settings, bool key) { return source->capture(settings, key); },
+            [source](VideoSettings settings, VideoCaptureRate rate) { return source->capture(settings, std::move(rate)); },
             source->capabilities());
         const auto view = session->call([this](Session& s) {
             s.setListening(true, static_cast<std::uint16_t>(options.port), ListenScope::loopback);

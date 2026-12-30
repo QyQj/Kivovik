@@ -237,9 +237,14 @@ void checkChromaSession()
     const auto mainUpdate = update;
     update.bytes[3] = update.bytes[8] = std::byte{};
     update.bytes[7] = update.bytes[8 + 4 * words] = std::byte{1};
+    auto invalidation = mainUpdate;
+    invalidation.bytes[8 + 4 * words] = std::byte{0x40};
+    auto combined = invalidation;
+    combined.bytes[7] = std::byte{1};
+    combined.bytes.push_back(std::byte{9});
     const auto checkUpdates = [&](VideoCodec codec) {
         require(host.prepareCaptureRate(settings).regionalChroma, "Negotiate independent views for this codec");
-        for (auto view : {mainUpdate, update}) {
+        for (auto view : {mainUpdate, update, invalidation, combined}) {
             view.codec = codec;
             host.sendDesktopFrame(view);
             const auto delta = receive();
@@ -247,6 +252,21 @@ void checkChromaSession()
         }
     };
     checkUpdates(settings.codec);
+    controller.setVideoPaused(true);
+    waitFor(controller, host, [&] { return !host.needsDesktopFrame(); }, "Suspend paired video while minimized");
+    controller.setVideoPaused(false);
+    waitFor(controller, host, [&] {
+        if (!host.needsDesktopFrame()) return false;
+        const auto rate = host.prepareCaptureRate(settings);
+        return rate.regionalChroma && rate.recovery && rate.recovery->requiresIdr();
+    }, "Keep negotiated regions but require a full pair on restore");
+    host.sendDesktopFrame(combined);
+    host.sendDesktopFrame(pair);
+    const auto restoredPair = receive();
+    require(restoredPair.keyFrame && restoredPair.chroma444 && restoredPair.bytes == pair.bytes,
+        "Do not expose a queued region before the restored pair");
+    host.sendDesktopFrame(combined);
+    require(receive().bytes == combined.bytes, "Accept compact regions again after the restored pair");
     auto malformed = update;
     malformed.keyFrame = true;
     require(!malformed.chromaSubframes(), "Never accept partial refreshes");

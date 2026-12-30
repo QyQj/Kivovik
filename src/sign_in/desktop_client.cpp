@@ -17,12 +17,15 @@ using namespace std::chrono_literals;
 using namespace kivovik::host;
 using Clock = std::chrono::steady_clock;
 
+static_assert(offsetof(PipelineFrameTiming, submitLock) == 72);
+static_assert(sizeof(MouseInjection) == 40 && offsetof(MouseInjection, skipped) == 36);
+
 struct DesktopClient::Impl {
     std::shared_ptr<ConnectionLink> link;
     std::atomic<std::shared_ptr<DesktopExchange>> current, tray;
     std::atomic_bool locked{};
     std::atomic_uint32_t epoch{};
-    Clock::time_point nextCheck{};
+    Clock::time_point nextCheck{}, surveyStarted{};
     // Everything below is owned by the capture thread. A pending event keeps
     // its mapping alive even when the session thread has switched desktops.
     std::shared_ptr<DesktopExchange> capture, offeredDesktop, offeredTray;
@@ -112,7 +115,7 @@ struct DesktopClient::Impl {
     {
         const auto active = current.load();
         if (!active || active->state().closing) {
-            if (!link) throw std::runtime_error("Windows 已锁定。请在被控机同时开启“开机自启”和“允许本机被控制”。");
+            if (!link) throw std::runtime_error("Windows 已锁定。请在被控机开启“允许本机被控制”和“无人值守”。");
             throw std::runtime_error("正在等待 Windows 桌面就绪…");
         }
         if (matchesOffer(active)) return *offer;
@@ -228,6 +231,7 @@ void DesktopClient::suspend()
 std::optional<bool> DesktopClient::input(InputEvent event, MouseInjection& injection)
 {
     if (!managed() && !impl->locked) return {};
+    injection.skipped = true;
     const bool release = event.kind == InputKind::keyUp || event.kind == InputKind::buttonUp;
     auto exchange = impl->current.load();
     // The broker can close the old exchange before the session thread sees
@@ -245,17 +249,39 @@ std::optional<bool> DesktopClient::input(InputEvent event, MouseInjection& injec
         exchange->close();
         return release;
     }
-    injection = data.injection;
+    const auto* channel = exchange->pointers();
+    const auto& result = data.injection;
+    if (channel && channel->reportsInput) injection = result;
+    else {
+        // In older workers the skipped flag is padding. Retain their original
+        // acknowledgement semantics, including forwarding button releases.
+        injection = {result.started, result.costUs, result.dx, result.dy, result.kind, result.count, result.sent};
+    }
     return data.accepted;
 }
 
-std::optional<PointerState> DesktopClient::pointer() const
+std::optional<PointerState> DesktopClient::pointer(bool refreshDevices) const
 {
     auto exchange = impl->current.load();
     if (!exchange || !exchange->state().user) return {};
     auto& data = exchange->state();
+    auto* channel = exchange->pointers();
+    if (!channel || data.closing) return {};
+    if (refreshDevices) {
+        impl->surveyStarted = Clock::now();
+        channel->refreshDevices = true;
+        ++channel->inputEpoch;
+    }
     data.survey = true;
-    return PointerState{data.pointerVisible, data.pointerX, data.pointerY};
+    if (!data.presented) return {};
+    const auto pointer = channel->read();
+    if (!pointer || pointer->sampled < impl->surveyStarted || Clock::now() - pointer->sampled > 100ms) return {};
+    return pointer;
+}
+
+void DesktopClient::stopPointer() const
+{
+    if (auto exchange = impl->current.load()) exchange->state().survey = false;
 }
 
 std::optional<CursorAppearance> DesktopClient::cursor(std::uintptr_t& last, bool systemArrow) const

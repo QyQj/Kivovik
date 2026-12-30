@@ -124,10 +124,6 @@ begin
   if (CurPageID = wpSelectDir) and not ExistingTarget and DirExists(WizardDirValue) then
     Result := SuppressibleMsgBox(FmtMessage(SetupMessage(msgDirExists), [WizardDirValue]),
       mbConfirmation, MB_YESNO, IDYES) = IDYES;
-  if (CurPageID = wpSelectTasks) and not WizardSilent and ListenerEnabled and
-     not WizardIsTaskSelected('startup') then
-    Result := MsgBox('关闭开机启动也会停用登录前的远程访问。是否继续？',
-      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -144,7 +140,7 @@ begin
     end;
   end;
   if not UpgradeMode then Exit;
-  WizardForm.Caption := '升级 Kivovik {#Version}';
+  WizardForm.Caption := '升级 Kivovik {#DisplayVersion}';
   if CurPageID = wpSelectTasks then begin
     WizardForm.PageNameLabel.Caption := '升级 Kivovik';
     WizardForm.PageDescriptionLabel.Caption := '升级时会退出托盘程序并暂停服务，请先断开远程连接。';
@@ -161,6 +157,6 @@ begin
     WizardForm.PageNameLabel.Caption := '正在升级 Kivovik'
   else if CurPageID = wpFinished then begin
     WizardForm.FinishedHeadingLabel.Caption := 'Kivovik 升级完成';
-    WizardForm.FinishedLabel.Caption := '已将 Kivovik 升级到 {#Version}。单击“完成”退出向导。';
+    WizardForm.FinishedLabel.Caption := '已将 Kivovik 升级到 {#DisplayVersion}。单击“完成”退出向导。';
   end;
 end;

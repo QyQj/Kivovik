@@ -33,7 +33,7 @@ void checkBackgroundHost()
     SessionService host(L"background-host", [&](InputEvent event) {
         if (event.kind == InputKind::absoluteMove) ++moves;
         return true;
-    }, [&](VideoSettings settings, bool) -> std::optional<EncodedVideoFrame> {
+    }, [&](VideoSettings settings, VideoCaptureRate) -> std::optional<EncodedVideoFrame> {
         if (!settings.allowEncodeSkipping) return {};
         int unseen = -1;
         firstLocalCursor.compare_exchange_strong(unseen, int(settings.localCursor));
