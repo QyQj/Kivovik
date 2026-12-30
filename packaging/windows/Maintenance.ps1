@@ -191,6 +191,7 @@ function Disable-LegacyListener {
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
         }
         New-ItemProperty -LiteralPath $bootKey -Name Unattended -Value 0 -PropertyType DWord -Force | Out-Null
+        if ($settings.Enabled -eq 1) { Write-Output 'LegacyListenerDisabled' }
     }
     foreach ($name in 'LogonEnabled','Enabled') {
         if ($null -ne $settings.$name) { Remove-ItemProperty -LiteralPath $bootKey -Name $name }
@@ -217,6 +218,24 @@ function Update-ClientAccess {
     if ($LogonChange) { Set-LogonStart ($LogonChange -eq 'logon') }
     if ($folder) { $folder.DeleteTask('Kivovik - Desktop',0) }
     Disable-LegacyListener
+}
+function Resume-HostService($Services) {
+    $service = $Services | Where-Object Name -eq 'KivovikService'
+    if (!$service -or $service.StartMode -eq 'Disabled') {
+        throw '远程连接服务缺失或已禁用，请在被控机连接页重新开启“无人值守”。'
+    }
+    Start-Service -Name KivovikService
+    # The service reports Running before it binds the control port.
+    $until = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $listener = Get-CimInstance Win32_Service -Filter "Name='KivovikService'"
+        if (!$listener -or $listener.State -eq 'Stopped') { throw '远程连接服务启动后退出，请检查 Windows 系统事件日志。' }
+        if ($listener.ProcessId -and (Get-NetTCPConnection -State Listen | Where-Object {
+            $_.LocalPort -eq 47980 -and $_.OwningProcess -eq $listener.ProcessId
+        })) { return }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $until)
+    throw '远程连接服务未能监听 TCP 47980，请检查端口是否被占用。'
 }
 function Stop-HostProcesses($Services) {
     $clientPaths = @("$homeDir\Kivovik.exe")
@@ -369,9 +388,7 @@ try {
     }
     $services = @(Get-ManagedServices)
     if ($Action -eq 'Resume') {
-        if ($services | Where-Object { $_.Name -eq 'KivovikService' -and $_.StartMode -eq 'Auto' }) {
-            Start-Service KivovikService
-        }
+        Resume-HostService $services
         exit 0
     }
     $folder = Get-LogonFolder

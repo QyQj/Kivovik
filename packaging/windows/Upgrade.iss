@@ -157,6 +157,9 @@ begin
     WizardForm.PageNameLabel.Caption := '正在升级 Kivovik'
   else if CurPageID = wpFinished then begin
     WizardForm.FinishedHeadingLabel.Caption := 'Kivovik 升级完成';
-    WizardForm.FinishedLabel.Caption := '已将 Kivovik 升级到 {#DisplayVersion}。单击“完成”退出向导。';
+    if LegacyListenerDisabled then
+      WizardForm.FinishedLabel.Caption := '旧版开机访问已停用。如需无人值守，请在连接页依次开启“允许本机被控制”和“无人值守”。'
+    else
+      WizardForm.FinishedLabel.Caption := '已将 Kivovik 升级到 {#DisplayVersion}。单击“完成”退出向导。';
   end;
 end;

@@ -71,6 +71,9 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Che
 Name: "{commonprograms}\Kivovik\Kivovik"; Filename: "{app}\Kivovik.exe"; Tasks: startmenuicon
 Name: "{commondesktop}\Kivovik"; Filename: "{app}\Kivovik.exe"; Tasks: desktopicon
 
+[Run]
+Filename: "{app}\Kivovik.exe"; WorkingDir: "{app}"; Description: "打开 Kivovik"; Flags: postinstall nowait skipifsilent runasoriginaluser
+
 [UninstallDelete]
 Type: dirifempty; Name: "{commonprograms}\Kivovik"
 Type: dirifempty; Name: "{app}"
@@ -78,7 +81,7 @@ Type: dirifempty; Name: "{app}"
 [Code]
 var
   RestartForCleanup: Boolean;
-  HostRunning: Boolean;
+  RestoreHostPending, LegacyListenerDisabled: Boolean;
   StartupEnabled, StartupRegistered, TasksInitialized, UpgradeMode: Boolean;
   LegacyInstall, DisplayConfigured, UpgradeDriver, KeepDriver: Boolean;
   EnableDisplay, ExternalConfig, UsePrivatePath, DisplayUnavailable: Boolean;
@@ -157,19 +160,24 @@ begin
     if Output.StdOut[I] = 'ExternalConfig' then ExternalConfig := True;
     if Pos('DisplayUnavailable=', Output.StdOut[I]) = 1 then DisplayUnavailable := True;
     if Output.StdOut[I] = 'LegacyInstall' then LegacyInstall := True;
-    if Output.StdOut[I] = 'HostRunning' then HostRunning := True;
+    if Output.StdOut[I] = 'HostRunning' then RestoreHostPending := True;
+    if Output.StdOut[I] = 'LegacyListenerDisabled' then LegacyListenerDisabled := True;
     if Output.StdOut[I] = 'DisplayShared' then
       SuppressibleMsgBox('已保留其他设备正在使用或已变更的虚拟屏驱动和配置。', mbInformation, MB_OK, IDOK);
   end;
   for I := 0 to GetArrayLength(Output.StdErr) - 1 do Log(Output.StdErr[I]);
   if not Result and (GetArrayLength(Output.StdErr) > 0) then begin
-    if Action = 'Firewall' then
+    if Action = 'Resume' then
+      SuppressibleMsgBox('无人值守服务恢复失败。' + #13#10 + Output.StdErr[0], mbError, MB_OK, IDOK)
+    else if Action = 'Firewall' then
       SuppressibleMsgBox('主程序已安装，防火墙规则未能更新。请检查 Windows 防火墙策略。' + #13#10 + Output.StdErr[0], mbError, MB_OK, IDOK)
     else if (Action = 'Driver') or (Action = 'MigrateDisplay') then
       SuppressibleMsgBox('主程序已安装，虚拟屏设置未完成。' + #13#10 + Output.StdErr[0], mbError, MB_OK, IDOK)
     else
       SuppressibleMsgBox(Output.StdErr[0], mbError, MB_OK, IDOK);
-  end else if not Result and (Action = 'Firewall') then
+  end else if not Result and (Action = 'Resume') then
+    SuppressibleMsgBox('无法运行无人值守服务恢复脚本，请在被控机检查服务状态。', mbError, MB_OK, IDOK)
+  else if not Result and (Action = 'Firewall') then
     SuppressibleMsgBox('主程序已安装，无法运行防火墙配置脚本。', mbError, MB_OK, IDOK)
   else if not Result and ((Action = 'Driver') or (Action = 'MigrateDisplay')) then
     SuppressibleMsgBox('主程序已安装，无法运行虚拟屏安装脚本。', mbError, MB_OK, IDOK);
@@ -241,21 +249,25 @@ end;
 
 procedure ResumeHost;
 begin
-  if HostRunning then begin
-    HostRunning := False;
-    if not Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Resume') then
-      SuppressibleMsgBox('无法恢复 Kivovik 服务，请检查服务状态。', mbError, MB_OK, IDOK);
+  if RestoreHostPending then begin
+    RestoreHostPending := False;
+    Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Resume');
   end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ClientReady: Boolean;
+  Unattended: Cardinal;
 begin
   if CurStep = ssPostInstall then begin
     if LegacyInstall and not Maintenance(ExpandConstant('{tmp}\Maintenance.ps1'), 'Migrate') then
       RaiseException('旧版安装迁移未完成，请检查服务与程序目录后重新运行安装包。');
     ClientReady := Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'ClientAccess');
+    // On cancellation restore only a previously running host. After migration use the saved opt-in.
+    if ClientReady then
+      RestoreHostPending := RegQueryDWordValue(HKLM64, 'SOFTWARE\KivovikService', 'Unattended', Unattended)
+        and (Unattended = 1);
     Maintenance(ExpandConstant('{app}\Maintenance.ps1'), 'Firewall');
     if DisplayConfigured or (not WizardIsTaskSelected('virtualdisplay') and
        RegKeyExists(HKLM64, 'SOFTWARE\Kivovik.Setup')) then

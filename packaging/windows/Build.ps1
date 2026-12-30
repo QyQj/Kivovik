@@ -45,7 +45,9 @@ foreach ($module in 'qtbase','qtdeclarative','qtsvg') {
 $crt = @(Get-Item "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT")
 if ($crt.Count -ne 1) { throw 'Use an x64 VS developer shell.' }
 Copy-Item "$($crt[0].FullName)\*.dll" $stage
-& "$Qt\bin\windeployqt.exe" --release --no-compiler-runtime --no-translations --qmldir "$root\qml" --dir $stage "$stage\Kivovik.exe"
+# Windows 10+ includes D3DCompiler_47, and our D3D11 shaders do not require DXC.
+& "$Qt\bin\windeployqt.exe" --release --no-compiler-runtime --no-translations `
+    --no-system-d3d-compiler --no-system-dxc-compiler --qmldir "$root\qml" --dir $stage "$stage\Kivovik.exe"
 if ($LASTEXITCODE) { throw 'Qt deployment failed.' }
 Set-Content "$stage\qt.conf" "[Paths]`r`nPrefix=.`r`nPlugins=.`r`nQmlImports=qml" -Encoding ascii
 foreach ($file in 'qml\QtQuick\Controls\FluentWinUI3\qmldir','tls\qschannelbackend.dll','platforms\qwindows.dll','Qt6QuickControls2.dll','vcruntime140.dll') {
