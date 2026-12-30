@@ -17,7 +17,7 @@ function Get-PnpDevice {}
 function Remove-Item($Path) { $items.Remove($Path) }
 function Remove-ItemProperty { throw 'Unexpected registry removal' }
 function Backup-DisplayDriver { throw 'Unexpected backup' }
-function Initialize-InstallDirectory { if ($unsafeRoot) { throw 'Unsafe root' } }
+function Initialize-DisplayRoot { if ($unsafeRoot) { throw 'Unsafe root' } }
 function Assert-Directory { if ($unsafe) { throw 'Unsafe directory' } }
 function Get-ChildItem { if ($occupied) { 'existing.xml' } }
 function Test-Path([Alias('LiteralPath')]$Path) { $items.ContainsKey($Path) }

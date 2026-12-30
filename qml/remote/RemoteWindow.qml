@@ -80,7 +80,7 @@ ApplicationWindow {
         const mode = minimizedFrom
         if (mode === Window.Maximized || mode === Window.FullScreen) {
             Qt.callLater(() => {
-                if (remoteWindow.sessionShown && remoteWindow.visibility === Window.Windowed)
+                if (remoteWindow && remoteWindow.sessionShown && remoteWindow.visibility === Window.Windowed)
                     remoteWindow.visibility = mode
             })
         }
@@ -237,6 +237,7 @@ ApplicationWindow {
             diagnostic: remoteWindow.bridge.streamDiagnostic
             capturing: remoteWindow.bridge.capturing
             gameMouse: remoteWindow.bridge.gameMouse
+            mouseBackend: remoteWindow.bridge.mouseBackend
             quality: connectionBar.quality
             signalColor: connectionBar.signalColor
             alerts: connectionBar.alerts

@@ -40,6 +40,7 @@ inline constexpr auto connectionTimeout = std::chrono::seconds(8);
 inline constexpr auto approvalTimeout = std::chrono::seconds(90);
 inline constexpr auto keepAliveInterval = std::chrono::seconds(1);
 inline constexpr auto controlTimeout = std::chrono::seconds(5);
+inline constexpr auto closeTimeout = std::chrono::seconds(2);
 inline constexpr int streamSessionVersion = 21;
 inline constexpr qsizetype mediaKeyBytes = 32;
 enum class Phase { hello, reveal, approval, authorization, offer, input, delegated };
@@ -180,6 +181,8 @@ struct Context : QObject {
     std::atomic<int> maxInputPlaybackUs{-1};
     std::atomic<bool> hostInputCaptured{};
     std::atomic<MouseMode> hostInputMode{MouseMode::desktop};
+    std::atomic<InputBackend> hostMouseBackend{InputBackend::unknown};
+    bool peerMouseBackend = false;
     std::atomic<std::uint32_t> hostInputGeneration{};
     std::uint32_t firstInputGeneration{};
     bool keepDesktopInput{}, sourcePending{}, inputPaused{};
@@ -209,6 +212,8 @@ struct Context : QObject {
     Endpoint target;
     std::optional<ReconnectPlan> reconnect;
     bool peerCanReconnect = false;
+    bool peerUpgradeWait = false;
+    bool awaitingUpgradeAck = false;
     bool peerHasPairing = false;
     std::string stoppedTrace;
     std::string expectedDevice;
@@ -291,7 +296,8 @@ struct Context : QObject {
     void endByUser(std::wstring message);
     void dial();
     void startRecovery();
-    void transportLost(std::wstring message);
+    void beginUpgrade();
+    void transportLost(std::wstring message, bool upgrading = false);
     void updateRecovery(Clock::time_point now);
     void awaitRecoveryFrame(Clock::time_point now);
     void setup(QSslSocket* socket, bool accepting);

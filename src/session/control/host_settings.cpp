@@ -2,8 +2,6 @@ module;
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
-#include <QCoreApplication>
-#include <QDir>
 #include <QSettings>
 #include <QSslCertificate>
 
@@ -97,8 +95,8 @@ void changeHost(HostChange change, bool loopback, std::string_view peer)
     const auto name = operations.at(std::to_underlying(change));
     const auto parameters = std::format(L"--host-settings {} {} {} {}", std::wstring(name.begin(), name.end()),
         startup::currentOwner(), loopback ? L"local" : L"lan", std::wstring(peer.begin(), peer.end()));
-    const auto path = QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString();
-    const auto folder = QDir::toNativeSeparators(QCoreApplication::applicationDirPath()).toStdWString();
+    const auto path = startup::hostSettingsExecutable();
+    const auto folder = path.parent_path();
     SHELLEXECUTEINFOW request{sizeof(request)};
     request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     request.lpVerb = L"runas";

@@ -72,8 +72,7 @@ public:
         if (current == MouseMode::game) return current;
 
         const bool down = activity.rightDown && activity.rightChanged >= since_;
-        if (p.mouse != MouseEvidence::local) hiddenOnPress_ = false;
-        else if (down && transition) hiddenOnPress_ = true;
+        if (down && transition) hiddenOnPress_ = true;
         if (down && (hiddenOnPress_ || p.locked())) {
             if (++fast_ >= 2) return enter();
         } else fast_ = 0;

@@ -40,11 +40,40 @@ public:
     bool held() const { return keys.held(); }
     bool localHold(unsigned vk, bool down) { return keys.localHold(vk, down); }
 
+    void syncLockKeys(std::uint32_t revision)
+    {
+        if (!armed || !revision || lockRevision == revision || GetForegroundWindow() != activeWindow) return;
+        discardPending();
+        lockRevision = revision;
+        forward({InputKind::lockKeys, lockKeyState()});
+    }
+
+    void lockMessage(unsigned vk, bool down, bool repeated)
+    {
+        if ((!hooked() && keys.localHold(vk, down)) || !down || repeated) return;
+        if (hooked()) {
+            deliver();
+            if (!pending.empty() && pending.front().vk == vk) {
+                pending.pop_front();
+                ++locksRead;
+            } else if (!lockRevision) return;
+        }
+        if (lockRevision) {
+            forward({InputKind::lockKeys, lockKeyState()});
+        } else {
+            const int scan = vk == VK_CAPITAL ? 0x3a : 0x145;
+            forward({InputKind::keyDown, scan});
+            forward({InputKind::keyUp, scan});
+        }
+        deliver();
+    }
+
     void release()
     {
         armed = false;
         pasting = false;
-        ++generation;
+        lockRevision = 0;
+        discardPending();
         activeWindow = nullptr;
         if (!held()) {
             detach();
@@ -82,6 +111,34 @@ private:
     KeyboardRoute keys;
     bool armed = false;
     unsigned generation = 0;
+    std::uint32_t lockRevision{};
+    std::uint64_t locksQueued{}, locksRead{};
+    struct PendingKey {
+        unsigned vk;
+        int scan;
+        bool down, paste;
+    };
+    std::deque<PendingKey> pending;
+
+    void discardPending()
+    {
+        pending.clear();
+        locksRead = locksQueued;
+        ++generation;
+    }
+
+    void deliver()
+    {
+        while (armed && !pending.empty() && !KeyboardRoute::isLockKey(pending.front().vk)) {
+            if (GetForegroundWindow() != activeWindow) {
+                discardPending();
+                return;
+            }
+            const auto [vk, scan, down, paste] = pending.front();
+            pending.pop_front();
+            if (!handlePaste(vk, down, paste)) forward({down ? InputKind::keyDown : InputKind::keyUp, scan});
+        }
+    }
 
     void detach()
     {
@@ -114,12 +171,18 @@ private:
             }, Qt::QueuedConnection);
             return true;
         }
-        const auto vk = key.vkCode;
-        const bool paste = vk == 'V' && keys.pasteShortcut();
-        QMetaObject::invokeMethod(this, [this, vk, paste, scan, down, epoch = generation] {
-            if (epoch == generation && armed && GetForegroundWindow() == activeWindow && !handlePaste(vk, down, paste))
-                forward({down ? InputKind::keyDown : InputKind::keyUp, scan});
-        }, Qt::QueuedConnection);
+        pending.push_back({key.vkCode, scan, down, key.vkCode == 'V' && keys.pasteShortcut()});
+        if (decision == KeyRoute::lockKey) {
+            // The hook precedes the toggle. Keep later keys behind its native WM_KEYDOWN.
+            QTimer::singleShot(500, this, [this, sequence = ++locksQueued] {
+                if (armed && sequence > locksRead) local(false);
+            });
+            return false;
+        }
+        if (pending.size() == 1)
+            QMetaObject::invokeMethod(this, [this, epoch = generation] {
+                if (epoch == generation) deliver();
+            }, Qt::QueuedConnection);
         return true;
     }
 };

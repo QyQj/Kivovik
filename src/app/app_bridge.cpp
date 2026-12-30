@@ -63,6 +63,7 @@ class AppBridge : public QObject {
     Q_PROPERTY(bool inputEngaged READ inputEngaged NOTIFY statusChanged)
     Q_PROPERTY(QString inputNotice READ inputNotice NOTIFY statusChanged)
     Q_PROPERTY(bool gameMouse READ gameMouse NOTIFY statusChanged)
+    Q_PROPERTY(QString mouseBackend READ mouseBackend NOTIFY statusChanged)
     Q_PROPERTY(int gameTurnMode READ gameTurnMode WRITE setGameTurnMode NOTIFY gameTurnModeChanged)
     Q_PROPERTY(bool cursorTurnAvailable READ cursorTurnAvailable NOTIFY statusChanged)
     Q_PROPERTY(bool rawTurnAvailable READ rawTurnAvailable NOTIFY statusChanged)
@@ -156,6 +157,7 @@ public:
         if (recovering()) {
             if (view.recovery == RecoveryStage::expired) return tr("重连超时，请在远程窗口重试或退出。");
             if (view.recovery == RecoveryStage::restoring) return tr("正在恢复远端画面…");
+            if (view.waitingForUpgrade) return tr("被控端正在升级，等待重新连接…");
             return tr("正在等待连接恢复…");
         }
         if (!hostSettingError.isEmpty()) return hostSettingError;
@@ -207,6 +209,7 @@ public:
     bool controlAvailable() const { return controlling() && !recovering(); }
     QString recoveryStage() const
     {
+        if (view.waitingForUpgrade) return QStringLiteral("upgrading");
         switch (view.recovery) {
         case RecoveryStage::grace: return QStringLiteral("grace");
         case RecoveryStage::waiting: return QStringLiteral("waiting");
@@ -228,6 +231,12 @@ public:
         return QString::fromStdWString(view.inputMessage);
     }
     bool gameMouse() const { return input.gameMouse(); }
+    QString mouseBackend() const
+    {
+        if (view.mouseBackend == InputBackend::umdf) return QStringLiteral("umdf2");
+        if (view.mouseBackend == InputBackend::windows) return QStringLiteral("SendInput");
+        return {};
+    }
     bool cursorTurnAvailable() const { return view.cursorTurnAvailable; }
     bool rawTurnAvailable() const { return view.rawTurnAvailable; }
     int gameTurnMode() const { return std::to_underlying(input.gameTurnMode()); }
@@ -422,6 +431,14 @@ public:
     Q_INVOKABLE void retryConnection()
     {
         session.post([](Session& current) { current.retryConnection(); });
+    }
+
+    bool resumeAfterUpgrade = false;
+
+    Q_INVOKABLE void prepareUpgrade()
+    {
+        if (!startup::upgradeRequested()) return;
+        session.call([this](Session& current) { resumeAfterUpgrade = current.prepareUpgrade(); });
     }
 
     Q_INVOKABLE void disconnectSession()
@@ -814,7 +831,7 @@ private:
                              audioAllowed(), audioRequested(), audioStatus(),
                              adaptiveAudio(), audioPreference(),
                              recoveryStage(), reconnectAttempts(), recoverySeconds(), desktopLoadingStage(),
-                             gameMouse(), cursorTurnAvailable(), rawTurnAvailable(), cursorRendering(), inputNotice(),
+                             gameMouse(), mouseBackend(), cursorTurnAvailable(), rawTurnAvailable(), cursorRendering(), inputNotice(),
                              videoSettingsPending(), videoSettingsNotice()};
         if (previousVideoCapabilities != view.videoCapabilities || previousVideoSettings != view.videoSettings
             || previousVideoEncrypted != view.videoEncrypted) {
@@ -944,7 +961,9 @@ int runInterface(bool background)
     });
     engine.loadFromModule(QStringLiteral("Kivovik"), QStringLiteral("Main"));
     if (engine.rootObjects().isEmpty()) return 1;
-    return QCoreApplication::exec();
+    const auto result = QCoreApplication::exec();
+    // Only a tray that owned an active host asks setup to restore its background listener.
+    return result == 0 && bridge.resumeAfterUpgrade ? 0x4B56 : result;
 }
 
 #include "app_bridge.moc"

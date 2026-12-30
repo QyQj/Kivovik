@@ -4,11 +4,46 @@ module;
 module kivovik.input;
 
 import std;
+import kivovik.virtual_hid;
+import :hid_keyboard;
 
 namespace kivovik {
+int lockKeyState()
+{
+    return (GetKeyState(VK_CAPITAL) & 1) | ((GetKeyState(VK_NUMLOCK) & 1) << 1);
+}
+
 namespace {
+bool changeLockKeys(int target, VirtualHid& device, auto tap)
+{
+    const auto desktop = GetThreadDesktop(GetCurrentThreadId());
+    const auto active = [desktop] {
+        BOOL receivesInput{};
+        DWORD bytes{};
+        return GetUserObjectInformationW(desktop, UOI_IO, &receivesInput, sizeof(receivesInput), &bytes) && receivesInput;
+    };
+    if (!active()) return false;
+    const auto current = device.readLocks(lockKeyState());
+    if (!current) return false;
+    const int changed = target ^ *current;
+    if (!changed) return true;
+    if ((changed & 1) && !tap(0x3a)) return false;
+    if ((changed & 2) && (!active() || !tap(0x145))) return false;
+
+    // Submission can complete before Windows updates the toggles. Never tap twice while waiting.
+    const auto deadline = GetTickCount64() + 100;
+    while (active()) {
+        const auto locks = device.readLocks(lockKeyState());
+        if (!locks) return false;
+        if (*locks == target) return true;
+        if (GetTickCount64() >= deadline) break;
+        Sleep(1);
+    }
+    return false;
+}
+
 bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, MouseInjection& injection,
-                   const std::optional<DesktopGeometry>& bound)
+                   const std::optional<DesktopGeometry>& bound, VirtualHid& device)
 {
     const bool release = event.kind == InputKind::buttonUp || event.kind == InputKind::keyUp;
     const auto layout = release ? std::nullopt : desktopGeometry();
@@ -16,17 +51,25 @@ bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, Mous
         injection.skipped = true;
         return true;
     }
+    injection.backend = device.selected() ? InputBackend::umdf : InputBackend::windows;
     INPUT input{};
     input.type = INPUT_MOUSE;
-    const auto move = [&] {
+    const auto move = [&](bool hid) {
         using Clock = std::chrono::steady_clock;
         const auto start = Clock::now();
-        const auto sent = SendInput(1, &input, sizeof(input));
+        std::uint32_t count = 1, sent = 0;
+        if (!hid) sent = SendInput(1, &input, sizeof(input));
+        else if (input.mi.dwFlags & MOUSEEVENTF_ABSOLUTE) {
+            // A controller-curve turn uses absolute coordinates but stays in game mode.
+            const auto desktop = event.kind == InputKind::absoluteMove ? std::optional(event.modeGeneration) : std::nullopt;
+            sent = device.point(input.mi.dx, input.mi.dy, desktop);
+        }
+        else device.move(event.x, event.y, count, sent);
         const auto error = GetLastError();
         injection = {start, (Clock::now() - start) / std::chrono::microseconds(1),
-                     event.x, event.y, event.kind, 1, sent};
-        if (sent != 1) SetLastError(error);
-        return sent == 1;
+                     event.x, event.y, event.kind, count, sent, false, hid ? InputBackend::umdf : InputBackend::windows};
+        if (sent != count) SetLastError(error);
+        return sent == count;
     };
     switch (event.kind) {
     case InputKind::absoluteMove:
@@ -41,14 +84,18 @@ bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, Mous
             point = layout->turn({origin.x, origin.y}, event.x, event.y);
         }
         if (!point) return false;
-        const auto target = layout->injection(*point);
+        // Absolute HID targets the primary monitor. Keep virtual-desktop coordinates
+        // on SendInput when a second screen or a very wide layout needs them.
+        const bool hid = device.selected() && layout->desktop == layout->shared
+            && layout->desktop.width() <= 32768 && layout->desktop.height() <= 32768;
+        const auto target = layout->injection(*point, hid ? 32768 : 65536);
         if (!target) return false;
         input.mi.dx = target->x;
         input.mi.dy = target->y;
         input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         if (buttons.contains(std::to_underlying(MouseButton::right)))
             input.mi.dwFlags |= MOUSEEVENTF_MOVE_NOCOALESCE;
-        if (!move()) return false;
+        if (!move(hid)) return false;
         if (event.kind == InputKind::absoluteMove) {
             injection.dx = point->x;
             injection.dy = point->y;
@@ -61,9 +108,11 @@ bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, Mous
         input.mi.dy = event.y;
         input.mi.dwFlags = MOUSEEVENTF_MOVE;
         if (event.kind == InputKind::relativeMove) input.mi.dwFlags |= MOUSEEVENTF_MOVE_NOCOALESCE;
-        return move();
+        return move(device.selected());
     case InputKind::keyDown:
     case InputKind::keyUp:
+        if (const auto usage = keyboardUsage(event.x); usage && device.selected())
+            return device.key(usage, !release);
         input.type = INPUT_KEYBOARD;
         input.ki.wScan = static_cast<WORD>(event.x & 0xff);
         input.ki.dwFlags = KEYEVENTF_SCANCODE;
@@ -77,17 +126,20 @@ bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, Mous
         constexpr std::array<DWORD, 5> up{MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP,
             MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XUP, MOUSEEVENTF_XUP};
         const auto index = static_cast<std::size_t>(event.x - 1);
+        if (device.selected()) return device.button(int(index), !release, event.modeGeneration);
         input.mi.dwFlags = event.kind == InputKind::buttonDown ? down[index] : up[index];
         if (index >= 3) input.mi.mouseData = index == 3 ? XBUTTON1 : XBUTTON2;
         break;
     }
     case InputKind::wheel:
+        if (device.selected()) return device.wheel(event.x, event.y != 0, event.modeGeneration);
         input.mi.dwFlags = event.y == 0 ? MOUSEEVENTF_WHEEL : MOUSEEVENTF_HWHEEL;
         input.mi.mouseData = static_cast<DWORD>(event.x);
         break;
     default:
         return false;
     }
+    injection.backend = InputBackend::windows;
     if (SendInput(1, &input, sizeof(input)) != 1) return false;
     injection.started = std::chrono::steady_clock::now();
     return true;
@@ -109,22 +161,43 @@ std::optional<DWORD> integrityLevel(HANDLE process)
 }
 }
 
-Playback::Playback(Submit callback) : submit(std::move(callback))
+Playback::Playback(Submit callback) : localSubmit(std::move(callback))
 {
-    if (!submit) submit = [this](InputEvent event) {
-        if (signIn) {
-            if (const auto result = signIn(event, injection)) return *result;
-        }
-        return submitWindows(event, buttons, injection, boundLayout);
+    if (!localSubmit) device.emplace();
+}
+
+bool Playback::submit(InputEvent event)
+{
+    if (signIn) {
+        if (const auto result = signIn(event, injection)) return *result;
+    }
+    if (localSubmit) return localSubmit(event);
+    const auto send = [this](InputEvent input) {
+        return submitWindows(input, buttons, injection, boundLayout, *device);
     };
+    if (event.kind != InputKind::lockKeys) return send(event);
+    return changeLockKeys(event.x, *device, [&](int scan) {
+        if (!send({InputKind::keyDown, scan}) || injection.skipped) return false;
+        if (send({InputKind::keyUp, scan})) return true;
+        keys.insert(scan); // Keep a failed release for releaseAll().
+        return false;
+    });
 }
 
 Playback::~Playback() { releaseAll(); }
+
+void Playback::bindDesktop(std::optional<DesktopGeometry> layout)
+{
+    boundLayout = layout;
+    if (device && layout && layout->valid() && keys.empty() && buttons.empty()) device->open();
+}
 
 bool Playback::apply(InputEvent event, std::optional<GameTurnMode> turnMode)
 {
     injection = {};
     switch (event.kind) {
+    case InputKind::lockKeys:
+        return validLockKeys(event) && submit(event);
     case InputKind::keyDown:
     case InputKind::keyUp:
     case InputKind::buttonDown:
@@ -176,14 +249,19 @@ bool Playback::apply(InputEvent event, std::optional<GameTurnMode> turnMode)
 
 bool Playback::releaseAll()
 {
-    std::erase_if(keys, [this](auto key) { return submit({InputKind::keyUp, key}); });
-    std::erase_if(buttons, [this](auto button) { return submit({InputKind::buttonUp, button}); });
+    const bool hid = device && device->selected();
+    // The device can release every held usage and mouse button in one transaction.
+    // Unknown scans have always been submitted separately through Windows.
+    std::erase_if(keys, [this, hid](auto key) { return (hid && keyboardUsage(key)) || submit({InputKind::keyUp, key}); });
+    if (hid) buttons.clear();
+    else std::erase_if(buttons, [this](auto button) { return submit({InputKind::buttonUp, button}); });
+    const bool released = !hid || device->close();
     {
         const std::lock_guard lock(activityMutex);
         previousTarget.reset();
         applied = {};
     }
-    return keys.empty() && buttons.empty();
+    return released && keys.empty() && buttons.empty();
 }
 
 void Playback::recordApplied(InputEvent event)

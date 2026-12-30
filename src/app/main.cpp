@@ -23,6 +23,7 @@ int main(int argc, char** argv)
 
     if (argc >= 2 && std::string_view(argv[1]) == "--host-settings") {
         QCoreApplication app(argc, argv);
+        QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
         try {
             kivovik::applyHostSettings(std::span(argv + 2, argc - 2));
             return 0;
@@ -33,8 +34,18 @@ int main(int argc, char** argv)
         }
     }
 
-    const bool background = argc == 2 && std::string_view(argv[1]) == "--after-sign-in";
-    if (background && !kivovik::startup::trayStartupEnabled()) return 0;
+    const bool signIn = argc == 2 && std::string_view(argv[1]) == "--after-sign-in";
+    const bool upgrade = argc >= 2 && std::string_view(argv[1]) == "--after-upgrade";
+    if (signIn && !kivovik::startup::trayStartupEnabled()) return 0;
+    if (upgrade) {
+        try {
+            if (argc != 3 || !kivovik::startup::canResumeTray(argv[2])) return 1;
+        } catch (const std::exception& error) {
+            qWarning("Cannot verify the original tray account: %s", error.what());
+            return 1;
+        }
+    }
+    const bool background = signIn || upgrade;
 
     const auto instance = CreateMutexW(nullptr, FALSE, L"Global\\Kivovik.Application");
     const auto instanceError = GetLastError();

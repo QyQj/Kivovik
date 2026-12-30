@@ -2,6 +2,7 @@ module;
 #include <winsock2.h>
 #include <windows.h>
 #include <timeapi.h>
+#include <QDeadlineTimer>
 #include <QHostAddress>
 #include <QNetworkProxy>
 #include <QSettings>
@@ -76,10 +77,15 @@ void session_detail::Context::finish(std::wstring message, bool graceful)
 
 void session_detail::Context::closeConnection(std::wstring message, bool graceful)
 {
-    peerCanReconnect = false;
+    const auto drain = stream && stream->ending() ? stream->deadline()
+        : QDeadlineTimer(awaitingUpgradeAck ? deadline : Clock::now() + closeTimeout, Qt::PreciseTimer);
+    peerCanReconnect = peerUpgradeWait = awaitingUpgradeAck = false;
     peerHasPairing = false;
     peerSystemAudio = false;
     if (onService()) panel->needsGrant = false;
+    closeInput();
+    remoteCaptured = false;
+    releaseHeldInput();
     stream.reset();
     if (exchange) exchange->close();
     if (trayVideo) trayVideo->close();
@@ -108,7 +114,6 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     receivingClipboard.reset();
     receivedClipboard.reset();
     transfer.cancel();
-    closeInput();
     firstInputGeneration = 0;
     if (!view.traceId.empty())
         recordStreamEvent(incoming, view.traceId, {{"event", "end"}, {"frame", frameNumber},
@@ -123,8 +128,6 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     hostSample = {};
     if (std::exchange(timerPeriodActive, false)) timeEndPeriod(1);
     if (std::exchange(desktopStarted, false) && incoming) setHostTimerResolution(false);
-    remoteCaptured = false;
-    releaseHeldInput();
     transfer.close();
     requestedVideoEncryption.reset();
     ++videoEpoch;
@@ -148,8 +151,17 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     sentBps = 0;
     wireBps = 0;
     videoSetupDeadline = {};
+    if (transport) {
+        transport->disconnect(this);
+        if (graceful && !inDesktop()) {
+            // The owner may stop its event loop as soon as this call returns.
+            if (tls) tls->flush();
+            while (pendingControl() && !drain.hasExpired()) {
+                if (!transport->waitForBytesWritten(static_cast<int>(drain.remainingTime()))) break;
+            }
+        }
+    }
     if (auto* local = std::exchange(transport, nullptr); local && local != tls) {
-        local->disconnect(this);
         local->close();
         local->deleteLater();
     }
@@ -162,9 +174,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
                 closing->deleteLater();
             };
             QObject::connect(closing, &QSslSocket::errorOccurred, closing, abortClose, Qt::QueuedConnection);
-            QTimer::singleShot(std::chrono::seconds(2), closing, abortClose);
-            // The service event loop may exit immediately after the end notification.
-            if (onService()) closing->flush();
+            QTimer::singleShot(static_cast<int>(drain.remainingTime()), closing, abortClose);
             closing->disconnectFromHost();
         } else {
             closing->abort();
@@ -299,7 +309,8 @@ bool Session::setListening(bool enabled, std::uint16_t port, ListenScope scope)
     }
     if (impl->view.state == SessionState::idle) impl->view.message.clear();
     impl->view.listenEnabled = enabled;
-    setAudioSharing(enabled);
+    if (impl->stream) impl->view.audioSharing = enabled;
+    else setAudioSharing(enabled);
     if (!enabled) {
         impl->listener.close();
         if (impl->incoming && impl->transport) impl->endByUser(L"已停止接受本机控制。");
@@ -352,7 +363,7 @@ void Session::authorize(bool allow) { impl->authorize(allow); }
 void Session::disconnect()
 {
     if (impl->showingHost()) impl->panel->send(session_detail::HostCommand::disconnect);
-    else impl->endByUser(L"已断开。");
+    else if (impl->transport || impl->reconnect) impl->endByUser(L"已断开。");
 }
 
 void Session::update()

@@ -180,6 +180,7 @@ Rectangle {
         onEnabledChanged: if (!enabled) finishDrag(false)
         onWheel: function(wheel) {
             if (surface.bridge.capturing) {
+                if (!surface.bridge.gameMouse) surface.bridge.pointer(wheel.x, wheel.y)
                 surface.bridge.wheel(wheel.angleDelta.y, wheel.angleDelta.x)
                 wheel.accepted = true
             } else {

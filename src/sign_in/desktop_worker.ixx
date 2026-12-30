@@ -45,7 +45,14 @@ void playInput(std::stop_token stop, DesktopExchange& exchange)
     auto previous = DesktopTarget::none;
     std::uint32_t inputEpoch = 0;
     while (!stop.stop_requested() && !data.closing) {
-        if (!exchange.wait(Signal::input, 40)) continue;
+        const bool input = exchange.wait(Signal::input, 40);
+        const bool inactive = exchange.pointers() && !data.survey;
+        if (previous == DesktopTarget::user && (inactive || !data.presented || !desktop.stillActive()
+            || !playback.activeDesktop())) {
+            playback.releaseAll();
+            previous = DesktopTarget::none;
+        }
+        if (!input) continue;
         const auto id = data.inputId.load();
         if (data.closing || id == data.appliedId) continue;
         auto event = data.input;
@@ -55,13 +62,13 @@ void playInput(std::stop_token stop, DesktopExchange& exchange)
         if (turn) event.kind = InputKind::relativeMove;
         const auto target = desktop.inputTarget();
         const bool switching = !data.presented || (data.user
-            ? target != DesktopTarget::user || data.target != DesktopTarget::user
+            ? inactive || target != DesktopTarget::user || data.target != DesktopTarget::user
             : !signInInputReady(target, data.inputTarget, data.target, data.visibleTarget));
         // Ignore stale packets without revoking the controller's input grant.
         const auto nextEpoch = exchange.pointers() ? exchange.pointers()->inputEpoch.load() : 0;
         if (!switching && (target != previous || nextEpoch != inputEpoch)) {
             playback.releaseAll();
-            playback.bindDesktop(data.user ? desktopGeometry() : std::nullopt);
+            playback.bindDesktop(data.user && data.survey ? desktopGeometry() : std::nullopt);
             previous = target;
             inputEpoch = nextEpoch;
         }

@@ -78,9 +78,23 @@ public:
         if (previous) DestroyIcon(previous);
     }
 
-    Q_INVOKABLE void quit()
+    Q_INVOKABLE void quit() { exitApplication(ExitReason::user); }
+
+signals:
+    void availableChanged();
+    void exitingChanged();
+    void restoreRequested();
+    void disconnectRequested();
+    void maintenanceRequested();
+
+private:
+    enum class ExitReason { user, maintenance, logoff };
+
+    void exitApplication(ExitReason reason)
     {
         if (std::exchange(quitting, true)) return;
+        if (reason == ExitReason::user) emit disconnectRequested();
+        if (reason == ExitReason::maintenance) emit maintenanceRequested();
         emit exitingChanged();
         if (checking) {
             // MessageBox runs its own loop. Decline an open update prompt before exiting Qt.
@@ -92,17 +106,9 @@ public:
                     PostMessageW(dialog, WM_CLOSE, 0, 0);
             }
         }
-        // Only the explicit Disconnect command may end a service-owned session.
         QCoreApplication::quit();
     }
 
-signals:
-    void availableChanged();
-    void exitingChanged();
-    void restoreRequested();
-    void disconnectRequested();
-
-private:
     static constexpr UINT callback = WM_APP + 57;
     UINT taskbarCreated = 0;
     NOTIFYICONDATAW icon{};
@@ -222,7 +228,7 @@ private:
         if (self) {
             if (self->taskbarCreated && msg == self->taskbarCreated) self->refresh();
             if (msg == WM_ENDSESSION && w) {
-                self->quit();
+                self->exitApplication(l & ENDSESSION_CLOSEAPP ? ExitReason::maintenance : ExitReason::logoff);
                 return 0;
             }
             if (msg == restoreWindowMessage) {

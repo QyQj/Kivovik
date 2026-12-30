@@ -12,6 +12,7 @@
 
 import std;
 import kivovik.session;
+import kivovik.desktop_exchange;
 import kivovik.congestion;
 import kivovik.transport;
 import kivovik.stream_transport;
@@ -181,6 +182,7 @@ void checkDecoderResetDuringLtr()
         "The controller resumes decoding on the new IDR");
     const std::array cases{
         std::tuple{17, 0, 17, false},
+        std::tuple{0, 0, 150, false},
         std::tuple{780, 0, 284, true},
         std::tuple{120, 0, 284, false},
         std::tuple{662, 8, 618, true},
@@ -190,15 +192,22 @@ void checkDecoderResetDuringLtr()
         auto following = replacement.encode(image);
         require(following && !following->keyFrame, "Encode a prediction after hard recovery");
         std::this_thread::sleep_for(std::chrono::milliseconds(sendInterval));
-        auto& hostTiming = following->timing.host.emplace();
-        hostTiming.sourceGapMs = sourceGap;
-        hostTiming.sendQueueWaitMs = queueWait;
+        EncodedVideoFrame workerFrame;
+        workerFrame.pipelineTiming.emplace();
+        if (sourceGap) workerFrame.timing.host.emplace().sourceGapMs = sourceGap;
+        host::Reply reply{};
+        reply.writePipelineTiming(workerFrame);
+        reply.readPipelineTiming(*following);
+        require(!reply.picked && following->pipelineTiming && following->timing.host
+                && following->timing.host->sourceGapMs == sourceGap, "Preserve the pipeline source interval across desktop IPC");
+        following->timing.host->sendQueueWaitMs = queueWait;
         host.sendDesktopFrame(*following);
         waitFor(controller, host, take, "Deliver a prediction with source timing after hard recovery");
         require(received->timing.host.has_value(), "Receive host frame timing");
         const auto& timing = *received->timing.host;
         const PresentationTiming presentation{.frame = received->timing, .outputGapMs = received->timing.arrivalGapMs};
-        if (sourceGap < 90) {
+        const bool cadence = sourceGap > 0 && sourceGap < 90;
+        if (cadence) {
             require(timing.sourceGapMs == sourceGap && presentation.confirmedSourceGapMs() == 0,
                 "Preserve short source intervals without reporting a source stall");
         } else if (expectSourceWait) {
@@ -213,7 +222,7 @@ void checkDecoderResetDuringLtr()
         }
         require(decoder.decode(*received).has_value(), "The recovered decoder continues presenting predictions");
         std::cout << "v2 source wait: sourceGap=" << sourceGap << " ms, sendQueueWait=" << queueWait
-            << " ms, wireGap=" << timing.sourceGapMs << " ms, event=" << (sourceGap < 90 ? "normal" : presentation.gapEvent()) << '\n';
+            << " ms, wireGap=" << timing.sourceGapMs << " ms, event=" << (cadence ? "normal" : presentation.gapEvent()) << '\n';
     }
     controller.setVideoPaused(true);
     waitFor(controller, host, [&] { return !host.needsDesktopFrame(); }, "Stop capture on minimize");

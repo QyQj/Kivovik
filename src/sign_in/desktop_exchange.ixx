@@ -45,6 +45,22 @@ struct Reply {
     CapturePipelineStats stats{};
     PipelineFrameTiming timing{};
     std::array<char, 256> error{};
+
+    void writePipelineTiming(const EncodedVideoFrame& frame)
+    {
+        if (!frame.pipelineTiming) return;
+        hasTiming = true;
+        timing = *frame.pipelineTiming;
+        // Pipeline output has no pickup event. Use its existing interval slot without changing the shared layout.
+        if (!picked && frame.timing.host) pickup.sourceGapMs = frame.timing.host->sourceGapMs;
+    }
+
+    void readPipelineTiming(EncodedVideoFrame& frame) const
+    {
+        if (!hasTiming) return;
+        frame.pipelineTiming = timing;
+        if (!picked) frame.timing.host.emplace().sourceGapMs = std::max(0, pickup.sourceGapMs);
+    }
 };
 
 inline constexpr std::uint32_t maxModes = 128;

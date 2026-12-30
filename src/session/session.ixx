@@ -104,6 +104,7 @@ struct SessionStatus {
     RecoveryStage recovery = RecoveryStage::none;
     int reconnectAttempts = 0;
     int recoverySeconds = 0;
+    bool waitingForUpgrade = false;
     CaptureState capture = CaptureState::released;
     bool listenEnabled = false;
     bool audioSharing = false;
@@ -135,8 +136,10 @@ struct SessionStatus {
     std::wstring message;
     std::wstring inputMessage;
     MouseMode mode = MouseMode::desktop;
+    InputBackend mouseBackend = InputBackend::unknown;
     bool cursorTurnAvailable = true;
     bool rawTurnAvailable = true;
+    std::uint32_t lockKeysRevision = 0; // Zero for legacy peers. Resample when the desktop resumes.
     VideoReceiveState videoReceiveState = VideoReceiveState::inactive;
     // Before the first settings result both peers use the original wire defaults.
     VideoSettings videoSettings{.capture = CaptureBackend::wgc};
@@ -193,6 +196,7 @@ public:
     void revoke(std::string_view deviceId);
     void forget(std::string_view deviceId);
     void disconnect();
+    bool prepareUpgrade();
     void retryConnection();
     void confirmRecoveryFrame(std::string_view traceId, std::chrono::steady_clock::time_point receivedAt);
 

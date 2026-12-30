@@ -12,7 +12,7 @@ inline constexpr wchar_t brokerName[] = L"KivovikWorker";
 
 bool validTicket(std::wstring_view value);
 std::wstring newTicket();
-ProcessId serviceProcess();
+ProcessId serviceProcess(const wchar_t* name = serviceName);
 bool serviceRunning(ProcessId pid);
 bool startBroker(std::wstring_view ticket);
 std::wstring serviceSid();
@@ -34,6 +34,7 @@ private:
 };
 
 enum class Desktop : std::uint32_t { waiting, signIn, user };
+enum class EndRequest : std::uint32_t { none, disconnect, upgrade };
 enum class DisplayStatus : std::uint32_t { idle, requested, starting, running, restoring, restored, failed };
 
 struct DisplayRequest {
@@ -64,10 +65,11 @@ struct Connection {
     std::array<char, 64> trace{};
     std::atomic_bool traceReady{};
     DisplayRequest display;
+    std::atomic<EndRequest> endRequest{};
 };
 
 static_assert(std::atomic_uint64_t::is_always_lock_free && std::atomic_uint32_t::is_always_lock_free
-    && std::atomic<Desktop>::is_always_lock_free && std::atomic<DisplayStatus>::is_always_lock_free);
+    && std::atomic<EndRequest>::is_always_lock_free && std::atomic<Desktop>::is_always_lock_free && std::atomic<DisplayStatus>::is_always_lock_free);
 
 class ConnectionLink {
 public:

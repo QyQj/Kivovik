@@ -18,12 +18,7 @@
 
 function Move-LegacyInstall($Services) {
     Test-LegacyLayout
-    foreach ($service in $Services) {
-        $command = '"{0}\{1}.exe"' -f $homeDir,$service.Name
-        if ($service.PathName -eq $command) { continue }
-        $result = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{ PathName = $command }
-        if ($result.ReturnValue) { throw "无法更新 $($service.Name) 的服务路径。($($result.ReturnValue))" }
-    }
+    Update-ServiceDirectory $Services
     foreach ($name in 'Kivovik.ini','logs') {
         if (Test-Path -LiteralPath "$legacyDir\$name") {
             Move-Item -LiteralPath "$legacyDir\$name" -Destination $homeDir
@@ -39,7 +34,8 @@ function Move-LegacyInstall($Services) {
     # Only remove files shipped by the package. Leave any user-created files in place.
     $files = @(Get-Content -LiteralPath "$PSScriptRoot\RuntimeFiles.txt" -Encoding UTF8 |
         ForEach-Object { $_.Split('|')[0] })
-    $files += 'KivovikDisplay.exe','KivovikUser.exe','Update.ps1','unins000.exe','unins000.dat','unins000.msg'
+    Remove-LegacyComponents $legacyDir
+    $files += 'KivovikDisplay.exe','KivovikUser.exe','Update.ps1','KivovikService.exe','KivovikWorker.exe','KivovikStream.exe'
     foreach ($file in $files) {
         if ($file -eq 'Kivovik.exe') { continue }
         $path = Join-Path $legacyDir $file

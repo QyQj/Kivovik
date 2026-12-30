@@ -19,6 +19,33 @@ std::wstring trayCommand()
 }
 }
 
+bool upgradeRequested()
+{
+    // Setup registers the target PID only while stopping a verified installation.
+    const auto name = std::format(L"Upgrade{}", GetCurrentProcessId());
+    wchar_t stamp[24]{};
+    DWORD bytes = sizeof(stamp);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, LR"(SOFTWARE\Kivovik)", name.c_str(), RRF_RT_REG_SZ,
+                     nullptr, stamp, &bytes) != ERROR_SUCCESS) return false;
+    wchar_t* end{};
+    const auto requested = std::wcstoull(stamp, &end, 10);
+    if (!requested || *end) return false;
+    FILETIME created{}, exited{}, kernel{}, user{}, now{};
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return false;
+    GetSystemTimeAsFileTime(&now);
+    return requested >= std::bit_cast<ULONGLONG>(created)
+        && std::bit_cast<ULONGLONG>(now) - requested < 60ULL * 10'000'000;
+}
+
+bool canResumeTray(std::string_view owner)
+{
+    TOKEN_ELEVATION elevation{};
+    DWORD bytes{};
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenElevation, &elevation, sizeof(elevation), &bytes)
+        || elevation.TokenIsElevated) return false;
+    return currentOwner() == std::wstring(owner.begin(), owner.end());
+}
+
 bool trayStartupEnabled()
 {
     wchar_t value[MAX_PATH + 1]{};

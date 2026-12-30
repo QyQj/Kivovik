@@ -145,10 +145,7 @@ private:
         reply.markedLtrSlot = frame->markedLtrSlot;
         reply.ltrToken = frame->ltrToken;
         reply.budget = frame->appliedBudget.value_or(congestion::RateDecision{});
-        if (frame->pipelineTiming) {
-            reply.hasTiming = true;
-            reply.timing = *frame->pipelineTiming;
-        }
+        reply.writePipelineTiming(*frame);
         data.produced = slot + 1;
         return reply;
     }

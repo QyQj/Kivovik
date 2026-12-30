@@ -91,21 +91,24 @@ void checkAutomaticPointerMode()
         reset();
         step(0, true);
         press(1);
-        require(step(16) == desktop, "Observe a single local hide after right press");
+        require(step(16) == desktop, "A single hidden sample is insufficient");
         p.mouse = evidence;
-        require(step(32) == desktop, "Cancel visibility evidence on device loss");
-        p.mouse = MouseEvidence::local;
-        require(step(48) == desktop && step(64) == desktop,
-            "Restoring a mouse must not revive a hide from before device loss");
-        p.clip = {960, 540, 961, 541};
-        require(step(80) == desktop && step(96) == game, "New lock evidence can still confirm a turn");
+        require(step(32) == game, "Device changes do not cancel a remote right turn");
 
         reset();
         p.mouse = evidence;
         step(0, true);
         press(1);
-        for (int i = 16; i <= 336; i += 16)
-            require(step(i) == desktop, "No fast turn with only absence or virtual device evidence");
+        require(step(16) == desktop && step(32) == game,
+            "Right press followed by hiding needs neither a physical mouse nor a cursor lock");
+
+        reset();
+        p.mouse = evidence;
+        step(0, true);
+        require(step(16) == desktop, "Hiding alone is not a right turn");
+        press(20);
+        for (int i = 32; i <= 336; i += 16)
+            require(step(i) == desktop, "An already hidden cursor is not a new right turn");
         p.clip = {960, 540, 961, 541};
         require(step(352) == desktop && step(368) == game, "Explicit lock allows a turn without a physical mouse");
         p.suppressed = true;

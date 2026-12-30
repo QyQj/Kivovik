@@ -47,6 +47,7 @@ ApplicationWindow {
         target: root.systemTray
         function onRestoreRequested() { root.restoreMain() }
         function onDisconnectRequested() { root.appBridge.disconnectSession() }
+        function onMaintenanceRequested() { root.appBridge.prepareUpgrade() }
         function onAvailableChanged() {
             if (!root.systemTray.available && !root.visible)
                 root.showMinimized()

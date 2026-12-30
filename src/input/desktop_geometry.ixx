@@ -58,15 +58,15 @@ struct DesktopGeometry {
             static_cast<int>(std::clamp<std::int64_t>(std::int64_t{origin.y} + dy, shared.top, shared.bottom - 1))};
     }
 
-    constexpr std::optional<PixelPoint> injection(PixelPoint p) const
+    constexpr std::optional<PixelPoint> injection(PixelPoint p, int range = 65536) const
     {
-        if (!valid() || !shared.contains(p)) return {};
-        const auto axis = [](int position, int origin, std::int64_t size) {
+        if (!valid() || !shared.contains(p) || desktop.width() > range || desktop.height() > range) return {};
+        const auto axis = [range](int position, int origin, std::int64_t size) {
             // A rounded-down center can fall in the preceding pixel on very wide desktops.
-            // Keep at least ceil(offset * 65536 / size), the first code inside this pixel.
+            // Keep at least ceil(offset * range / size), the first code inside this pixel.
             const auto offset = position - std::int64_t{origin};
-            const auto bias = std::max<std::int64_t>(32768, size - 1);
-            return static_cast<int>((offset * 65536 + bias) / size);
+            const auto bias = std::max<std::int64_t>(range / 2, size - 1);
+            return static_cast<int>((offset * range + bias) / size);
         };
         return PixelPoint{axis(p.x, desktop.left, desktop.width()), axis(p.y, desktop.top, desktop.height())};
     }

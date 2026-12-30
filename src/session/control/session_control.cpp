@@ -30,10 +30,14 @@ QByteArray session_detail::Context::decodeHex(const QJsonObject& object, const c
 
 QString session_detail::Context::hexField(const QByteArray& bytes) { return QString::fromLatin1(bytes.toHex()); }
 
+static QByteArray controlLine(const QJsonObject& message)
+{
+    return QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n';
+}
+
 void session_detail::Context::sendControl(QJsonObject message)
 {
-    auto line = QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n';
-    if (!writeControl(line)) return finish(L"本地控制通道已关闭。");
+    if (!writeControl(controlLine(message))) return finish(L"本地控制通道已关闭。");
     lastControlWrite = Clock::now();
 }
 
@@ -80,7 +84,7 @@ void session_detail::Context::setup(QSslSocket* socket, bool accepting)
     QObject::connect(socket, &QSslSocket::encrypted, this, [this] { encrypted(); });
     QObject::connect(socket, &QSslSocket::readyRead, this, [this] { readControl(); });
     QObject::connect(socket, &QSslSocket::errorOccurred, this, [this, socket](QAbstractSocket::SocketError error) {
-        if (transport != socket) return;
+        if (transport != socket || (awaitingUpgradeAck && error == QAbstractSocket::SocketTimeoutError)) return;
         if (error == QAbstractSocket::SslHandshakeFailedError || error == QAbstractSocket::SslInvalidUserDataError
             || error == QAbstractSocket::SslInternalError)
             finish(socket->errorString().toStdWString());
@@ -135,6 +139,7 @@ void session_detail::Context::encrypted()
     QJsonObject hello{{"type", "hello"}, {"version", streamSessionVersion},
                       {"name", QString::fromStdWString(localName)}, {"canReconnect", true},
                       {"commit", hexField(commitment(localFingerprint, localSecret))}};
+    hello.insert("upgradeWait", true);
     hello.insert("paired", store.contains(peerGroup() + "name"));
     hello.insert("clipboard", 1);
     hello.insert("directFiles", 1);
@@ -192,6 +197,26 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
     const auto type = message.value("type").toString();
     if (type == "deny") {
         finish(message.value("ended").toBool() ? L"对端已结束会话。" : L"对端取消了配对或拒绝了控制请求。");
+        return true;
+    }
+    // While setup waits for the receipt, don't let an in-flight command take input again.
+    if (awaitingUpgradeAck && type != "upgradeAck") return true;
+    if (type == "hostUpgrading" || type == "upgradeAck") {
+        if (!peerUpgradeWait || phase != Phase::input || view.traceId.empty()
+            || message.value("trace").toString() != QString::fromStdString(view.traceId)) return false;
+        if (type == "upgradeAck") {
+            if (!incoming || !awaitingUpgradeAck) return false;
+            // No command following the receipt may reacquire input on the old connection.
+            finish(L"被控端正在升级。", true);
+            return true;
+        }
+        if (incoming || view.state != SessionState::controlling) return false;
+        // Setup may already have closed its socket. A failed receipt must not erase
+        // the authenticated notice or convert the interruption into a normal outage.
+        transport->disconnect(this);
+        if (!writeControl(controlLine({{"type", "upgradeAck"}, {"trace", message.value("trace")}})))
+            recordStreamEvent(false, view.traceId, {{"event", "upgrade_ack_write_failed"}});
+        transportLost(L"被控端正在升级，等待重新连接。", true);
         return true;
     }
     if (type == "ping") {
@@ -287,6 +312,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         if (remoteCommitment.isEmpty() || name.isEmpty() || name.size() > 63 || localSecret.isEmpty())
             return false;
         peerCanReconnect = message.value("canReconnect").toBool();
+        peerUpgradeWait = peerCanReconnect && message.value("upgradeWait").toBool();
         // Older peers did not send this hint. Only a local saved identity can authorize automatic approval.
         peerHasPairing = message.value("paired").toBool(true);
         peerClipboard = message.value("clipboard").toInt() == 1;
@@ -366,6 +392,14 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         view.signInDesktop = signIn;
         updateDesktopMessage();
         view.signInError = signIn ? message.value("error").toString().left(256).toStdWString() : std::wstring{};
+        return true;
+    }
+    if (type == "mouseBackend" && !incoming && phase == Phase::input) {
+        if (view.capture != CaptureState::captured || inputPaused || view.signInDesktop
+            || message.value("generation").toInteger(-1) != inputGeneration.load()) return true;
+        const auto backend = message.value("backend").toString();
+        if (backend == "umdf2") view.mouseBackend = InputBackend::umdf;
+        else if (backend == "SendInput") view.mouseBackend = InputBackend::windows;
         return true;
     }
     if (type == "input" && phase == Phase::input) return handleInputControl(message);

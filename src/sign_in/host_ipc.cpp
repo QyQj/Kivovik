@@ -53,9 +53,9 @@ std::wstring newTicket()
     return text;
 }
 
-ProcessId serviceProcess()
+ProcessId serviceProcess(const wchar_t* name)
 {
-    const auto service = openService(serviceName, SERVICE_QUERY_STATUS);
+    const auto service = openService(name, SERVICE_QUERY_STATUS);
     SERVICE_STATUS_PROCESS status{};
     DWORD bytes{};
     if (service && QueryServiceStatusEx(service.get(), SC_STATUS_PROCESS_INFO,

@@ -16,11 +16,11 @@ import std;
 
 namespace kivovik::startup {
 namespace {
-QDir programDirectory()
+std::optional<QDir> registeredDirectory(const wchar_t* name)
 {
     wchar_t installed[32768]{};
     DWORD bytes = sizeof(installed);
-    const auto result = RegGetValueW(HKEY_LOCAL_MACHINE, LR"(SOFTWARE\Kivovik)", L"InstallDirectory",
+    const auto result = RegGetValueW(HKEY_LOCAL_MACHINE, LR"(SOFTWARE\Kivovik)", name,
                                      RRF_RT_REG_SZ, nullptr, installed, &bytes);
     if (result == ERROR_SUCCESS) {
         const QDir directory(QString::fromWCharArray(installed));
@@ -30,11 +30,32 @@ QDir programDirectory()
     if (result != ERROR_FILE_NOT_FOUND && result != ERROR_PATH_NOT_FOUND)
         throw std::runtime_error("无法读取 Kivovik 安装目录。");
 
+    return {};
+}
+
+QDir systemDirectory(REFKNOWNFOLDERID folder)
+{
     PWSTR path{};
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, nullptr, &path)))
-        throw std::runtime_error("找不到 Program Files。");
+    if (FAILED(SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, nullptr, &path)))
+        throw std::runtime_error("找不到 Windows 程序目录。");
     const auto freePath = qScopeGuard([&] { CoTaskMemFree(path); });
     return QDir(QDir(QString::fromWCharArray(path)).filePath("Kivovik"));
+}
+
+QDir programDirectory()
+{
+    if (const auto client = registeredDirectory(L"InstallDirectory")) return *client;
+    return systemDirectory(FOLDERID_ProgramFiles);
+}
+
+std::optional<QDir> serviceDirectory()
+{
+    const auto location = registeredDirectory(L"ServiceDirectory");
+    if (!location) return {};
+    const auto machine = systemDirectory(FOLDERID_ProgramFilesCommon);
+    if (location->absolutePath().compare(machine.absolutePath(), Qt::CaseInsensitive))
+        throw std::runtime_error("服务目录无效，请重新安装 Kivovik。");
+    return machine;
 }
 
 using FileHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
@@ -181,10 +202,20 @@ bool installedRuntime()
     return QDir(QCoreApplication::applicationDirPath()) == programDirectory();
 }
 
+std::filesystem::path hostSettingsExecutable()
+{
+    const auto machine = serviceDirectory();
+    const auto path = machine ? machine->filePath("Kivovik.exe") : QCoreApplication::applicationFilePath();
+    return QDir::toNativeSeparators(path).toStdWString();
+}
+
 std::wstring preferencesDirectory()
 {
-    const QDir program(QCoreApplication::applicationDirPath());
-    if (sign_in::bootOwner() && program == programDirectory()) {
+    const auto client = programDirectory();
+    QDir program(QCoreApplication::applicationDirPath());
+    // The settings helper lives beside the services but keeps the original client preferences.
+    if (program != client && program == systemDirectory(FOLDERID_ProgramFilesCommon)) program = client;
+    if (sign_in::bootOwner() && program == client) {
         wchar_t path[32768]{};
         DWORD bytes = sizeof(path);
         if (!RegGetValueW(HKEY_LOCAL_MACHINE, host::settingsKey, L"PreferencesDirectory", RRF_RT_REG_SZ,
@@ -199,9 +230,13 @@ std::wstring preferencesDirectory()
 std::wstring installFiles()
 {
     const QDir source(QCoreApplication::applicationDirPath());
-    const QStringList required{"Kivovik.exe", "KivovikService.exe", "KivovikStream.exe", "KivovikWorker.exe", "Qt6Core.dll", "Qt6Network.dll",
-                               "Qt6Gui.dll", "Qt6Qml.dll", "Qt6Quick.dll", "Qt6QuickControls2.dll",
-                               "qml/QtQuick/Controls/FluentWinUI3/qmldir", "platforms/qwindows.dll", "tls/qschannelbackend.dll"};
+    const auto machine = serviceDirectory();
+    if (machine && source != *machine)
+        throw std::runtime_error("请使用已安装的 Kivovik 设置无人值守。");
+    QStringList required{"Kivovik.exe", "KivovikService.exe", "KivovikStream.exe", "KivovikWorker.exe",
+                         "Qt6Core.dll", "Qt6Network.dll", "Qt6Gui.dll", "Qt6Qml.dll", "Qt6Quick.dll",
+                         "Qt6QuickControls2.dll", "platforms/qwindows.dll", "tls/qschannelbackend.dll"};
+    if (!machine) required.append("qml/QtQuick/Controls/FluentWinUI3/qmldir");
     for (const auto& file : required)
         if (!QFile::exists(source.filePath(file)))
             throw std::runtime_error("缺少 " + file.toStdString() + "，请使用完整的 Kivovik 安装包。");
@@ -210,6 +245,9 @@ std::wstring installFiles()
         if (source.entryList({QString::fromLatin1(family) + "-*.dll"}, QDir::Files).isEmpty())
             throw std::runtime_error(std::format("缺少 {} 运行库，请使用完整的 Kivovik 安装包。", family));
     }
+    // Setup installs the service runtime directly. Never copy a writable client into it.
+    if (machine) return QDir::toNativeSeparators(machine->absolutePath()).toStdWString();
+
     const auto target = programDirectory();
     const auto directory = QDir::toNativeSeparators(target.absolutePath()).toStdWString();
     const auto parents = holdInstallParents(directory);

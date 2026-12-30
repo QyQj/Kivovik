@@ -56,7 +56,17 @@ MotionFields unpackMotionPacket(std::span<const std::byte> data)
     return {ntohl(words[1]), ntohl(words[2]), ntohl(words[3]), ntohl(words[4]), ntohl(words[5])};
 }
 
-bool keyboard(InputKind kind) { return kind == InputKind::keyDown || kind == InputKind::keyUp; }
+bool keyboard(InputKind kind)
+{
+    return kind == InputKind::keyDown || kind == InputKind::keyUp || kind == InputKind::lockKeys;
+}
+
+bool wireInput(InputEvent event, bool lockKeys)
+{
+    return (event.kind >= InputKind::absoluteMove && event.kind <= InputKind::wheel)
+        || (lockKeys && validLockKeys(event));
+}
+
 bool movement(InputKind kind) { return kind == InputKind::relativeMove || kind == InputKind::absoluteMove; }
 
 bool rightEdge(const InputEvent& event)
@@ -117,7 +127,7 @@ struct InputLink::Impl {
     std::uint32_t txMouseMessages = 0, txPositionSeq = 0;
     std::optional<InputEvent> lastPosition;
     DesktopPositions rxPositions;
-    std::atomic<bool> cursorTurnFences{};
+    std::atomic<bool> cursorTurnFences{}, lockKeys{};
     std::uint32_t txRightEdges = 0, rxRightEdges = 0;
     std::deque<MotionFields> pendingRelative;
     bool hasTxRel = false;
@@ -415,10 +425,9 @@ struct InputLink::Impl {
                     return;
                 }
                 const auto kind = static_cast<InputKind>(ntohl(fields[0]));
-                if (kind < InputKind::absoluteMove || kind > InputKind::wheel || keyboard(kind) != (channel == 1))
-                    continue;
                 const InputEvent event{kind, std::bit_cast<std::int32_t>(ntohl(fields[1])),
                                        std::bit_cast<std::int32_t>(ntohl(fields[2])), ntohl(fields[3])};
+                if (keyboard(kind) != (channel == 1) || !wireInput(event, hostSide && lockKeys)) continue;
                 if (event.modeGeneration < firstGeneration) {
                     // KCP still counts this message in the position stream even though it belonged to the old desktop.
                     if (cursorTurnFences && rightEdge(event)) advanceRightEdge();
@@ -629,11 +638,12 @@ std::uint16_t InputLink::open(std::string_view localIpv4, std::string_view peerI
     }
 }
 
-void InputLink::setPeerPort(std::uint16_t port, bool desktopPositions, bool cursorTurnFences)
+void InputLink::setPeerPort(std::uint16_t port, bool desktopPositions, bool cursorTurnFences, bool lockKeys)
 {
     if (auto link = impl.load()) {
         link->desktopPositions = desktopPositions;
         link->cursorTurnFences = cursorTurnFences;
+        link->lockKeys = lockKeys;
         link->peerPort = port;
     }
 }
@@ -709,7 +719,7 @@ void InputLink::close()
 bool InputLink::send(InputEvent event, RawMouseSample raw)
 {
     auto link = impl.load();
-    if (!link || event.kind < InputKind::absoluteMove || event.kind > InputKind::wheel) return false;
+    if (!link || !wireInput(event, !link->hostSide && link->lockKeys)) return false;
     std::lock_guard lock(link->queueMutex);
     auto& queue = link->outbound;
     if (link->stopping || link->failed || !link->peerPort) return false;

@@ -18,7 +18,8 @@ using namespace kivovik::host;
 using Clock = std::chrono::steady_clock;
 
 static_assert(offsetof(PipelineFrameTiming, submitLock) == 72);
-static_assert(sizeof(MouseInjection) == 40 && offsetof(MouseInjection, skipped) == 36);
+static_assert(sizeof(MouseInjection) == 40 && offsetof(MouseInjection, skipped) == 36
+    && offsetof(MouseInjection, backend) == 37);
 
 struct DesktopClient::Impl {
     std::shared_ptr<ConnectionLink> link;
@@ -381,7 +382,7 @@ std::optional<EncodedVideoFrame> DesktopClient::capture(VideoSettings settings, 
     frame.markedLtrSlot = static_cast<std::int8_t>(reply.markedLtrSlot);
     frame.ltrToken = reply.ltrToken;
     if (reply.hasBudget) frame.appliedBudget = reply.budget;
-    if (reply.hasTiming) frame.pipelineTiming = reply.timing;
+    reply.readPipelineTiming(frame);
     const auto& payload = data.video[slot % data.video.size()];
     frame.bytes.assign(payload.begin(), payload.begin() + reply.payloadSize);
     data.consumed = slot + 1;

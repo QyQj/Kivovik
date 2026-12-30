@@ -15,6 +15,7 @@ Item {
         property bool sharing: false
         signal restoreRequested()
         signal disconnectRequested()
+        signal maintenanceRequested()
         function updateStatus(connected, hosting) {
             active = connected
             sharing = hosting
@@ -32,6 +33,7 @@ Item {
         property bool capturing: false
         property bool inputEngaged: false
         property bool gameMouse: false
+        property string mouseBackend: ""
         property bool pairing: false
         property bool authorizing: false
         property bool listening: false
@@ -96,6 +98,7 @@ Item {
             videoRequest = ["virtual", width, height, milliHz, bits, hdr, privacy]
         }
         property int disconnects: 0
+        property int maintenanceRequests: 0
         property int releases: 0
         property int resumes: 0
         property bool minimized: false
@@ -162,6 +165,12 @@ Item {
         property int clicks: 0
         property point lastPointer
         property point releasePosition
+        property point wheelPosition
+        property point wheelDelta
+        function wheel(vertical, horizontal) {
+            wheelPosition = lastPointer
+            wheelDelta = Qt.point(horizontal, vertical)
+        }
         function pointer(x, y) {
             moves++
             lastPointer = Qt.point(x, y)
@@ -186,6 +195,7 @@ Item {
             releases++
         }
         function disconnectSession() { disconnects++ }
+        function prepareUpgrade() { maintenanceRequests++ }
         function setRemoteMinimized(value) { minimized = value }
         function toggleFullScreen(window) {
             if (window.visibility === Window.FullScreen)
@@ -224,6 +234,7 @@ Item {
             bridge.fits = 0
             bridge.recoveryStage = ""
             bridge.pairing = bridge.authorizing = bridge.gameMouse = false
+            bridge.mouseBackend = ""
             bridge.disconnects = bridge.releases = bridge.resumes = 0
             tray.available = true
             tray.exiting = false
@@ -694,6 +705,16 @@ Item {
                 mouseRelease(area, 160, 120)
                 fuzzyCompare(bridge.releasePosition.x, 160, 1)
                 fuzzyCompare(bridge.releasePosition.y, 120, 1)
+                mouseWheel(area, 140, 90, 120, -120)
+                compare(bridge.wheelDelta, Qt.point(120, -120))
+                fuzzyCompare(bridge.wheelPosition.x, 140, 1)
+                fuzzyCompare(bridge.wheelPosition.y, 90, 1)
+                bridge.gameMouse = true
+                const moves = bridge.moves
+                mouseWheel(area, 120, 80, 0, 120)
+                compare(bridge.wheelDelta, Qt.point(0, 120))
+                compare(bridge.moves, moves)
+                bridge.gameMouse = false
                 bridge.capturing = bridge.inputEngaged = false
             }
         }
@@ -885,6 +906,33 @@ Item {
             tryCompare(center, "compact", false)
         }
 
+        function test_connectionMouseBackend() {
+            connectAs(true)
+            remote.showNormal()
+            tryCompare(remote, "visibility", Window.Windowed)
+            remote.width = remote.minimumWidth
+            remote.detailsOpen = true
+            const label = findChild(remote, "connectionMouseMode")
+            verify(!!label, "Mouse mode in connection details")
+            tryCompare(label, "visible", false)
+            bridge.inputEngaged = bridge.capturing = true
+            tryCompare(label, "visible", true)
+            compare(label.text, qsTr("桌面指针"))
+            bridge.mouseBackend = "SendInput"
+            compare(label.text, qsTr("桌面指针 · SendInput"))
+            tryVerify(() => label.width > 0 && label.contentWidth <= label.width)
+            bridge.mouseBackend = "umdf2"
+            compare(label.text, qsTr("桌面指针 · 虚拟鼠标"))
+            bridge.mouseBackend = ""
+            bridge.gameMouse = true
+            compare(label.text, qsTr("游戏鼠标"))
+            bridge.mouseBackend = "umdf2"
+            compare(label.text, qsTr("游戏鼠标 · 虚拟鼠标"))
+            bridge.mouseBackend = "SendInput"
+            compare(label.text, qsTr("游戏鼠标 · SendInput"))
+            bridge.inputEngaged = bridge.capturing = false
+            tryCompare(label, "visible", false)
+        }
         function test_connectionDetailsInput() {
             connectAs(true)
             tryCompare(remote, "active", true)
@@ -1136,6 +1184,13 @@ Item {
             tray.disconnectRequested()
             compare(bridge.disconnects, 1)
         }
+        function test_upgradeDoesNotEndSession() {
+            connectAs(false)
+            const prior = bridge.maintenanceRequests
+            tray.maintenanceRequested()
+            compare(bridge.maintenanceRequests, prior + 1)
+            compare(bridge.disconnects, 0)
+        }
         function test_hiddenApprovalAndNoTray() {
             main.close()
             tryCompare(main, "visible", false)
@@ -1209,7 +1264,7 @@ Item {
             tryCompare(hint, "visible", false)
             compare(remote.sessionShown, true)
             verify(!findChild(remote, "recoveryOverlay"))
-            for (const stage of ["waiting", "reconnecting", "restoring"]) {
+            for (const stage of ["waiting", "upgrading", "reconnecting", "restoring"]) {
                 bridge.recoveryStage = stage
                 bridge.statusChanged()
                 const overlay = findChild(remote, "recoveryOverlay")
@@ -1225,10 +1280,13 @@ Item {
             compare(remote.visibility, Window.FullScreen)
             compare(bridge.disconnects, 0)
         }
-        function test_closeDuringRecovery() {
+        function test_closeDuringRecovery_data() {
+            return [{tag: "network", stage: "waiting"}, {tag: "upgrade", stage: "upgrading"}]
+        }
+        function test_closeDuringRecovery(data) {
             connectAs(true)
             bridge.controlling = false
-            bridge.recoveryStage = "waiting"
+            bridge.recoveryStage = data.stage
             bridge.statusChanged()
             remote.close()
             tryCompare(bridge, "disconnects", 1)

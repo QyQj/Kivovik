@@ -670,13 +670,20 @@ void checkInputLanes()
     const auto channels = stream::deriveSessionKeys(std::as_bytes(std::span(keys)));
     stream::PacketProtection inspect(channels.inputH2C, channels.inputC2H);
     std::vector<InputKind> delivered;
+    std::vector<int> masks;
+    Playback playback([&](InputEvent event) {
+        masks.push_back(event.x);
+        return event.kind == InputKind::lockKeys;
+    });
     bool dropped = false;
     bool holdMouse = true;
     QByteArray oldClick;
     int packets = 0;
     const auto pump = [&] {
-        require(controller.service([](InputEvent) {}) && host.service([&](InputEvent e) { delivered.push_back(e.kind); }),
-                "Service independent input lanes");
+        require(controller.service([](InputEvent) {}) && host.service([&](InputEvent e) {
+            delivered.push_back(e.kind);
+            if (e.kind == InputKind::lockKeys) require(playback.apply(e), "Apply a negotiated lock target");
+        }), "Service independent input lanes");
         while (relay.hasPendingDatagrams()) {
             const auto datagram = relay.receiveDatagram();
             ++packets;
@@ -704,15 +711,34 @@ void checkInputLanes()
         }
         require(ready(), "Deliver input before the loopback deadline");
     };
+    require(!controller.send({InputKind::lockKeys, 0}), "Legacy capture cannot send lock targets");
+    controller.setPeerPort(relay.localPort(), false, false, true);
+    require(controller.send({InputKind::lockKeys, 1}), "Send a target to a peer that has not negotiated it");
     require(controller.send({InputKind::buttonDown, 1}), "Queue mouse press");
     until([&] { return dropped; });
     require(controller.send({InputKind::keyDown, 30}) && controller.send({InputKind::keyUp, 30}), "Queue keyboard edges");
     until([&] { return delivered.size() >= 2; });
     require(delivered == std::vector{InputKind::keyDown, InputKind::keyUp}, "Mouse loss must not delay key release");
+    require(masks.empty(), "Ignore lock targets until both peers support them");
+    host.setPeerPort(relay.localPort(), false, false, true);
+    require(!host.send({InputKind::lockKeys, 1}) && !controller.send({InputKind::cursorDelta, 1})
+            && !controller.send({InputKind::rawTurn, 2}), "Lock state is one-way and local motion stays local");
+    for (const auto invalid : {InputEvent{InputKind::lockKeys, -1}, InputEvent{InputKind::lockKeys, 4},
+                               InputEvent{InputKind::lockKeys, 1, 1}})
+        require(!controller.send(invalid) && !playback.apply(invalid), "Reject invalid lock target fields");
+    delivered.clear();
+    require(controller.send({InputKind::lockKeys, 3}) && controller.send({InputKind::lockKeys, 3})
+            && controller.send({InputKind::keyDown, 30}) && controller.send({InputKind::keyUp, 30})
+            && controller.send({InputKind::lockKeys, 0}), "Queue repeated targets and a key in one lane");
+    until([&] { return delivered.size() >= 5; });
+    require(delivered == std::vector{InputKind::lockKeys, InputKind::lockKeys, InputKind::keyDown,
+                                     InputKind::keyUp, InputKind::lockKeys} && playback.releaseAll()
+            && masks == std::vector{3, 3, 0}, "Keep target order without retaining a pressed lock key");
+    delivered.clear();
     holdMouse = false;
     require(controller.send({InputKind::buttonUp, 1}), "Queue mouse release after loss");
-    until([&] { return delivered.size() >= 4; });
-    require(delivered[2] == InputKind::buttonDown && delivered[3] == InputKind::buttonUp, "Repair mouse edges in order");
+    until([&] { return delivered.size() >= 2; });
+    require(delivered[0] == InputKind::buttonDown && delivered[1] == InputKind::buttonUp, "Repair mouse edges in order");
     const auto settle = std::chrono::steady_clock::now() + 250ms;
     while (std::chrono::steady_clock::now() < settle) { pump(); std::this_thread::sleep_for(2ms); }
     const auto before = packets;
@@ -722,6 +748,7 @@ void checkInputLanes()
     host.discardDesktopInput(3);
     delivered.clear();
     require(controller.send({InputKind::buttonDown, 2, 0, 2})
+            && controller.send({InputKind::lockKeys, 2, 0, 2})
             && controller.send({InputKind::keyDown, 30, 0, 2})
             && controller.send({InputKind::buttonUp, 2, 0, 3})
             && controller.send({InputKind::keyUp, 30, 0, 3}), "Send delayed input across a desktop change");

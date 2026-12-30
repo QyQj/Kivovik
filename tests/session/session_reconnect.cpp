@@ -28,8 +28,14 @@ void checkSessionReconnect()
     };
     Session controller(L"reconnect-controller", {}, AuthorizationPolicy::automatic, devices);
     std::atomic<bool> keyHeld = false;
+    std::atomic<int> locksAtFirstKey{-1};
+    int lockMask = 0;
     Session host(L"reconnect-host", [&](InputEvent event) {
-        if (event.kind == InputKind::keyDown) keyHeld = true;
+        if (event.kind == InputKind::lockKeys) lockMask = event.x;
+        if (event.kind == InputKind::keyDown) {
+            locksAtFirstKey = lockMask;
+            keyHeld = true;
+        }
         if (event.kind == InputKind::keyUp) keyHeld = false;
         return true;
     }, AuthorizationPolicy::explicitApproval, devices);
@@ -200,7 +206,65 @@ void checkSessionReconnect()
     require(controller.status().state == SessionState::idle && controller.status().recovery == RecoveryStage::none,
             "Cancellation clears the plan and ignores stale retry actions");
 
-    for (const bool confirmed : {false, true}) {
+    const auto startUpgrade = [&] {
+        controller.connect({"127.0.0.1", target}, host.deviceId());
+        waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Start a paired host before upgrade");
+        require(!controller.prepareUpgrade(), "A controller upgrade cannot ask its peer to wait");
+        capture(controller, host);
+        controller.sendInput({InputKind::keyDown, 0x1e});
+        waitFor(controller, host, [&] { return keyHeld.load(); }, "Hold a key while installing");
+        const auto trace = controller.status().traceId;
+        require(host.prepareUpgrade(), "Notify the paired controller before upgrading");
+        require(!host.prepareUpgrade(), "Do not send a second notice after leaving the session");
+        require(!keyHeld && !host.status().listenEnabled, "Stop accepting input and connections before setup");
+        waitFor(controller, host, [&] { return controller.status().waitingForUpgrade; }, "See planned downtime");
+        require(controller.status().recovery == RecoveryStage::waiting && controller.status().recoverySeconds > 290
+                && !controller.startFiles({}) && !controller.status().audioActive, "Use a separate upgrade budget");
+        return trace;
+    };
+    waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "Release cancelled session");
+    const auto upgradeTrace = startUpgrade();
+    require(host.setListening(true, target, ListenScope::loopback), "Resume listening after installation");
+    waitFor(controller, host, [&] { return controller.status().recovery == RecoveryStage::restoring
+        && host.needsDesktopFrame(); }, "Automatically reconnect after upgrade");
+    require(!controller.status().waitingForUpgrade, "Clear the upgrade label after authentication");
+    controller.confirmRecoveryFrame(upgradeTrace, std::chrono::steady_clock::now());
+    require(controller.status().recovery == RecoveryStage::restoring, "Reject a frame from before upgrade");
+    controller.confirmRecoveryFrame(controller.status().traceId, receive());
+    require(controller.status().recovery == RecoveryStage::none, "Present the new host before taking input");
+    capture(controller, host);
+    require(controller.status().lockKeysRevision != 0, "Renegotiate the lock-key state after upgrade");
+    locksAtFirstKey = -1;
+    controller.sendInput({InputKind::lockKeys, 3, 0, controller.status().lockKeysRevision});
+    controller.sendInput({InputKind::keyDown, 0x1e});
+    waitFor(controller, host, [&] { return keyHeld.load(); }, "Type immediately after resynchronizing Caps and Num");
+    require(locksAtFirstKey == 3, "Apply both toggles before the first letter on the new desktop");
+    controller.disconnect();
+    waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "Close restored session");
+    host.setListening(false);
+    {
+        // Keep the controller's event loop active during the host's receipt window.
+        SessionService installer(L"reconnect-host", {}, [](VideoSettings, VideoCaptureRate) -> std::optional<EncodedVideoFrame> {
+            return {};
+        });
+        installer.call([&](Session& peer) {
+            require(peer.setListening(true, target, ListenScope::loopback), "Open a background host for installation");
+            peer.setAudioSharing(false);
+        });
+        controller.connect({"127.0.0.1", target}, installer.deviceId());
+        waitFor(controller, host, [&] { return !installer.snapshot().status.traceId.empty(); }, "Start a background stream");
+        installer.post([](Session& peer) { peer.prepareUpgrade(); });
+        waitFor(controller, host, [&] { return controller.status().waitingForUpgrade; }, "Acknowledge planned shutdown");
+        const auto stopped = installer.snapshot().status;
+        require(stopped.state == SessionState::idle && !stopped.listenEnabled, "End the background session before setup");
+    }
+    controller.disconnect();
+    controller.retryConnection();
+    controller.update();
+    require(controller.status().state == SessionState::idle && !controller.status().waitingForUpgrade
+            && !controller.status().reconnectAttempts, "Closing during upgrade cancels all redials");
+
+    const auto privacyInterruption = [&](bool confirmed, bool upgrading) {
         {
             Session interrupted(L"reconnect-host");
             const auto privatePort = freePort();
@@ -220,12 +284,37 @@ void checkSessionReconnect()
                 waitFor(controller, interrupted, [&] { return controller.status().videoSettings == privateScreen; },
                         "Confirm privacy before socket loss");
             }
+            if (upgrading) require(interrupted.prepareUpgrade(), "Receive an upgrade during a private session");
         }
         waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; },
                 "Do not redial the physical desktop when a private session drops");
         require(controller.status().recovery == RecoveryStage::none && !controller.status().reconnectAttempts
                 && controller.status().message.find(L"隐私") != std::wstring::npos,
                 "Report the interruption for both pending and confirmed privacy");
+    };
+    for (bool confirmed : {false, true}) {
+        privacyInterruption(confirmed, false);
+        privacyInterruption(confirmed, true);
     }
+
+    require(host.setListening(true, target, ListenScope::loopback), "Reopen the paired listener");
+    startUpgrade();
+    {
+        Session replacement(L"reconnect-host-other-device");
+        require(replacement.setListening(true, target, ListenScope::loopback), "Simulate a different device on the old port");
+        waitFor(controller, replacement, [&] { return controller.status().state == SessionState::idle; },
+                "Reject identity changes during an upgrade");
+        require(controller.status().recovery == RecoveryStage::none && !controller.status().waitingForUpgrade
+                && controller.status().message.find(L"身份") != std::wstring::npos && !replacement.needsDesktopFrame(),
+                "Never resume on a different device or offer pairing after an upgrade");
+    }
+    require(host.setListening(true, target, ListenScope::loopback), "Restore the original device");
+    startUpgrade();
+    host.revoke(controller.deviceId());
+    require(host.setListening(true, target, ListenScope::loopback), "Restart after the control grant is revoked");
+    waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; },
+            "A revoked controller cannot resume or enter interactive pairing");
+    require(controller.status().recovery == RecoveryStage::none && !controller.status().waitingForUpgrade
+            && !host.needsDesktopFrame(), "Revocation cancels the retry plan before sharing starts");
 }
 }

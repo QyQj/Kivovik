@@ -134,12 +134,22 @@ export class MouseTimingLog {
     QString session;
     Clock::time_point previous{};
     std::vector<Row> rows;
+    bool usedWindows{}, usedHid{};
 
 public:
     explicit MouseTimingLog(const std::string& id) : session(QString::fromStdString(id)) {}
     ~MouseTimingLog() { flush(); }
     MouseTimingLog(const MouseTimingLog&) = delete;
     MouseTimingLog& operator=(const MouseTimingLog&) = delete;
+
+    // Record each actual backend once per grant. A multi-monitor grant can use both.
+    void noteBackend(InputBackend backend)
+    {
+        if (backend != InputBackend::windows && backend != InputBackend::umdf) return;
+        const auto hid = backend == InputBackend::umdf;
+        if (!std::exchange(hid ? usedHid : usedWindows, true))
+            recordStreamEvent(true, session.toStdString(), {{"event", "input_backend"}, {"backend", hid ? "umdf2" : "SendInput"}});
+    }
 
     void add(const MouseInjection& move, const ReceivedInput& event, Clock::time_point start, Clock::time_point end)
     {
@@ -171,6 +181,8 @@ public:
                     {"generation", qint64(row.generation)}, {"rxSeq", qint64(row.rxSeq)},
                     {"dtUs", row.dtUs}, {"queueUs", row.queueUs}, {"toSendUs", row.toSendUs},
                     {"costUs", m.costUs}, {"totalUs", row.totalUs}, {"count", int(m.count)}, {"sent", int(m.sent)}};
+                if (m.backend == InputBackend::windows) item.insert("backend", "SendInput");
+                if (m.backend == InputBackend::umdf) item.insert("backend", "umdf2");
                 lines += QJsonDocument(item).toJson(QJsonDocument::Compact) + '\n';
             }
             return lines;

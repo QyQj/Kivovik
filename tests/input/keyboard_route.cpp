@@ -23,6 +23,28 @@ void checkKeyboardRoute()
         require(!keys.begin(down), "Wait for a local shortcut before forwarding keys");
         down.reset(key);
     }
+    for (const int key : {VK_CAPITAL, VK_NUMLOCK}) {
+        down.set(key);
+        require(keys.begin(down) && press(key).first == KeyRoute::local && up(key).first == KeyRoute::local,
+                "Do not forward a lock key held before capture");
+        down.reset(key);
+        require(press(key).first == KeyRoute::lockKey && press(key).first == KeyRoute::local
+                && up(key).first == KeyRoute::local && !keys.held()
+                && press(key).first == KeyRoute::lockKey && up(key, false).first == KeyRoute::local,
+                "Pass lock keys through to Windows and synchronize only the first down of each press");
+        require(keys.decide(key, 0, false, true, false).first == KeyRoute::local,
+                "Ignore lock keys outside foreground capture");
+    }
+    for (const int first : {VK_NUMPAD1, VK_END}) {
+        const auto second = first == VK_END ? VK_NUMPAD1 : VK_END;
+        require(press(first, 0x4f).second == 0x4f && press(VK_END, 0x4f, true).second == 0x14f
+                && press(VK_NUMLOCK).first == KeyRoute::lockKey && up(VK_NUMLOCK).first == KeyRoute::local
+                && keys.decide(second, 0x4f, false, false, true).second == 0x4f
+                && keys.decide(VK_END, 0x4f, true, false, true).second == 0x14f && !keys.held(),
+                "Keep keypad 1 and End independently held across a Num Lock change");
+    }
+    require(press(VK_SCROLL).first == KeyRoute::remote && up(VK_SCROLL).first == KeyRoute::remote,
+            "Do not change the existing Scroll Lock route");
     down.set('A').set(VK_F23);
     require(keys.begin(down) && !keys.held() && press('A').first == KeyRoute::local
             && press('B').first == KeyRoute::remote && up('B').first == KeyRoute::remote

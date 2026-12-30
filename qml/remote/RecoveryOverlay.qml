@@ -27,6 +27,7 @@ Rectangle {
             font.weight: Font.DemiBold
             text: {
                 switch (overlay.bridge.recoveryStage) {
+                case "upgrading": return qsTr("被控端正在升级，等待重新连接…")
                 case "waiting": return qsTr("连接中断，正在等待网络恢复…")
                 case "restoring": return qsTr("已连接，正在恢复画面…")
                 case "expired": return qsTr("重连超时")

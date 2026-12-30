@@ -4,6 +4,7 @@
 
 | 组件 | 用途 | 当前构建的许可要点 |
 | --- | --- | --- |
+| [Inno Setup 简体中文译文](https://github.com/jrsoftware/issrc/blob/main/Files/Languages/ChineseSimplified.isl) | Windows 安装与卸载向导 | 译者为 Zhenghan Yang（Kira）。[源文件](../packaging/windows/ChineseSimplified.isl)保留译者署名及 Inno Setup 许可。 |
 | [Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/tree/26.12.3) | 可选的 Windows x64 虚拟显示驱动 | [MIT](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/26.12.3/LICENSE)，安装包保留原始 INF、DLL、CAT 和 licenses/MttVDD.txt。 |
 | [Qt 6](https://doc.qt.io/qt-6/licensing.html) | Network、QML、Quick、Quick Controls、FluentWinUI3、Dialogs、Layouts 和 SVG 等 | 已核对的 Qt 6.12.1 模块提供 GPL-3.0-only 选项。分发时按实际套件的 SPDX 清单核对库、插件和内含的第三方素材，保留相应声明。 |
 | [FFmpeg 8.1](https://ffmpeg.org/doxygen/trunk/md_LICENSE.html) | 直接链接 libavcodec、libavutil、libswscale 和 libswresample。音频重采样与时钟频差补偿均使用 libswresample | 本项目使用的 GPL shared 构建启用了 `--enable-gpl` 和 `--enable-version3`，包括 libx264、libx265。该构建允许选择 GPL 第 3 版。动态链接不会消除 GPL 义务。 |

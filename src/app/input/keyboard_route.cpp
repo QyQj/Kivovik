@@ -35,6 +35,11 @@ bool KeyboardRoute::pasteShortcut() const
         && !pressed[VK_LWIN] && !pressed[VK_RWIN];
 }
 
+bool KeyboardRoute::isLockKey(unsigned vk)
+{
+    return vk == VK_CAPITAL || vk == VK_NUMLOCK;
+}
+
 int KeyboardRoute::scanFor(unsigned vk, unsigned scan, bool extended)
 {
     if (!vk || vk >= 256 || vk == VK_PACKET) return 0;
@@ -49,17 +54,30 @@ int KeyboardRoute::scanFor(unsigned vk, unsigned scan, bool extended)
 std::pair<KeyRoute, int> KeyboardRoute::decide(unsigned vk, unsigned scan, bool extended, bool down, bool active)
 {
     if (localHold(vk, down)) return {KeyRoute::local, 0};
+    if (isLockKey(vk)) {
+        if (!active || !down) return {KeyRoute::local, 0};
+        localUntilUp.set(vk);
+        return {KeyRoute::lockKey, 0};
+    }
     const auto mapped = scanFor(vk, scan, extended);
     if (!mapped) return {KeyRoute::local, 0};
     if (vk == VK_CONTROL) vk = (mapped & 0x100) ? VK_RCONTROL : VK_LCONTROL;
     if (vk == VK_MENU) vk = (mapped & 0x100) ? VK_RMENU : VK_LMENU;
     if (vk == VK_SHIFT) vk = (mapped & 0xff) == 0x36 ? VK_RSHIFT : VK_LSHIFT;
-    const int owned = pressed[vk];
+    // Num Lock can change the virtual key during a press. The keypad has
+    // distinct physical scans from the extended navigation cluster.
+    constexpr unsigned keypad[] = {
+        VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_SUBTRACT,
+        VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_ADD,
+        VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD0, VK_DECIMAL
+    };
+    auto& owned = pressed[mapped >= 0x47 && mapped <= 0x53 ? keypad[mapped - 0x47] : vk];
     if (!active) {
-        if (!down) pressed[vk] = 0;
-        return {owned ? KeyRoute::swallow : KeyRoute::local, 0};
+        if (!owned) return {KeyRoute::local, 0};
+        if (!down) owned = 0;
+        return {KeyRoute::swallow, 0};
     }
-    if (!down) return owned ? std::pair{KeyRoute::remote, std::exchange(pressed[vk], 0)}
+    if (!down) return owned ? std::pair{KeyRoute::remote, std::exchange(owned, 0)}
                             : std::pair{KeyRoute::local, 0};
 
     const bool control = pressed[VK_LCONTROL] || pressed[VK_RCONTROL];
@@ -67,9 +85,9 @@ std::pair<KeyRoute, int> KeyboardRoute::decide(unsigned vk, unsigned scan, bool 
     const bool shift = pressed[VK_LSHIFT] || pressed[VK_RSHIFT];
     if ((vk == VK_DELETE && control && alt) || (vk == 'L' && (pressed[VK_LWIN] || pressed[VK_RWIN])))
         return {KeyRoute::local, 0};
-    if (!owned) pressed[vk] = mapped;
+    if (!owned) owned = mapped;
     if (vk == VK_F12) return {KeyRoute::release, 0};
     if (vk == 'X' && control && alt && shift) return {KeyRoute::fullScreen, 0};
-    return {KeyRoute::remote, pressed[vk]};
+    return {KeyRoute::remote, owned};
 }
 }

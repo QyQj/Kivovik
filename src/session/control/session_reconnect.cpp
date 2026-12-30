@@ -7,6 +7,7 @@ module kivovik.session;
 import :state;
 import :reconnect_plan;
 import :stream_log;
+import :stream_process;
 import std;
 
 namespace kivovik {
@@ -15,7 +16,13 @@ using session_detail::ReconnectPlan;
 
 void session_detail::Context::endByUser(std::wstring message)
 {
+    if (stream && stream->ending()) return;
     if (incoming && !view.traceId.empty()) stoppedTrace = view.traceId;
+    if (stream) {
+        view.message = std::move(message);
+        stream->requestDisconnect();
+        return;
+    }
     if (transport && secureControl())
         sendControl({{"type", "deny"}, {"ended", true}});
     finish(std::move(message), true);
@@ -31,7 +38,7 @@ void session_detail::Context::startRecovery()
     recordStreamEvent(false, view.traceId, {{"event", "control_wait"}});
 }
 
-void session_detail::Context::transportLost(std::wstring message)
+void session_detail::Context::transportLost(std::wstring message, bool upgrading)
 {
     // A fresh connection would show the physical desktop before privacy could be confirmed.
     const auto privateOutput = [](const VideoSettings& video) {
@@ -47,7 +54,14 @@ void session_detail::Context::transportLost(std::wstring message)
         return;
     }
     startRecovery();
-    closeConnection(std::move(message), false);
+    if (upgrading && !reconnect->upgrade) {
+        reconnect->upgrade = true;
+        reconnect->started = Clock::now();
+        reconnect->nextAttempt = reconnect->started + ReconnectPlan::retryInterval;
+        recordStreamEvent(false, view.traceId, {{"event", "upgrade_wait"}});
+    }
+    closeConnection(std::move(message), upgrading);
+    view.waitingForUpgrade = reconnect->upgrade;
     view.state = SessionState::connecting;
     view.peerName = reconnect->name;
     view.reconnectAttempts = reconnect->attempts;
@@ -58,6 +72,7 @@ void session_detail::Context::transportLost(std::wstring message)
 
 void session_detail::Context::awaitRecoveryFrame(Clock::time_point now)
 {
+    view.waitingForUpgrade = false;
     view.recovery = RecoveryStage::restoring;
     reconnect->trace = view.traceId;
     reconnect->awaitFrameSince = now;
@@ -91,7 +106,7 @@ void session_detail::Context::updateRecovery(Clock::time_point now)
     view.recoverySeconds = reconnect->remaining(now);
     const bool frameTimedOut = restoring && !videoPaused && now - reconnect->awaitFrameSince >= 2 * controlTimeout;
     if (!view.recoverySeconds && (!restoring || frameTimedOut)) {
-        closeConnection(L"自动重连超时。", false);
+        closeConnection(reconnect->upgrade ? L"等待被控端升级超时。" : L"自动重连超时。", false);
         view.peerName = reconnect->name;
         view.recovery = RecoveryStage::expired;
         view.reconnectAttempts = reconnect->attempts;
@@ -128,6 +143,7 @@ void Session::retryConnection()
 {
     if (impl->view.recovery != RecoveryStage::expired) return;
     const auto now = Clock::now();
+    impl->reconnect->upgrade = false;
     impl->reconnect->started = now;
     impl->reconnect->nextAttempt = now;
     impl->reconnect->attempts = 0;

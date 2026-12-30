@@ -35,6 +35,7 @@ target_sources(kivovik_core
         control/session_host.cpp
         control/session_desktop.cpp
         control/session_reconnect.cpp
+        control/session_upgrade.cpp
         control/session_sign_in.cpp
         diagnostics/controller_cursor.cpp
         diagnostics/diagnostics.cpp

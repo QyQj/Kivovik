@@ -42,6 +42,20 @@ Item {
             mouseClick(cancel)
             tryCompare(overlay.bridge, "cancellations", 1)
         }
+        function test_upgradeWaitAndCancel() {
+            const overlay = createTemporaryObject(component, root)
+            verify(!!overlay)
+            overlay.bridge.recoveryStage = "upgrading"
+            overlay.bridge.recoverySeconds = 300
+            const title = findChild(overlay, "recoveryTitle")
+            compare(title.text, qsTr("被控端正在升级，等待重新连接…"))
+            compare(findChild(overlay, "recoveryDetails").text, qsTr("剩余 300 秒"))
+            compare(findChild(overlay, "retryConnection").visible, false)
+            overlay.bridge.reconnectAttempts = 2
+            compare(title.text, qsTr("被控端正在升级，等待重新连接…"))
+            mouseClick(findChild(overlay, "cancelRecovery"))
+            tryCompare(overlay.bridge, "cancellations", 1)
+        }
         function test_timeoutAndRetry() {
             const overlay = createTemporaryObject(component, root)
             verify(!!overlay, "Component exists")

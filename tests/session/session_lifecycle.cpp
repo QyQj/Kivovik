@@ -209,35 +209,61 @@ void checkSessionLifecycle()
     a.setVideoPaused(false);
     waitFor(a, b, [&] { return b.needsDesktopFrame() && b.takeVideoRefresh(); }, "Resume capture at a new keyframe");
 
+    b.setSignInInput([&](InputEvent event, MouseInjection& result) -> std::optional<bool> {
+        if (event.kind == InputKind::absoluteMove || event.kind == InputKind::relativeMove || event.kind == InputKind::rawTurn) {
+            const bool turn = event.kind == InputKind::rawTurn;
+            const bool skipped = turn && event.x < 0;
+            result = {std::chrono::steady_clock::now(), 0, event.x, event.y, event.kind, 1, skipped ? 0u : 1u,
+                      skipped, turn && !skipped ? InputBackend::umdf : InputBackend::windows};
+        } else if (event.kind == InputKind::keyDown) {
+            result.backend = InputBackend::windows;
+        } else return std::nullopt;
+        return record(applied, event);
+    }, {});
     a.chooseMode(MouseMode::desktop);
     capture(a, b);
+    require(a.status().mouseBackend == InputBackend::unknown, "Wait for a movement before showing a backend");
+    require(a.status().lockKeysRevision && a.status().lockKeysRevision == b.status().lockKeysRevision,
+            "Negotiate lock states for this capture");
+    a.sendInput({InputKind::lockKeys, 0, 0, a.status().lockKeysRevision + 1});
     a.sendInput({InputKind::absoluteMove, 32000, 40000});
     a.sendInput({InputKind::buttonDown, std::to_underlying(MouseButton::right)});
     waitFor(a, b, [&] { return inputSnapshot(applied).size() == 2; }, "Replay absolute position followed by button press");
+    waitFor(a, b, [&] { return a.status().mouseBackend == InputBackend::windows; },
+            "Report the desktop movement submitted with SendInput");
     a.chooseMode(MouseMode::game);
     waitFor(a, b, [&] { return a.status().mode == MouseMode::game; }, "Controller applies host mode generation");
+    require(a.status().mouseBackend == InputBackend::unknown, "Clear the previous mode's movement backend");
     a.sendInput({InputKind::relativeMove, 20, -3});
     a.sendInput({InputKind::relativeMove, -20, 3});
     a.sendInput({InputKind::buttonUp, std::to_underlying(MouseButton::right)});
     a.sendInput({InputKind::buttonUp, std::to_underlying(MouseButton::right)});
     a.sendInput({InputKind::keyDown, 0x1e});
     waitFor(a, b, [&] { return inputSnapshot(applied).size() == 6; }, "Replay ordered movement and suppress duplicate release");
+    waitFor(a, b, [&] { return a.status().mouseBackend == InputBackend::umdf; },
+            "Preserve the successful virtual mouse turn across a skipped turn and a keyboard input");
     auto mouse = inputSnapshot(applied);
     std::erase_if(mouse, [](InputEvent event) { return event.kind == InputKind::keyDown; });
-    require(mouse.size() == 5 && mouse[2].kind == InputKind::relativeMove && mouse[2].x == 20 && mouse[2].y == -3
-            && mouse[3].kind == InputKind::relativeMove && mouse[3].x == -20 && mouse[3].y == 3
+    require(mouse.size() == 5 && mouse[2].kind == InputKind::rawTurn && mouse[2].x == 20 && mouse[2].y == -3
+            && mouse[3].kind == InputKind::rawTurn && mouse[3].x == -20 && mouse[3].y == 3
             && mouse[4].kind == InputKind::buttonUp, "Preserve mouse report order across mode changes");
+    a.sendInput({InputKind::relativeMove, 12, 2});
+    waitFor(a, b, [&] { return a.status().mouseBackend == InputBackend::windows; },
+            "Refresh the movement backend without changing game mode");
     a.releaseInput();
     waitFor(a, b, [&] { return a.status().capture == CaptureState::released; }, "Host acknowledges local release");
-    require(lastAppliedIs(7, InputKind::keyUp), "Release held key on pause");
+    require(!a.status().lockKeysRevision && !b.status().lockKeysRevision, "Clear lock state support on both endpoints");
+    require(a.status().mouseBackend == InputBackend::unknown, "Release clears the reported mouse backend");
+    require(lastAppliedIs(8, InputKind::keyUp), "Release held key on pause");
 
     capture(a, b);
     a.sendInput({InputKind::keyDown, 0x1e});
-    waitFor(a, b, [&] { return inputSnapshot(applied).size() == 8; }, "Second capture accepts new input");
+    waitFor(a, b, [&] { return inputSnapshot(applied).size() == 9; }, "Second capture accepts new input");
     waitFor(a, b, [&] { return b.needsDesktopFrame(); }, "Drain the video sender before revoking access");
     switchVideo(false);
+    require(a.status().mouseBackend == InputBackend::unknown, "Keyboard input cannot establish a mouse backend");
     b.revoke(a.deviceId());
-    require(lastAppliedIs(9, InputKind::keyUp), "Revocation releases pressed keys");
+    require(lastAppliedIs(10, InputKind::keyUp), "Revocation releases pressed keys");
     waitFor(a, b, [&] { return a.status().state == SessionState::idle; }, "Revocation closes the controller session");
 
     require(!b.needsDesktopFrame() && !a.takeDesktopFrame(), "Revocation clears desktop state");
@@ -262,33 +288,57 @@ void checkSessionLifecycle()
     require(reverse.front().kind == InputKind::wheel && reverse.front().x == 120,
             "Preserve the scroll value in the reverse direction");
     b.disconnect();
+    b.disconnect();
     waitFor(b, a, [&] { return a.status().state == SessionState::idle; }, "Disconnect reverse session");
+    require(a.status().message == L"对端已结束会话。" && a.status().listenEnabled,
+            "A controller ending a session preserves the host listener");
 
     connectAndAuthorize(a, b, portB, false);
     capture(a, b);
     a.sendInput({InputKind::buttonDown, std::to_underlying(MouseButton::left)});
-    waitFor(a, b, [&] { return inputSnapshot(applied).size() == 10; }, "Deliver held button before idle");
+    waitFor(a, b, [&] { return inputSnapshot(applied).size() == 11; }, "Deliver held button before idle");
     const auto idleUntil = std::chrono::steady_clock::now() + 3300ms;
     const auto sessionId = a.status().traceId;
     waitFor(a, b, [&] { return std::chrono::steady_clock::now() >= idleUntil; }, "Keep capture through input silence");
-    require(inputSnapshot(applied).size() == 10 && a.status().capture == CaptureState::captured && a.status().traceId == sessionId,
+    require(inputSnapshot(applied).size() == 11 && a.status().capture == CaptureState::captured && a.status().traceId == sessionId,
             "Keep the held button without input traffic");
     a.sendInput({InputKind::wheel, 120});
-    waitFor(a, b, [&] { return lastAppliedIs(11, InputKind::wheel); },
+    waitFor(a, b, [&] { return lastAppliedIs(12, InputKind::wheel); },
             "Deliver first input after idle without recapturing");
     a.disconnect();
     waitFor(a, b, [&] { return b.status().state == SessionState::idle; }, "Disconnect releases an idle capture");
-    require(lastAppliedIs(12, InputKind::buttonUp), "Release held button on TLS disconnect");
+    require(lastAppliedIs(13, InputKind::buttonUp), "Release held button on TLS disconnect");
 
     a.connect({"127.0.0.1", portB}, b.deviceId());
     waitFor(a, b, [&] { return a.status().state == SessionState::controlling; },
             "Reconnect a pinned, already authorized device");
     capture(a, b);
     a.sendInput({InputKind::keyDown, 0x20});
-    waitFor(a, b, [&] { return inputSnapshot(applied).size() == 13; }, "Deliver a key before host disables listening");
+    waitFor(a, b, [&] { return inputSnapshot(applied).size() == 14; }, "Deliver a key before host disables listening");
+    require(b.sendClipboard(b.status().clipboardSession, {ClipboardFormat::text, std::string(maxClipboardTextBytes, 'x')}),
+            "Queue a clipboard item larger than the control write window");
     require(b.setListening(false), "Host disables inbound control");
-    require(lastAppliedIs(14, InputKind::keyUp)
+    require(lastAppliedIs(15, InputKind::keyUp)
             && b.status().state == SessionState::idle, "Disabling inbound control closes session and releases keys");
+
+    waitFor(a, b, [&] { return a.status().state == SessionState::idle; }, "Observe the deliberate listener stop");
+    require(a.status().message == L"对端已结束会话。" && a.status().recovery == RecoveryStage::none && !a.takeClipboard(),
+            "Finish after a complete clipboard block and discard the partial item without reconnecting");
+
+    {
+        SessionService exiting(L"test-b", {}, [](VideoSettings, VideoCaptureRate) -> std::optional<EncodedVideoFrame> {
+            return {};
+        });
+        exiting.call([&](Session& host) {
+            require(host.setListening(true, portB, ListenScope::loopback), "Restart the paired background host");
+            host.setAudioSharing(false);
+        });
+        a.connect({"127.0.0.1", portB}, exiting.deviceId());
+        waitFor(a, b, [&] { return a.status().state == SessionState::controlling; }, "Connect before host shutdown");
+    }
+    waitFor(a, b, [&] { return a.status().state == SessionState::idle; }, "Receive the background host exit");
+    require(a.status().message == L"对端已结束会话。" && a.status().recovery == RecoveryStage::none,
+            "The final record reaches the controller even when the host session thread exits immediately");
 
     Session reloaded(L"test-b");
     require(reloaded.deviceId() == b.deviceId()

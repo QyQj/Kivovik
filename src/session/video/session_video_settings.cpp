@@ -474,6 +474,8 @@ void session_detail::Context::startDesktop()
     if (automaticCodecDecoders) start.insert("autoCodecDecoders", static_cast<int>(*automaticCodecDecoders));
     sendControl(std::move(start));
     if (videoPaused) sendControl({{"type", "videoPause"}, {"paused", true}});
+    // A deferred first write can report EOF before Schannel delivers an immediate host exit.
+    if (tls) tls->flush();
 }
 
 void Session::awaitDisplayDevice()

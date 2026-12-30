@@ -249,6 +249,10 @@ bool RemoteInput::Impl::nativeEventFilter(const QByteArray& eventType, void* mes
             if (down) keyboard.local(false);
         } else {
             if (!capturing() || !keyboard.ready() || GetForegroundWindow() != nativeWindow) return false;
+            if (KeyboardRoute::isLockKey(unsigned(event.wParam))) {
+                keyboard.lockMessage(unsigned(event.wParam), down, (event.lParam & (1LL << 30)) != 0);
+                return false;
+            }
             if (keyboard.hooked() || keyboard.localHold(unsigned(event.wParam), down)) return false;
             const auto held = [](int key) { return GetKeyState(key) < 0; };
             if (down && event.wParam == 'X' && held(VK_CONTROL) && held(VK_MENU) && held(VK_SHIFT)) {
@@ -262,7 +266,7 @@ bool RemoteInput::Impl::nativeEventFilter(const QByteArray& eventType, void* mes
                 && !held(VK_SHIFT))) return true;
             const auto raw = unsigned((static_cast<std::uintptr_t>(event.lParam) >> 16) & 0x1ff);
             const auto scan = KeyboardRoute::scanFor(unsigned(event.wParam), raw & 0xff, raw & 0x100);
-            if (scan) sendInput({down ? InputKind::keyDown : InputKind::keyUp, scan});
+            if (scan) keyboard.forward({down ? InputKind::keyDown : InputKind::keyUp, scan});
         }
         if (result) *result = 0;
         return true;
@@ -277,8 +281,10 @@ void RemoteInput::Impl::takeInputWhenReady()
     auto* remoteDisplay = presentation.window();
     if (capturing() && remoteDisplay && remoteDisplay->isActive()) {
         if (needsCursorClip()) updateCursorClip();
-        if (captureArea && captureArea->isEnabled() && captureArea->hasActiveFocus())
+        if (captureArea && captureArea->isEnabled() && captureArea->hasActiveFocus()) {
             keyboard.activate(nativeWindow, remoteDisplay->visibility() == QWindow::FullScreen, localMessage);
+            keyboard.syncLockKeys(view.lockKeysRevision);
+        }
         return;
     }
     if (keyboard.held() || !autoCapturePending || !canCapture() || !remoteDisplay || !remoteDisplay->isActive()
@@ -443,7 +449,10 @@ void RemoteInput::setLocalActions(std::function<void()> released, std::function<
                                   std::function<bool()> pasteFiles)
 {
     impl->keyboard.pasteFiles = std::move(pasteFiles);
-    impl->keyboard.forward = [this](InputEvent event) { impl->session.sendInput(event); };
+    impl->keyboard.forward = [this](InputEvent event) {
+        event.modeGeneration = impl->view.lockKeysRevision;
+        impl->session.sendInput(event);
+    };
     impl->keyboard.local = [this, released = std::move(released), toggle = std::move(toggleFullScreen)](bool full) {
         release();
         if (full) toggle();

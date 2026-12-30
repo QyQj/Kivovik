@@ -6,6 +6,7 @@
 import std;
 import kivovik.session;
 import kivovik.sign_in;
+import kivovik.startup;
 import kivovik.host_ipc;
 
 namespace {
@@ -52,16 +53,19 @@ DWORD listen()
     bind();
 
     QTimer monitor;
+    bool draining = false;
     QObject::connect(&monitor, &QTimer::timeout, [&] {
-        const auto enabled = sign_in::bootStatus();
-        if (stopping.load() || !enabled.value_or(false)) {
+        if (!draining) {
+            const auto enabled = sign_in::bootStatus();
+            if (!stopping.load() && enabled.value_or(false)) return host.update();
             // A failed permission check also stops access, but SCM must see the read error.
             if (!enabled) result = enabled.error();
-            if (!enabled.value_or(false)) host.disconnect();
-            loop.quit();
-            return;
+            draining = true;
+            retry.stop();
+            if (!enabled.value_or(false) || !startup::upgradeRequested() || !host.prepareUpgrade())
+                host.setListening(false);
         }
-        host.update();
+        if (host.status().state == SessionState::idle) loop.quit();
     });
     monitor.start(40ms);
     host.update();

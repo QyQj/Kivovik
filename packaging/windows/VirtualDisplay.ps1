@@ -7,6 +7,27 @@ $displayRoot = Join-Path ([Environment]::GetFolderPath('CommonApplicationData'))
 $oldDisplayPath = "$env:ProgramFiles\Kivovik\VirtualDisplay"
 $displayPath = "$displayRoot\VirtualDisplay"
 
+function Initialize-DisplayRoot {
+    $Path = $displayRoot
+    if (!(Test-Path -LiteralPath $Path)) {
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;SU)')
+        [void][IO.Directory]::CreateDirectory($Path, $acl)
+    }
+    Assert-Directory $Path
+    $acl = Get-Acl -LiteralPath $Path
+    $owners = 'S-1-5-18','S-1-5-32-544'
+    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $owners) {
+        throw "虚拟屏配置目录权限异常，请检查 $Path 。"
+    }
+    foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow' -or
+            ($rule.IdentityReference.Value -notin $owners -and ([int]$rule.FileSystemRights -band (-bnot 0x1200a9)))) {
+            throw "虚拟屏配置目录允许非管理员写入，请检查 $Path 。"
+        }
+    }
+}
+
 function Get-DisplayDriver {
     Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -like '*\MttVDD.inf' }
 }
@@ -106,7 +127,7 @@ function Move-DisplayConfiguration {
     if (!(Test-DisplayConfigured (Get-ItemProperty $driverRecord) $oldDisplayPath)) {
         throw '旧版虚拟屏配置不完整，未执行迁移。'
     }
-    Initialize-InstallDirectory $displayRoot
+    Initialize-DisplayRoot
     if (Test-Path $displayPath) { throw '新旧虚拟屏配置同时存在，未覆盖。' }
     New-Item -Type Directory $displayPath | Out-Null
     $xml = "$oldDisplayPath\vdd_settings.xml"
@@ -136,7 +157,7 @@ function Install-DisplayDriver([string]$Source, [switch]$Upgrade, [switch]$Switc
     if ($current -and $current -ne $displayPath -and !$Upgrade -and !$SwitchPath) {
         throw '已有外部虚拟屏配置，未切换其全机路径。'
     }
-    Initialize-InstallDirectory $displayRoot
+    Initialize-DisplayRoot
     if ($record -and ($active.Count -ne 1 -or
         ($record.Published -and $record.Published -ne $active[0].Driver) -or
         ($record.Original -and $record.Original -ne $active[0].OriginalFileName))) {

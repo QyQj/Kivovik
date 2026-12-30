@@ -27,7 +27,7 @@ QJsonObject session_detail::Context::describePeer() const
             {"certificate", QString::fromLatin1(peerCertificate().toDer().toBase64())},
             {"name", QString::fromStdWString(view.peerName)}, {"clipboard", peerClipboard},
             {"directFiles", peerDirectFiles}, {"fileDrag", peerFileDrag}, {"audio", view.audioSupported}, {"adaptive", view.adaptiveAudio},
-            {"clock", peerAudioClock}, {"revision", qint64(view.clipboardRevision)}};
+            {"upgradeWait", peerUpgradeWait}, {"clock", peerAudioClock}, {"revision", qint64(view.clipboardRevision)}};
 }
 
 bool session_detail::Context::readPeer(const QJsonObject& info)
@@ -53,6 +53,7 @@ bool session_detail::Context::readPeer(const QJsonObject& info)
     view.audioSharing = true;
     view.adaptiveAudio = info.value("adaptive").toBool();
     peerAudioClock = info.value("clock").toBool();
+    peerUpgradeWait = info.value("upgradeWait").toBool();
     return !view.peerName.empty();
 }
 
@@ -175,6 +176,15 @@ void session_detail::Context::updateStream()
     auto& state = link->state();
     const auto tick = state.brokerTick.load();
     const auto now = GetTickCount64();
+    if (!state.traceReady && !view.traceId.empty()) {
+        std::copy_n(view.traceId.data(), std::min(state.trace.size() - 1, view.traceId.size()), state.trace.data());
+        state.traceReady = true;
+    }
+    const auto request = state.endRequest.load();
+    if (request == host::EndRequest::upgrade) return beginUpgrade();
+    // The desktop broker can observe a disabled listener before the listener itself.
+    if (request == host::EndRequest::disconnect || (state.closing && !sign_in::bootEnabled()))
+        return endByUser(L"已结束远控。");
     if (state.closing || (tick && now - tick > 5000)) {
         finish(L"桌面会话已结束。");
         return;
@@ -252,10 +262,6 @@ void session_detail::Context::updateStream()
             readControl();
         }
         if (!transport) return;
-    }
-    if (!state.traceReady && !view.traceId.empty()) {
-        std::copy_n(view.traceId.data(), std::min(state.trace.size() - 1, view.traceId.size()), state.trace.data());
-        state.traceReady = true;
     }
     state.audioActive = view.audioActive;
     if (view.videoSettings.virtualDisplay && !sessionDisplay->active()

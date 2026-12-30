@@ -44,6 +44,14 @@ void checkCursorTurn()
             && layout.turn({s.right, s.bottom}, 1, 1) == PixelPoint{s.right - 1, s.bottom - 1},
             "Clamp curved turns to the shared screen");
     };
+    for (const int width : {1366, 1920, 3840, 17001, 32768, 32769}) {
+        const DesktopGeometry single{{0, 0, width, 1}, {0, 0, width, 1}};
+        for (int x = 0; x < width; ++x) {
+            const auto point = single.injection({x, 0}, 32768);
+            require(width > 32768 ? !point : point && point->x * width / 32768 == x,
+                "HID coordinates hit each shared pixel or request the full Windows coordinate range");
+        }
+    }
     checkLayout(primary);
     checkLayout({{-1537, -1025, 0, 0}, {-1537, -1025, 2560, 1440}});
     checkLayout({{0, 0, 3840, 2160}, {-1920, -1200, 3840, 2160}});

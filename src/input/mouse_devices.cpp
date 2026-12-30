@@ -39,29 +39,36 @@ private:
         return ERROR_SUCCESS;
     }
 
-    static bool localDevice(HANDLE handle)
+    static MouseEvidence deviceEvidence(HANDLE handle)
     {
         UINT size{};
-        if (!handle || GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, nullptr, &size) == UINT(-1) || !size) return false;
+        if (!handle || GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, nullptr, &size) == UINT(-1) || !size) return MouseEvidence::unknown;
         std::vector<wchar_t> path(size + 1);
-        if (GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, path.data(), &size) == UINT(-1)) return false;
+        if (GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, path.data(), &size) == UINT(-1)) return MouseEvidence::unknown;
         wchar_t instance[MAX_DEVICE_ID_LEN]{};
         DEVPROPTYPE type{};
         ULONG bytes = sizeof(instance);
         if (CM_Get_Device_Interface_PropertyW(path.data(), &DEVPKEY_Device_InstanceId, &type,
-                reinterpret_cast<PBYTE>(instance), &bytes, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING) return false;
+                reinterpret_cast<PBYTE>(instance), &bytes, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING) return MouseEvidence::unknown;
         DEVINST node{};
-        if (CM_Locate_DevNodeW(&node, instance, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return false;
+        if (CM_Locate_DevNodeW(&node, instance, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return MouseEvidence::unknown;
         // A HID name alone cannot distinguish a virtual input driver.
         for (int depth = 0; depth < 10; ++depth) {
             if (CM_Get_Device_IDW(node, instance, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) break;
             for (const auto prefix : {L"USB\\VID_", L"BTHENUM\\", L"BTHLEDEVICE\\", L"I2C\\", L"ACPI\\PNP0F"})
-                if (!_wcsnicmp(instance, prefix, std::wcslen(prefix))) return true;
+                if (!_wcsnicmp(instance, prefix, std::wcslen(prefix))) return MouseEvidence::local;
+            if (!_wcsnicmp(instance, L"ROOT\\", 5)) {
+                wchar_t ids[512]{};
+                bytes = sizeof(ids);
+                if (CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_HardwareIds, &type,
+                        reinterpret_cast<PBYTE>(ids), &bytes, 0) == CR_SUCCESS && type == DEVPROP_TYPE_STRING_LIST
+                    && !_wcsicmp(ids, L"ROOT\\KivovikHid")) return MouseEvidence::absent;
+            }
             DEVINST parent{};
             if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) break;
             node = parent;
         }
-        return false;
+        return MouseEvidence::unknown;
     }
 
     static MouseEvidence enumerate()
@@ -76,13 +83,17 @@ private:
             if (used == UINT(-1)) return MouseEvidence::unknown;
             list.resize(used);
         }
-        bool any = false;
+        bool own = false, other = false;
         for (const auto& item : list) {
             if (item.dwType != RIM_TYPEMOUSE) continue;
-            any = true;
-            if (present && localDevice(item.hDevice)) return MouseEvidence::local;
+            const auto evidence = deviceEvidence(item.hDevice);
+            if (present && evidence == MouseEvidence::local) return evidence;
+            if (evidence == MouseEvidence::absent) own = true;
+            else other = true;
         }
-        return !present && !any && !GetSystemMetrics(SM_REMOTESESSION) ? MouseEvidence::absent : MouseEvidence::unknown;
+        // SM_MOUSEPRESENT includes our own HID collections.
+        return !other && (own || !present) && !GetSystemMetrics(SM_REMOTESESSION)
+            ? MouseEvidence::absent : MouseEvidence::unknown;
     }
 
     HCMNOTIFICATION notification_{};

@@ -9,6 +9,7 @@ import kivovik.sign_in;
 import kivovik.desktop_worker;
 import kivovik.display_broker;
 import kivovik.video;
+import kivovik.virtual_hid;
 
 namespace {
 using namespace kivovik;
@@ -16,19 +17,23 @@ using namespace kivovik::sign_in;
 using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
 SERVICE_STATUS_HANDLE statusHandle{};
 HANDLE stopEvent{};
+bool inputOnly{};
 
-void report(DWORD state, DWORD error = ERROR_SUCCESS, DWORD checkpoint = 1)
+bool report(DWORD state, DWORD error = ERROR_SUCCESS, DWORD checkpoint = 1)
 {
     SERVICE_STATUS status{};
     status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     status.dwCurrentState = state;
     status.dwWin32ExitCode = error;
-    if (state == SERVICE_RUNNING) status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    if (state == SERVICE_RUNNING) {
+        status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+        if (inputOnly) status.dwControlsAccepted |= SERVICE_ACCEPT_SESSIONCHANGE;
+    }
     if (state == SERVICE_STOP_PENDING) {
         status.dwWaitHint = 15000;
         status.dwCheckPoint = checkpoint;
     }
-    SetServiceStatus(statusHandle, &status);
+    return SetServiceStatus(statusHandle, &status) != FALSE;
 }
 
 void WINAPI control(DWORD code)
@@ -37,6 +42,31 @@ void WINAPI control(DWORD code)
         report(SERVICE_STOP_PENDING);
         SetEvent(stopEvent);
     }
+}
+
+constexpr bool endsInput(DWORD event, DWORD session, DWORD console)
+{
+    if (!console || console == 0xffffffff || event == WTS_CONSOLE_CONNECT || event == WTS_CONSOLE_DISCONNECT)
+        return true;
+    return session == console && (event == WTS_SESSION_LOCK || event == WTS_SESSION_LOGOFF
+        || event == WTS_SESSION_TERMINATE || event == WTS_REMOTE_CONNECT || event == WTS_REMOTE_DISCONNECT);
+}
+
+static_assert(endsInput(WTS_SESSION_LOCK, 1, 1) && !endsInput(WTS_SESSION_LOCK, 2, 1));
+static_assert(endsInput(WTS_CONSOLE_DISCONNECT, 1, 2) && endsInput(WTS_SESSION_LOGOFF, 1, 1));
+
+DWORD WINAPI inputControl(DWORD code, DWORD event, void* data, void*)
+{
+    if (code == SERVICE_CONTROL_SESSIONCHANGE) {
+        const auto change = static_cast<const WTSSESSION_NOTIFICATION*>(data);
+        if (!change || change->cbSize < sizeof(*change)
+            || endsInput(event, change->dwSessionId, WTSGetActiveConsoleSessionId())) SetEvent(stopEvent);
+    } else if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN) {
+        control(code);
+    } else if (code != SERVICE_CONTROL_INTERROGATE) {
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+    return NO_ERROR;
 }
 
 Handle desktopToken(DWORD session)
@@ -163,15 +193,19 @@ void WINAPI serviceMain(DWORD count, LPWSTR* args)
 {
     const Handle stop(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
     stopEvent = stop.get();
-    statusHandle = RegisterServiceCtrlHandlerW(host::brokerName, control);
+    statusHandle = inputOnly ? RegisterServiceCtrlHandlerExW(inputService, inputControl, nullptr)
+                             : RegisterServiceCtrlHandlerW(host::brokerName, control);
     if (!statusHandle) return;
     if (!stop || count != 2 || !host::validTicket(args[1])) {
         report(SERVICE_STOPPED, ERROR_INVALID_PARAMETER);
         return;
     }
-    report(SERVICE_RUNNING);
+    if (!report(SERVICE_RUNNING) && inputOnly) {
+        report(SERVICE_STOPPED, GetLastError());
+        return;
+    }
     try {
-        report(SERVICE_STOPPED, serve(args[1]));
+        report(SERVICE_STOPPED, inputOnly ? serveInputRelay(args[1], stopEvent) : serve(args[1]));
     } catch (const std::exception&) {
         report(SERVICE_STOPPED, ERROR_GEN_FAILURE);
     }
@@ -197,7 +231,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             return ERROR_GEN_FAILURE;
         }
     }
-    if (argc != 1) return ERROR_INVALID_PARAMETER;
-    SERVICE_TABLE_ENTRYW table[]{{const_cast<wchar_t*>(host::brokerName), serviceMain}, {}};
+    inputOnly = argc == 2 && std::wstring_view(argv[1]) == L"--input-relay";
+    if (argc != 1 && !inputOnly) return ERROR_INVALID_PARAMETER;
+    SERVICE_TABLE_ENTRYW table[]{{const_cast<wchar_t*>(inputOnly ? inputService : host::brokerName), serviceMain}, {}};
     return StartServiceCtrlDispatcherW(table) ? 0 : int(GetLastError());
 }

@@ -5,7 +5,6 @@ module;
 module kivovik.session;
 
 import kivovik.startup;
-import kivovik.sign_in;
 import kivovik.host_ipc;
 import :state;
 import :host_panel;
@@ -67,7 +66,7 @@ void Context::updatePanel(Clock::time_point now)
 void Context::updateHost()
 {
     const auto command = panel->takeCommand();
-    if (!transport) return;
+    if (!transport || (stream && stream->ending())) return;
     if (command == HostCommand::disconnect || command == HostCommand::reject) {
         endByUser(L"已结束远控或取消配对。");
         return;
@@ -108,9 +107,11 @@ void Context::launchStream()
         stream->state().prepared = panel->preparedEncoders();
         stream->start(describePeer(), [this] {
             if (!stream) return;
-            // The desktop broker can observe the disabled setting before the listener does.
-            if (!sign_in::bootEnabled()) endByUser(L"已停止接受本机控制。");
-            else finish(L"远程串流进程已结束。", true);
+            const auto& state = stream->state();
+            if (state.endRequest == host::EndRequest::disconnect) {
+                if (state.traceReady) stoppedTrace = state.trace.data();
+                finish(std::move(view.message), true);
+            } else finish(L"远程串流进程已结束。", true);
         });
         phase = Phase::delegated;
         view.state = SessionState::hosting;

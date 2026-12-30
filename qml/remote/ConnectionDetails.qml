@@ -10,6 +10,7 @@ FloatingPanel {
     required property string diagnostic
     required property bool capturing
     required property bool gameMouse
+    required property string mouseBackend
     required property string quality
     required property color signalColor
     required property list<ConnectionAlertButton> alerts
@@ -135,9 +136,18 @@ FloatingPanel {
             }
 
             Text {
+                objectName: "connectionMouseMode"
+                width: parent.width - 30
                 x: 14
                 visible: details.capturing
-                text: details.gameMouse ? qsTr("游戏鼠标") : qsTr("桌面指针")
+                text: {
+                    const mode = details.gameMouse ? qsTr("游戏鼠标") : qsTr("桌面指针")
+                    if (details.mouseBackend === "umdf2") return qsTr("%1 · 虚拟鼠标").arg(mode)
+                    if (details.mouseBackend === "SendInput") return qsTr("%1 · SendInput").arg(mode)
+                    return mode
+                }
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
                 color: Qt.alpha(details.foreground, 0.75)
                 font.pixelSize: 13
             }

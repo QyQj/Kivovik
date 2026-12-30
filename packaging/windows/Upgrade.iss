@@ -9,6 +9,58 @@ function QueryFullProcessImageName(Process: THandle; Flags: Cardinal; Filename: 
 function CloseHandle(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
 
+procedure GetSystemTimeAsFileTime(var FileTime: Int64);
+  external 'GetSystemTimeAsFileTime@kernel32.dll stdcall';
+function GetExitCodeProcess(Process: THandle; var Code: Cardinal): Boolean;
+  external 'GetExitCodeProcess@kernel32.dll stdcall';
+
+procedure MarkUpgrade(const Id: String);
+var
+  Stamp: Int64;
+begin
+  if Id = '' then Exit;
+  GetSystemTimeAsFileTime(Stamp);
+  if not RegWriteStringValue(HKLM64, 'SOFTWARE\Kivovik', 'Upgrade' + Id, IntToStr(Stamp)) then
+    RaiseException('无法通知正在运行的 Kivovik 准备升级。');
+end;
+
+procedure FinishUpgradeStop;
+var
+  Code: Cardinal;
+begin
+  if UpgradeTray <> '' then RegDeleteValue(HKLM64, 'SOFTWARE\Kivovik', 'Upgrade' + UpgradeTray);
+  if UpgradeService <> '' then RegDeleteValue(HKLM64, 'SOFTWARE\Kivovik', 'Upgrade' + UpgradeService);
+  if UpgradeProcess <> 0 then begin
+    if GetExitCodeProcess(UpgradeProcess, Code) and (Code = $4B56) then ResumeTray := True;
+    CloseHandle(UpgradeProcess);
+    UpgradeProcess := 0;
+  end;
+end;
+
+function OriginalUserIsStandard: Boolean;
+var
+  Code: Integer;
+begin
+  // Explicitly elevated setup has no unelevated token for runasoriginaluser.
+  Result := ExecAsOriginalUser(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 1 } else { exit 0 }"',
+    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+function CanLaunchClient: Boolean;
+begin
+  Result := ClientLaunchAllowed;
+end;
+
+procedure RestoreTray;
+var
+  Code: Integer;
+begin
+  if (UpgradeOwner <> '') and (not ClientLaunchAllowed or not ExecAsOriginalUser(ExpandConstant('{app}\Kivovik.exe'),
+      '--after-upgrade ' + UpgradeOwner, ExpandConstant('{app}'), SW_HIDE, ewNoWait, Code)) then
+    SuppressibleMsgBox('请在原用户桌面重新启动 Kivovik 以恢复远控。', mbError, MB_OK, IDOK);
+end;
+
 const
   PROCESS_QUERY_LIMITED_INFORMATION = $1000;
   WM_ENDSESSION = $0016;
@@ -31,10 +83,15 @@ begin
     if (CompareText(Filename, ExpandConstant('{app}\Kivovik.exe')) <> 0) and
        ((PreviousDirectory = '') or (CompareText(Filename, AddBackslash(PreviousDirectory) + 'Kivovik.exe') <> 0)) then Exit;
     // The hidden tray window already handles this notification in 0.6.0 and 0.6.1.
-    if PostMessage(Tray, WM_ENDSESSION, 1, ENDSESSION_CLOSEAPP) then
+    if PostMessage(Tray, WM_ENDSESSION, 1, ENDSESSION_CLOSEAPP) then begin
       Log('Requested Kivovik tray exit: ' + Filename);
+      if (UpgradeProcess = 0) and (IntToStr(ProcessId) = UpgradeTray) then begin
+        UpgradeProcess := Process;
+        Process := 0;
+      end;
+    end;
   finally
-    CloseHandle(Process);
+    if Process <> 0 then CloseHandle(Process);
   end;
 end;
 
@@ -50,18 +107,45 @@ begin
   end;
 end;
 
+function LogDirectory(const Client: String): String;
+begin
+  // Use a separate uninstall log for each location. A moved installation must not delete new files
+  // later created at its former path. The suffix only names a directory.
+  Result := ExpandConstant('{#MachineDir}\Uninstall-') + GetMD5OfUnicodeString(Lowercase(Client));
+end;
+
+function UninstallDirectory(Param: String): String;
+begin
+  // A loose-file log would delete user-edited Qt resources later, even when the upgrade kept them.
+  Result := LogDirectory(ExpandConstant('{app}')) + '-qrc';
+end;
+
+procedure RemovePreviousUninstaller;
+var
+  OldFolder: String;
+begin
+  OldFolder := LogDirectory(PreviousDirectory);
+  if CompareText(ExtractFileDir(PreviousUninstaller), OldFolder + '-qrc') = 0 then
+    OldFolder := OldFolder + '-qrc';
+  if (CompareText(OldFolder, UninstallDirectory('')) = 0) or
+     (CompareText(PreviousUninstaller, OldFolder + '\unins000.exe') <> 0) then Exit;
+  DeleteFile(ChangeFileExt(PreviousUninstaller, '.msg'));
+  DeleteFile(ChangeFileExt(PreviousUninstaller, '.dat'));
+  DeleteFile(PreviousUninstaller);
+  RemoveDir(OldFolder);
+end;
+
 function HasUninstallLog: Boolean;
 var
-  Location, Uninstaller, Directory: String;
+  Location, Uninstaller: String;
 begin
   Result := False;
-  Directory := ExpandConstant('{app}');
   if not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
-      'InstallLocation', Location) or (CompareText(RemoveBackslashUnlessRoot(Location), Directory) <> 0) then Exit;
+      'InstallLocation', Location) or (CompareText(RemoveBackslashUnlessRoot(Location), ExpandConstant('{app}')) <> 0) then Exit;
   if not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
       'UninstallString', Uninstaller) then Exit;
   Uninstaller := RemoveQuotes(Uninstaller);
-  if (CompareText(ExtractFileDir(Uninstaller), Directory) <> 0) or
+  if (CompareText(ExtractFileDir(Uninstaller), UninstallDirectory('')) <> 0) or
      (CompareText(ExtractFileExt(Uninstaller), '.exe') <> 0) or
      (CompareText(Copy(ExtractFileName(Uninstaller), 1, 5), 'unins') <> 0) then Exit;
   Result := FileExists(Uninstaller) and FileExists(ChangeFileExt(Uninstaller, '.dat'));
@@ -73,7 +157,7 @@ var
   Entry, Filename: String;
 begin
   if UnchangedFiles <> nil then UnchangedFiles.Clear;
-  // Portable startup copies have no Inno log to inherit skipped file entries from.
+  // A portable or older client-side uninstaller cannot own entries skipped by the new installer.
   if not HasUninstallLog then Exit;
   if UnchangedFiles = nil then UnchangedFiles := TStringList.Create;
   UnchangedFiles.Sorted := False;
@@ -139,11 +223,13 @@ begin
       WizardForm.SelectTasksLabel.Caption := InstallTasksLabel;
     end;
   end;
+  if (CurPageID = wpFinished) and not ClientLaunchAllowed and not WizardSilent then
+    WizardForm.FinishedLabel.Caption := '安装完成。请在普通用户桌面打开 Kivovik。';
   if not UpgradeMode then Exit;
   WizardForm.Caption := '升级 Kivovik {#DisplayVersion}';
   if CurPageID = wpSelectTasks then begin
     WizardForm.PageNameLabel.Caption := '升级 Kivovik';
-    WizardForm.PageDescriptionLabel.Caption := '升级时会退出托盘程序并暂停服务，请先断开远程连接。';
+    WizardForm.PageDescriptionLabel.Caption := '升级期间连接会暂时中断，支持自动重连的主控端会等待升级完成。';
     if (PreviousDirectory <> '') and (CompareText(PreviousDirectory, WizardDirValue) <> 0) then
       WizardForm.SelectTasksLabel.Caption := '完整安装并迁移原有设置到 ' + WizardDirValue
     else
@@ -153,12 +239,18 @@ begin
   end else if CurPageID = wpSelectDir then begin
     WizardForm.PageNameLabel.Caption := '更改升级位置';
     WizardForm.PageDescriptionLabel.Caption := '选择新目录后，安装器会迁移原有设置。';
-  end else if CurPageID = wpInstalling then
-    WizardForm.PageNameLabel.Caption := '正在升级 Kivovik'
-  else if CurPageID = wpFinished then begin
+  end else if CurPageID = wpPreparing then begin
+    WizardForm.PageNameLabel.Caption := '准备升级 Kivovik';
+    WizardForm.PageDescriptionLabel.Caption := '正在准备升级，请稍候。';
+  end else if CurPageID = wpInstalling then begin
+    WizardForm.PageNameLabel.Caption := '正在升级 Kivovik';
+    WizardForm.PageDescriptionLabel.Caption := '正在更新程序文件和配置，请稍候。';
+  end else if CurPageID = wpFinished then begin
     WizardForm.FinishedHeadingLabel.Caption := 'Kivovik 升级完成';
     if LegacyListenerDisabled then
       WizardForm.FinishedLabel.Caption := '旧版开机访问已停用。如需无人值守，请在连接页依次开启“允许本机被控制”和“无人值守”。'
+    else if not ClientLaunchAllowed then
+      WizardForm.FinishedLabel.Caption := '升级完成。请在普通用户桌面打开 Kivovik。'
     else
       WizardForm.FinishedLabel.Caption := '已将 Kivovik 升级到 {#DisplayVersion}。单击“完成”退出向导。';
   end;

@@ -1,6 +1,7 @@
 module;
 #include <windows.h>
 #include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -30,8 +31,13 @@ public:
         if (!server.listen("Kivovik.Stream." + QString::fromStdWString(link.ticket())))
             throw std::runtime_error("无法创建串流控制通道。");
         connect(&server, &QLocalServer::newConnection, this, [this] { accept(); });
-        connect(&process, &QProcess::finished, this, [this] { failed(); });
-        connect(&process, &QProcess::errorOccurred, this, [this] { failed(); });
+        const auto stopped = [this] {
+            // A process exit can precede delivery of the pipe's last readyRead.
+            // During a requested shutdown, let the pipe close or the shared deadline expire.
+            if (!ending() || !channel) failed();
+        };
+        connect(&process, &QProcess::finished, this, stopped);
+        connect(&process, &QProcess::errorOccurred, this, stopped);
         connect(socket, &QSslSocket::bytesWritten, this, [this] { readStream(); });
         connect(socket, &QSslSocket::encryptedBytesWritten, this, [this] { readStream(); });
     }
@@ -67,6 +73,11 @@ public:
 
     host::Connection& state() const { return link.state(); }
 
+    void requestDisconnect() { requestEnd(host::EndRequest::disconnect); }
+    void requestUpgrade() { requestEnd(host::EndRequest::upgrade); }
+    bool ending() const { return !endDeadline.isForever(); }
+    QDeadlineTimer deadline() const { return endDeadline; }
+
     void update()
     {
         const auto tick = state().brokerTick.load();
@@ -91,8 +102,18 @@ private:
     QLocalSocket* channel{};
     QByteArray init;
     std::function<void()> onEnd;
+    QDeadlineTimer endDeadline{QDeadlineTimer::Forever};
     bool brokerStarted{};
     ULONGLONG started{}, nextStart{};
+
+    void requestEnd(host::EndRequest reason)
+    {
+        if (ending()) return;
+        // Only the stream knows where a clipboard or cursor record ends.
+        endDeadline = QDeadlineTimer(2s, Qt::PreciseTimer);
+        state().endRequest = reason;
+        QTimer::singleShot(2s, Qt::PreciseTimer, this, [this] { failed(); });
+    }
 
     void failed()
     {
@@ -129,7 +150,9 @@ private:
 
     void pump(QIODevice& source, QIODevice& target, qint64 pending)
     {
-        const auto limit = 256 * 1024 - target.bytesToWrite() - pending;
+        // Forward the bounded remainder before the local channel is destroyed.
+        const auto limit = &source == channel && channel->state() == QLocalSocket::UnconnectedState
+            ? source.bytesAvailable() : 256 * 1024 - target.bytesToWrite() - pending;
         if (limit <= 0 || !source.bytesAvailable()) return;
         const auto bytes = source.read(std::min(source.bytesAvailable(), limit));
         if (bytes.isEmpty() || target.write(bytes) != bytes.size()) failed();
