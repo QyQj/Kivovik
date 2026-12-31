@@ -123,16 +123,22 @@ public:
     PointerActivity activity() const;
     void bindDesktop(std::optional<DesktopGeometry> layout);
     bool activeDesktop() const { return !device || device->activeDesktop(); }
+    bool supportsLockKeys() const
+    {
+        return localSubmit || (boundLayout && boundLayout->valid() && device->onUnlockedDesktop());
+    }
     bool leftDown() const { return buttons.contains(std::to_underlying(MouseButton::left)); }
 
 private:
     bool submit(InputEvent event);
+    bool changeLockKeys(int target);
     void recordApplied(InputEvent event);
     mutable std::mutex activityMutex;
     PointerActivity applied;
     std::optional<PixelPoint> previousTarget;
     std::optional<DesktopGeometry> boundLayout;
     std::optional<VirtualHid> device;
+    int pendingLocks{}, expectedLocks{};
     MouseInjection injection;
     Submit localSubmit;
     Route signIn;

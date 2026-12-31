@@ -33,6 +33,13 @@ import std;
 namespace kivovik {
 
 using Clock = std::chrono::steady_clock;
+inline qint64 nextVideoFrameNumber(qint64 number)
+{
+    ++number;
+    if (!static_cast<std::uint32_t>(number)) ++number;
+    return number;
+}
+
 inline constexpr qsizetype maxMessageBytes = 4096;
 inline constexpr qsizetype cursorHeaderBytes = 9;
 inline constexpr auto desktopPermission = "allowDesktopControl";
@@ -41,7 +48,7 @@ inline constexpr auto approvalTimeout = std::chrono::seconds(90);
 inline constexpr auto keepAliveInterval = std::chrono::seconds(1);
 inline constexpr auto controlTimeout = std::chrono::seconds(5);
 inline constexpr auto closeTimeout = std::chrono::seconds(2);
-inline constexpr int streamSessionVersion = 21;
+inline constexpr int streamSessionVersion = 22;
 inline constexpr qsizetype mediaKeyBytes = 32;
 enum class Phase { hello, reveal, approval, authorization, offer, input, delegated };
 
@@ -183,11 +190,12 @@ struct Context : QObject {
     std::atomic<MouseMode> hostInputMode{MouseMode::desktop};
     std::atomic<InputBackend> hostMouseBackend{InputBackend::unknown};
     bool peerMouseBackend = false;
+    bool peerDesktopLockKeys = false;
     std::atomic<std::uint32_t> hostInputGeneration{};
     std::uint32_t firstInputGeneration{};
     bool keepDesktopInput{}, sourcePending{}, inputPaused{};
     void resumeDesktopInput();
-    void pauseControllerInput(bool pause);
+    void pauseControllerInput(bool pause, bool lockKeys);
     std::mutex inputSendMutex;
     std::set<std::int32_t> sentKeysDown, sentButtonsDown;
     Clock::time_point lastKeyboardInput{}, lastMouseInput{};
@@ -232,6 +240,7 @@ struct Context : QObject {
     bool desktopStarted = false;
     bool peerDesktopUpdates = false;
     bool peerDesktopModes = false;
+    bool peerScreenTabs = false;
     std::function<bool()> signInRequired;
     bool timerPeriodActive = false;
     std::optional<VideoSettings> initialVideo;

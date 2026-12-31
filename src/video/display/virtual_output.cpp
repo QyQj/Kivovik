@@ -7,6 +7,7 @@ module kivovik.video:virtual_output;
 import kivovik.video;
 import kivovik.virtual_device;
 import :display_topology;
+import :display_layout;
 import std;
 
 namespace kivovik {
@@ -77,83 +78,154 @@ bool verifyOriginal(DisplayTopology& original) noexcept
     }
     return false;
 }
+
+std::optional<DisplayTargets> targetsFor(const DisplayTopology& available, const DisplayTopology& original,
+                                         const display::Instances& instances, const VirtualLayout& layout)
+{
+    DisplayTopology reserved;
+    reserved.paths = original.paths;
+    DisplayTargets targets{};
+    auto remaining = std::ranges::count_if(layout, &VirtualScreen::enabled);
+    // Check each active PnP path once, even when all eight slots are occupied.
+    for (const auto& candidate : available.paths) {
+        if (!candidate.targetInfo.targetAvailable) continue;
+        const auto id = DisplayTopology::instanceId(candidate);
+        if (id.empty()) continue;
+        const auto match = std::ranges::find_if(instances, [&](const auto& name) {
+            return name.front() && !name.back() && !_wcsicmp(name.data(), id.c_str());
+        });
+        if (match == instances.end()) continue;
+        const auto slot = static_cast<std::size_t>(match - instances.begin());
+        if (!layout[slot].enabled() || targets[slot].targetInfo.targetAvailable) continue;
+        const auto path = available.pathForTarget(candidate.targetInfo, &reserved);
+        if (!path) return {};
+        targets[slot] = *path;
+        if (--remaining == 0) return targets;
+        // Inactive paths may offer the same free source to several targets.
+        reserved.paths.push_back(*path);
+        reserved.paths.back().flags |= DISPLAYCONFIG_PATH_ACTIVE;
+    }
+    return {};
+}
+
+bool outputsActive(const DisplayTopology& original, const display::Instances& instances,
+                   const VirtualLayout& layout, bool requireSignal = false, bool checkColor = true)
+{
+    const auto current = DisplayTopology::query();
+    const auto targets = targetsFor(current, original, instances, layout);
+    if (!targets || !current.sameLayout(arrangeDisplays(original, *targets, layout, false))) return false;
+    for (std::size_t slot = 0; slot < layout.size(); ++slot) {
+        const auto& output = layout[slot];
+        if (!output.enabled()) continue;
+        const auto& path = (*targets)[slot];
+        if (!current.matches(path, output.size, output.mode, requireSignal)) return false;
+        if (checkColor && readColor(path.targetInfo) != std::pair{output.mode.hdr, output.mode.bitsPerChannel})
+            return false;
+    }
+    return true;
+}
+
+void configure(const DisplayTopology& original, const DisplayTargets& targets, const display::Instances& instances,
+               const VirtualLayout& layout, bool updating)
+{
+    auto next = arrangeDisplays(original, targets, layout, updating);
+    // Validation sees the previous GDI mode list. Only SDC_APPLY can refresh it.
+    auto result = updating ? next.set(SDC_APPLY | SDC_FORCE_MODE_ENUMERATION) : next.set(SDC_VALIDATE, true);
+    if (updating && result != ERROR_SUCCESS) {
+        next = arrangeDisplays(original, targets, layout, false);
+        result = next.set(SDC_APPLY | SDC_FORCE_MODE_ENUMERATION, true);
+    } else if (!updating && result == ERROR_SUCCESS) result = next.set(SDC_APPLY, true);
+    if (result != ERROR_SUCCESS)
+        throw std::runtime_error(std::format("Windows 无法应用虚拟屏布局 (错误 {})。", result));
+    if (!outputsActive(original, instances, layout, updating, false))
+        throw std::runtime_error("Windows 返回的屏幕布局、尺寸或信号时序与请求不符。请尝试整数刷新率或其他分辨率。");
+    for (std::size_t slot = 0; slot < layout.size(); ++slot)
+        if (layout[slot].enabled()) setColor(targets[slot].targetInfo, layout[slot].mode);
+    if (!outputsActive(original, instances, layout, updating))
+        throw std::runtime_error("切换色彩后，虚拟屏布局或刷新率发生变化。");
+}
+
+void applyOutputs(const DisplayTopology& original, const display::Instances& instances,
+                  const VirtualLayout& layout, bool updating)
+{
+    const auto until = std::chrono::steady_clock::now() + 5s;
+    std::optional<DisplayTargets> targets;
+    do {
+        targets = targetsFor(DisplayTopology::query(QDC_ALL_PATHS), original, instances, layout);
+        if (targets) break;
+        std::this_thread::sleep_for(100ms);
+    } while (std::chrono::steady_clock::now() < until);
+    if (!targets) throw std::runtime_error("当前会话无法使用该虚拟输出，请检查控制台会话和驱动。");
+
+    // Verify the replacement before disabling a panel. Never re-enable a previously hidden panel for this check.
+    const auto current = DisplayTopology::query();
+    auto extended = layout;
+    for (auto& output : extended) {
+        if (!output.enabled() || (updating && output.mode.privacy)) continue;
+        output.mode.privacy = false;
+        if (output.replaces.physical() && (!updating
+            || std::ranges::contains(current.paths, output.replaces, &DisplayTopology::sourceId))) output.replaces = {};
+    }
+    if (extended != layout) configure(original, *targets, instances, extended, updating);
+    configure(original, *targets, instances, layout, updating);
+}
 }
 
 class VirtualOutput {
 public:
-    VirtualOutput(DisplayResolution size, VirtualDisplayMode mode)
-        : size_(size), mode_(mode), original_(restorableLayout())
-    {
-        device_.emplace(size, mode);
-        instance_ = device_->instanceId();
-    }
-
-    VirtualOutput(DisplayResolution size, VirtualDisplayMode mode, DisplayTopology original, const std::wstring& instance)
-        : size_(size), mode_(mode), original_(std::move(original)), instance_(instance) {}
+    explicit VirtualOutput(const VirtualLayout& layout) : original_(restorableLayout()), layout_(layout) {}
 
     ~VirtualOutput()
     {
         if (!restore()) qWarning("Windows could not restore the original display topology");
     }
 
-    void activate()
+    void activate() { apply(layout_, false); }
+
+    void update(const VirtualLayout& layout)
     {
-        const auto until = std::chrono::steady_clock::now() + 5s;
-        do {
-            const auto path = DisplayTopology::query(QDC_ALL_PATHS).findDevice(instance_);
-            if (path) {
-                target_ = *path;
-                // Confirm the new output before disabling any existing one.
-                configure(false);
-                if (mode_.privacy) configure(true);
-                return;
-            }
-            std::this_thread::sleep_for(100ms);
-        } while (std::chrono::steady_clock::now() < until);
-        throw std::runtime_error("系统已创建虚拟显示设备，但当前会话无法使用该输出，请检查控制台会话和驱动。");
+        if (layout == layout_) return;
+        try {
+            apply(layout, true);
+        } catch (...) {
+            apply(layout_, true);
+            throw;
+        }
+        layout_ = layout;
     }
 
-    bool active() const
+    bool active(const VirtualLayout& expected) const
     {
-        const auto current = DisplayTopology::query();
-        const auto target = current.findDevice(instance_);
-        return target && current.matches(*target, size_, mode_) && (mode_.privacy || current.preserves(original_))
-            && readColor(target->targetInfo) == std::pair{mode_.hdr, mode_.bitsPerChannel};
+        return layout_ == expected && outputsActive(original_, instances_, layout_);
     }
 
     bool restore() noexcept
     {
-        if (!device_) return true;
-        if (changed_) original_.set(SDC_APPLY);
-        const bool removed = device_->remove();
-        device_.reset();
-        return verifyOriginal(original_) && removed;
+        if (restored_) return *restored_;
+        if (std::ranges::any_of(devices_, [](const auto& device) { return device.has_value(); }))
+            original_.set(SDC_APPLY);
+        const bool removed = display::releaseDevices(devices_);
+        // A driver can attach a monitor and then fail before its constructor returns.
+        restored_ = verifyOriginal(original_) && removed;
+        return *restored_;
     }
 
 private:
-    DisplayResolution size_;
-    VirtualDisplayMode mode_;
     DisplayTopology original_;
-    std::wstring instance_;
-    std::optional<VirtualDisplayDevice> device_;
-    DISPLAYCONFIG_PATH_INFO target_{};
-    bool changed_ = false;
+    VirtualLayout layout_;
+    display::Devices devices_;
+    display::Instances instances_{};
+    std::optional<bool> restored_;
 
-    void configure(bool privacy)
+    void apply(const VirtualLayout& layout, bool updating)
     {
-        auto layout = privacy ? DisplayTopology{} : original_;
-        layout.makePrimary(target_, size_, mode_.refreshMilliHz);
-        changed_ = true;
-        layout.apply();
-        auto current = DisplayTopology::query();
-        auto expected = mode_;
-        expected.privacy = privacy;
-        if (!current.matches(target_, size_, expected) || (!privacy && !current.preserves(original_)))
-            throw std::runtime_error("Windows 返回的屏幕布局、尺寸或信号时序与请求不符。请尝试整数刷新率或其他分辨率。");
-        setColor(target_.targetInfo, mode_);
-        current = DisplayTopology::query();
-        if (!current.matches(target_, size_, expected) || (!privacy && !current.preserves(original_)))
-            throw std::runtime_error("切换色彩后，虚拟屏布局或刷新率发生变化。");
+        // An incomplete rollback must not be mistaken for the last confirmed set of devices.
+        instances_ = {};
+        const auto instances = display::prepareDevices(devices_, layout);
+        applyOutputs(original_, instances, layout, updating);
+        if (!display::releaseDevices(devices_, layout) || !outputsActive(original_, instances, layout))
+            throw std::runtime_error("无法确认虚拟屏已移除或新布局仍然有效。");
+        instances_ = instances;
     }
 };
 
@@ -162,16 +234,15 @@ void display::saveLayout(std::span<std::byte> snapshot)
     restorableLayout().save(snapshot);
 }
 
-void display::activateOutput(std::span<const std::byte> snapshot, const std::wstring& instance,
-                             DisplayResolution size, VirtualDisplayMode mode)
+void display::activateOutput(std::span<const std::byte> snapshot, const Instances& instances,
+                             const VirtualLayout& layout, bool updating)
 {
-    VirtualOutput(size, mode, DisplayTopology::load(snapshot), instance).activate();
+    applyOutputs(DisplayTopology::load(snapshot), instances, layout, updating);
 }
 
-bool display::outputActive(std::span<const std::byte> snapshot, const std::wstring& instance,
-                           DisplayResolution size, VirtualDisplayMode mode)
+bool display::outputActive(std::span<const std::byte> snapshot, const Instances& instances, const VirtualLayout& layout)
 {
-    return VirtualOutput(size, mode, DisplayTopology::load(snapshot), instance).active();
+    return outputsActive(DisplayTopology::load(snapshot), instances, layout);
 }
 
 void display::restoreLayout(std::span<const std::byte> snapshot)

@@ -92,7 +92,7 @@ void installProfile(std::wstring_view listenerSid, const std::wstring& owner, bo
     // Machine DPAPI requires a separate protected ACL. Only the dedicated listener may read it.
     std::wstring acl = L"D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
     acl += std::format(L"(A;CI;KR;;;{})", listenerSid);
-    // Owner access is confined to flags and the original settings path on the root.
+    // The owner can query root values only.
     const auto rootAcl = acl + std::format(L"(A;;0x0001;;;{})", owner);
     PSECURITY_DESCRIPTOR security{};
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(rootAcl.c_str(), SDDL_REVISION_1, &security, nullptr))
@@ -125,10 +125,6 @@ void installProfile(std::wstring_view listenerSid, const std::wstring& owner, bo
     }
     if (const auto status = RegSetValueExW(key, L"Owner", 0, REG_SZ, reinterpret_cast<const BYTE*>(owner.c_str()),
             DWORD((owner.size() + 1) * sizeof(wchar_t)))) failed("保存开机用户失败", status);
-    const auto preferences = preferencesDirectory();
-    if (const auto status = RegSetValueExW(key, L"PreferencesDirectory", 0, REG_SZ,
-            reinterpret_cast<const BYTE*>(preferences.c_str()), DWORD((preferences.size() + 1) * sizeof(wchar_t))))
-        failed("保存开机设置路径失败", status);
     DWORD scope = local ? 1 : 0;
     if (const auto status = RegSetValueExW(key, L"Loopback", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&scope),
             sizeof(scope))) failed("保存监听范围失败", status);
@@ -151,7 +147,7 @@ static std::wstring prepareHostDirectory()
     } else if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) {
         failed("无法查询开机配置", status);
     }
-    return installFiles();
+    return checkedRuntimeDirectory();
 }
 
 void configureHost(bool enable, bool loopback)

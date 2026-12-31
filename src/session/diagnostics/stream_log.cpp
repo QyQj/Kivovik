@@ -13,18 +13,16 @@ module;
 
 export module kivovik.session:stream_log;
 import std;
-import kivovik.startup;
 import kivovik.input;
 
 namespace kivovik {
 export QString streamLogFolder()
 {
     const auto app = QCoreApplication::applicationName();
-    if (app == QStringLiteral("KivovikStream") || app == QStringLiteral("KivovikService")
-        || (app == QStringLiteral("Kivovik") && startup::installedRuntime()))
-        return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + QStringLiteral("/logs");
+    if (app == QStringLiteral("Kivovik") || app == QStringLiteral("KivovikStream") || app == QStringLiteral("KivovikService"))
+        return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/Kivovik/logs");
     const auto root = QCoreApplication::applicationDirPath() + QStringLiteral("/logs");
-    return QCoreApplication::applicationName() == QStringLiteral("Kivovik.VideoTest")
+    return app == QStringLiteral("Kivovik.VideoTest")
         ? root + QStringLiteral("/video-test") : root;
 }
 
@@ -41,6 +39,14 @@ bool rotateStreamLog(const QString& path)
     for (; slot > 1; --slot)
         if (!QFile::rename(archive(slot - 1), archive(slot))) return false;
     return QFile::rename(path, archive(1));
+}
+
+QString logFilePrefix()
+{
+    const auto app = QCoreApplication::applicationName();
+    if (app == QStringLiteral("KivovikService")) return QStringLiteral("/service-");
+    if (app == QStringLiteral("KivovikStream")) return QStringLiteral("/stream-");
+    return QStringLiteral("/");
 }
 
 class StreamLogWriter {
@@ -62,7 +68,7 @@ public:
                 qWarning() << "Cannot create stream log folder" << directory;
                 return;
             }
-            const auto path = directory + (host ? QStringLiteral("/host") : QStringLiteral("/controller"))
+            const auto path = prefix + (host ? QStringLiteral("host") : QStringLiteral("controller"))
                 + QLatin1StringView(suffix) + QStringLiteral(".jsonl");
             QFile file(path);
             auto line = makeLine();
@@ -87,6 +93,7 @@ private:
     std::atomic<int> pending = 0;
     std::atomic<int> dropped = 0;
     const QString directory = streamLogFolder();
+    const QString prefix = directory + logFilePrefix();
     QThreadPool thread;
 };
 

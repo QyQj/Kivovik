@@ -21,7 +21,7 @@ enum class RecoveryStage { none, grace, waiting, reconnecting, restoring, expire
 enum class CaptureState { released, acquiring, captured, releasing };
 enum class AuthorizationPolicy { automatic, explicitApproval, listener, stream, desktop };
 enum class ListenScope { lan, loopback };
-void applyHostSettings(std::span<char*> arguments);
+int runHostSettings(int argc, char** argv);
 
 // May enumerate a large directory. Call from a file worker, never from the session loop.
 FileListing listLocalFiles(const std::wstring& directory, bool openDesktop = false, bool includeLocations = false);
@@ -139,7 +139,8 @@ struct SessionStatus {
     InputBackend mouseBackend = InputBackend::unknown;
     bool cursorTurnAvailable = true;
     bool rawTurnAvailable = true;
-    std::uint32_t lockKeysRevision = 0; // Zero for legacy peers. Resample when the desktop resumes.
+    std::uint32_t keyboardRevision = 0; // Invalidate queued keys on desktop resume even without LED feedback.
+    bool syncLockKeys = false;
     VideoReceiveState videoReceiveState = VideoReceiveState::inactive;
     // Before the first settings result both peers use the original wire defaults.
     VideoSettings videoSettings{.capture = CaptureBackend::wgc};
@@ -150,6 +151,7 @@ struct SessionStatus {
     bool videoEncrypted = true;
     bool initialVideoNegotiated = false;
     bool videoSettingsPending = false;
+    std::uint32_t screenFirstFrame{};
     std::wstring videoSettingsMessage;
     std::optional<std::uint64_t> receivedVideoBitsPerSecond;
     std::optional<double> videoPacketLossPercent;

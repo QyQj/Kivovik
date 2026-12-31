@@ -25,9 +25,7 @@ public:
 
     Target current(bool forPlayback = false)
     {
-        const auto tick = data.tick.load();
-        if (data.closing || data.session != currentSession() || !tick || GetTickCount64() - tick > 4000)
-            return Target::none;
+        if (!currentSessionActive()) return Target::none;
         const auto state = stateOf(data.session);
         const bool unlocked = state == SessionState::unlocked;
         if (data.user) {
@@ -72,11 +70,16 @@ public:
 
     bool stillActive() const { return receivesInput(); }
 
-    Target inputTarget()
+    bool onUserDesktop() const
     {
-        if (data.user && receivesInput() && identify(GetThreadDesktop(GetCurrentThreadId())) == Target::wallpaper)
-            return Target::user;
-        return current(true);
+        return data.user && receivesInput() && identify(GetThreadDesktop(GetCurrentThreadId())) == Target::wallpaper;
+    }
+
+    Target inputTarget(bool lockKeys)
+    {
+        // Automatic corrections may only use the desktop already bound to this thread.
+        if (lockKeys) return onUserDesktop() && currentSessionActive() ? Target::user : Target::none;
+        return onUserDesktop() ? Target::user : current(true);
     }
 
     bool canRetry() const
@@ -111,6 +114,12 @@ private:
     HDESK original;
     Handle attached{nullptr, CloseDesktop};
     DWORD error{}, reportedError{};
+
+    bool currentSessionActive() const
+    {
+        const auto tick = data.tick.load();
+        return !data.closing && data.session == currentSession() && tick && GetTickCount64() - tick <= 4000;
+    }
 
     static bool receivesInput()
     {

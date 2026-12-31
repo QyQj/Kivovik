@@ -107,48 +107,87 @@ begin
   end;
 end;
 
-function LogDirectory(const Client: String): String;
+function GetFileAttributes(Filename: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function PlainResourcePath(Filename: String): Boolean;
 begin
-  // Use a separate uninstall log for each location. A moved installation must not delete new files
-  // later created at its former path. The suffix only names a directory.
-  Result := ExpandConstant('{#MachineDir}\Uninstall-') + GetMD5OfUnicodeString(Lowercase(Client));
+  Result := False;
+  // Missing paths and reparse points, including junctions above qml, are never cleanup targets.
+  while Length(Filename) > 3 do begin
+    if (GetFileAttributes(Filename) and $400) <> 0 then Exit;
+    Filename := ExtractFileDir(Filename);
+  end;
+  Result := True;
 end;
 
-function UninstallDirectory(Param: String): String;
+function LegacyLogDirectory: String;
 begin
-  // A loose-file log would delete user-edited Qt resources later, even when the upgrade kept them.
-  Result := LogDirectory(ExpandConstant('{app}')) + '-qrc';
+  Result := ExpandConstant('{#LegacyMachineDir}\Uninstall-') + GetMD5OfUnicodeString(Lowercase(PreviousDirectory));
+end;
+
+procedure DetectPreviousInstall;
+var
+  Location, Product, Uninstaller, Folder, ServiceDirectory, OldLog: String;
+begin
+  PreviousUninstaller := '';
+  LooseQtInstall := False;
+  FullMachineInstall := False;
+  if (PreviousDirectory = '') or
+     not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
+       'InstallLocation', Location) or (CompareText(RemoveBackslashUnlessRoot(Location), PreviousDirectory) <> 0) or
+     not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
+       'DisplayName', Product) or (Product <> 'Kivovik') or
+     not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
+       'UninstallString', Uninstaller) then Exit;
+  Uninstaller := RemoveQuotes(Uninstaller);
+  Folder := ExtractFileDir(Uninstaller);
+  if (CompareText(ExtractFileName(Uninstaller), 'unins000.exe') <> 0) or
+     not PlainResourcePath(PreviousDirectory + '\Kivovik.exe') or not FileExists(PreviousDirectory + '\Kivovik.exe') or
+     not PlainResourcePath(Uninstaller) or not FileExists(Uninstaller) or
+     not PlainResourcePath(ChangeFileExt(Uninstaller, '.dat')) or not FileExists(ChangeFileExt(Uninstaller, '.dat')) then Exit;
+
+  if CompareText(Folder, PreviousDirectory) = 0 then
+    LooseQtInstall := True
+  else if CompareText(Folder, PreviousDirectory + '\Uninstall') <> 0 then begin
+    OldLog := LegacyLogDirectory;
+    if ((CompareText(Folder, OldLog) <> 0) and (CompareText(Folder, OldLog + '-qrc') <> 0) and
+        (CompareText(Folder, OldLog + '-core') <> 0)) or
+       not RegQueryStringValue(HKLM64, 'SOFTWARE\Kivovik', 'ServiceDirectory', ServiceDirectory) or
+       (CompareText(ServiceDirectory, ExpandConstant('{#LegacyMachineDir}')) <> 0) then Exit;
+    LooseQtInstall := CompareText(Folder, OldLog) = 0;
+    FullMachineInstall := True;
+  end;
+  PreviousUninstaller := Uninstaller;
+end;
+
+function HasUninstallLog: Boolean;
+begin
+  Result := (PreviousUninstaller <> '') and
+    (CompareText(ExtractFileDir(PreviousUninstaller), ExpandConstant('{app}\Uninstall')) = 0);
 end;
 
 procedure RemovePreviousUninstaller;
 var
-  OldFolder: String;
+  Folder, Machine: String;
 begin
-  OldFolder := LogDirectory(PreviousDirectory);
-  if CompareText(ExtractFileDir(PreviousUninstaller), OldFolder + '-qrc') = 0 then
-    OldFolder := OldFolder + '-qrc';
-  if (CompareText(OldFolder, UninstallDirectory('')) = 0) or
-     (CompareText(PreviousUninstaller, OldFolder + '\unins000.exe') <> 0) then Exit;
-  DeleteFile(ChangeFileExt(PreviousUninstaller, '.msg'));
+  if (PreviousUninstaller = '') or HasUninstallLog or not PlainResourcePath(PreviousUninstaller) or
+     not PlainResourcePath(ChangeFileExt(PreviousUninstaller, '.dat')) then Exit;
+  Folder := ExtractFileDir(PreviousUninstaller);
+  if PlainResourcePath(ChangeFileExt(PreviousUninstaller, '.msg')) then DeleteFile(ChangeFileExt(PreviousUninstaller, '.msg'));
   DeleteFile(ChangeFileExt(PreviousUninstaller, '.dat'));
   DeleteFile(PreviousUninstaller);
-  RemoveDir(OldFolder);
-end;
-
-function HasUninstallLog: Boolean;
-var
-  Location, Uninstaller: String;
-begin
-  Result := False;
-  if not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
-      'InstallLocation', Location) or (CompareText(RemoveBackslashUnlessRoot(Location), ExpandConstant('{app}')) <> 0) then Exit;
-  if not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kivovik_is1',
-      'UninstallString', Uninstaller) then Exit;
-  Uninstaller := RemoveQuotes(Uninstaller);
-  if (CompareText(ExtractFileDir(Uninstaller), UninstallDirectory('')) <> 0) or
-     (CompareText(ExtractFileExt(Uninstaller), '.exe') <> 0) or
-     (CompareText(Copy(ExtractFileName(Uninstaller), 1, 5), 'unins') <> 0) then Exit;
-  Result := FileExists(Uninstaller) and FileExists(ChangeFileExt(Uninstaller, '.dat'));
+  if CompareText(Folder, PreviousDirectory) <> 0 then RemoveDir(Folder);
+  if LegacyInstall then RemoveDir(PreviousDirectory);
+  if FullMachineInstall then begin
+    Machine := ExpandConstant('{#LegacyMachineDir}');
+    if PlainResourcePath(Machine + '\KivovikHid') then RemoveDir(Machine + '\KivovikHid');
+    if PlainResourcePath(Machine + '\networkinformation') then RemoveDir(Machine + '\networkinformation');
+    if (CompareText(Folder, LegacyLogDirectory + '-core') <> 0) and PlainResourcePath(Machine + '\platforms') then
+      RemoveDir(Machine + '\platforms');
+    if PlainResourcePath(Machine + '\tls') then RemoveDir(Machine + '\tls');
+    RemoveDir(Machine);
+  end;
 end;
 
 procedure FindUnchangedFiles;
@@ -229,16 +268,16 @@ begin
   WizardForm.Caption := '升级 Kivovik {#DisplayVersion}';
   if CurPageID = wpSelectTasks then begin
     WizardForm.PageNameLabel.Caption := '升级 Kivovik';
-    WizardForm.PageDescriptionLabel.Caption := '升级期间连接会暂时中断，支持自动重连的主控端会等待升级完成。';
+    WizardForm.PageDescriptionLabel.Caption := '升级期间连接会暂时中断。首次切换到单目录版时，两端都需升级并重新配对。';
     if (PreviousDirectory <> '') and (CompareText(PreviousDirectory, WizardDirValue) <> 0) then
-      WizardForm.SelectTasksLabel.Caption := '完整安装并迁移原有设置到 ' + WizardDirValue
+      WizardForm.SelectTasksLabel.Caption := '完整安装并更新服务路径到 ' + WizardDirValue
     else
-      WizardForm.SelectTasksLabel.Caption := '保留配对和设置，原地升级到 ' + WizardDirValue;
+      WizardForm.SelectTasksLabel.Caption := '原地升级到 ' + WizardDirValue;
     WizardForm.BackButton.Caption := '更改位置(&B)';
     WizardForm.NextButton.Caption := '升级(&U)';
   end else if CurPageID = wpSelectDir then begin
     WizardForm.PageNameLabel.Caption := '更改升级位置';
-    WizardForm.PageDescriptionLabel.Caption := '选择新目录后，安装器会迁移原有设置。';
+    WizardForm.PageDescriptionLabel.Caption := '选择新目录后，所有程序和服务将从新目录运行。';
   end else if CurPageID = wpPreparing then begin
     WizardForm.PageNameLabel.Caption := '准备升级 Kivovik';
     WizardForm.PageDescriptionLabel.Caption := '正在准备升级，请稍候。';

@@ -5,23 +5,13 @@ param(
     [Parameter(Mandatory)][string]$Output,
     [string]$ISCC = 'ISCC.exe',
     [string]$Chinese,
-    [Parameter(Mandatory)][string]$Driver,
+    [string]$DisplayDriver,
     [string]$HidDriver,
     [string]$Qt = $env:QTDIR,
     [string]$Wdk = $env:WindowsSdkDir
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
-$hidSigner = $null
-if ($HidDriver) {
-    $HidDriver = (Resolve-Path -LiteralPath $HidDriver).Path
-    foreach ($file in 'KivovikHid.inf','KivovikHid.dll','KivovikHid.cat') {
-        if (!(Test-Path -LiteralPath "$HidDriver\$file" -PathType Leaf)) { throw "Missing HID package file $file" }
-    }
-    if ((Get-AuthenticodeSignature -LiteralPath "$HidDriver\KivovikHid.cat").Status -ne 'Valid') {
-        throw 'Use a signed KivovikHid package for the optional keyboard and mouse installer.'
-    }
-}
 $Build = (Resolve-Path $Build).Path
 $Output = (New-Item -ItemType Directory -Force -Path $Output).FullName
 $cache = Get-Content "$Build\CMakeCache.txt" -Raw
@@ -38,20 +28,40 @@ if ($version -notmatch '^\d+\.\d+\.\d+$' -or !$project.Contains("project(Kivovik
 }
 $id = [guid]::NewGuid().ToString('N')
 $stage = Join-Path $Output "stage-$id"
-if (!$HidDriver) {
-    # Build the signer and the exact payload together, outside the installed application tree.
-    $localHid = Join-Path $Output "hid-$id"
-    & "$root\drivers\windows\virtual_hid\Build.ps1" -Output $localHid -Wdk $Wdk
-    $HidDriver = Join-Path $localHid 'package'
-    $hidSigner = Join-Path $localHid 'KivovikHidSign.exe'
-    if (!(Test-Path -LiteralPath $hidSigner -PathType Leaf)) { throw 'Missing local HID signer.' }
+$argsForCompiler = @("/DStage=$stage","/DVersion=$version","/DDisplayVersion=$($info.FileVersion)","/DOutput=$Output")
+foreach ($kind in 'Display','Hid') {
+    $name = "Kivovik$kind"
+    $package = if ($kind -eq 'Display') { $DisplayDriver } else { $HidDriver }
+    if ($package) {
+        $package = (Resolve-Path -LiteralPath $package).Path
+        foreach ($extension in 'inf','dll','cat') {
+            if (!(Test-Path -LiteralPath "$package\$name.$extension" -PathType Leaf)) {
+                throw "Missing driver file $name.$extension"
+            }
+        }
+        if ((Get-AuthenticodeSignature -LiteralPath "$package\$name.cat").Status -ne 'Valid') {
+            throw "Use a signed $name package."
+        }
+    } else {
+        # The signer embeds this build's exact payload and never ships in the application directory.
+        $component = $kind.ToLowerInvariant()
+        $local = Join-Path $Output "$component-$id"
+        & "$root\drivers\windows\virtual_$component\Build.ps1" -Output $local -Wdk $Wdk
+        $package = Join-Path $local 'package'
+        $signer = Join-Path $local "$($name)Sign.exe"
+        if (!(Test-Path -LiteralPath $signer -PathType Leaf)) { throw "Missing local $name signer." }
+        $argsForCompiler += "/D$($kind)Signer=$signer"
+    }
+    $argsForCompiler += "/D$($kind)Driver=$package"
 }
 New-Item -ItemType Directory -Path "$stage\licenses","$stage\docs" | Out-Null
-foreach ($name in 'Kivovik','KivovikService','KivovikStream','KivovikWorker') {
-    Copy-Item "$Build\$name.exe" $stage
+$services = 'KivovikService.exe','KivovikStream.exe','KivovikWorker.exe'
+foreach ($file in @('Kivovik.exe') + $services) {
+    Copy-Item "$Build\$file" $stage
 }
-foreach ($lib in 'avcodec-62','avutil-60','swscale-9','swresample-6') {
-    Copy-Item "$Build\$lib.dll" $stage
+$ffmpeg = 'avcodec-62.dll','avutil-60.dll','swscale-9.dll','swresample-6.dll'
+foreach ($lib in $ffmpeg) {
+    Copy-Item "$Build\$lib" $stage
 }
 Copy-Item "$root\LICENSE","$root\README.md" $stage
 Copy-Item "$root\docs\third-party.md" "$stage\docs"
@@ -98,24 +108,36 @@ Set-Content "$stage\qt.conf" "[Paths]`r`nPrefix=.`r`nPlugins=.`r`nQmlImports=qml
 foreach ($file in 'qml\QtQuick\Controls\FluentWinUI3\qmldir','tls\qschannelbackend.dll','platforms\qwindows.dll','Qt6QuickControls2.dll','vcruntime140.dll') {
     if (!(Test-Path "$stage\$file")) { throw "Missing runtime file $file" }
 }
-$Driver = (Resolve-Path $Driver).Path
-if (!(Select-String -Path "$Driver\MttVDD.inf" -SimpleMatch '26.12.3.103')) { throw 'Use MttVDD 26.12.3 x64.' }
-foreach ($scriptFile in 'Maintenance.ps1','Firewall.ps1','VirtualDisplay.ps1','VirtualHid.ps1','VirtualHidTrust.ps1') {
+$scripts = 'Maintenance.ps1','Firewall.ps1','VirtualDriver.ps1','VirtualDriverTrust.ps1'
+foreach ($scriptFile in $scripts) {
     Copy-Item -LiteralPath "$PSScriptRoot\$scriptFile" -Destination $stage
 }
-Copy-Item "$Driver\LICENSE.txt" "$stage\licenses\MttVDD.txt"
-# The upgrade manifest is for files in the selected client directory only.
+Copy-Item "$root\drivers\windows\virtual_display\LICENSE.txt" "$stage\licenses\MttVDD.txt"
+
 Get-ChildItem -LiteralPath $stage -File -Recurse |
-    Where-Object { $_.Extension -ne '.ps1' -and $_.Name -notin 'KivovikService.exe','KivovikWorker.exe','KivovikStream.exe' } |
     ForEach-Object {
         $relative = $_.FullName.Substring($stage.Length + 1)
         $content = (Get-FileHash -LiteralPath $_.FullName -Algorithm MD5).Hash
         "$relative|$content"
     } |
     Set-Content -LiteralPath "$stage-RuntimeFiles.txt" -Encoding UTF8
-$argsForCompiler = @("/DDriver=$Driver","/DStage=$stage","/DVersion=$version","/DDisplayVersion=$($info.FileVersion)","/DOutput=$Output")
-$argsForCompiler += "/DHidDriver=$HidDriver"
-if ($hidSigner) { $argsForCompiler += "/DHidSigner=$hidSigner" }
+# A new uninstall log does not inherit ownership of existing client directories.
+Get-ChildItem -LiteralPath $stage -Directory -Recurse | Sort-Object FullName -Descending |
+    ForEach-Object { 'Type: dirifempty; Name: "{app}' + $_.FullName.Substring($stage.Length) + '"' } |
+    Set-Content -LiteralPath "$stage-ClientDirs.iss" -Encoding UTF8
+
+# These two layouts are used only to identify files installed by split-directory releases.
+$legacyScripts = 'Maintenance.ps1','Firewall.ps1','VirtualDisplay.ps1','VirtualHid.ps1','VirtualHidTrust.ps1'
+$legacyCore = $services + $legacyScripts + $ffmpeg + @(
+    'Qt6Core.dll','Qt6Network.dll','qt.conf','networkinformation\qnetworklistmanager.dll','tls\qschannelbackend.dll',
+    'msvcp140.dll','msvcp140_1.dll','msvcp140_atomic_wait.dll','vcruntime140.dll','vcruntime140_1.dll'
+)
+$legacyMachine = $services + $legacyScripts + @('Kivovik.exe','qt.conf','networkinformation\qnetworklistmanager.dll',
+    'platforms\qwindows.dll','tls\qcertonlybackend.dll','tls\qschannelbackend.dll')
+$legacyMachine += Get-ChildItem -LiteralPath $stage -File -Filter '*.dll' | Select-Object -ExpandProperty Name
+Set-Content -LiteralPath "$stage-LegacyCoreFiles.txt" -Value $legacyCore -Encoding UTF8
+Set-Content -LiteralPath "$stage-LegacyMachineFiles.txt" -Value $legacyMachine -Encoding UTF8
+
 if ($Chinese) { $argsForCompiler += "/DChinese=$((Resolve-Path $Chinese).Path)" }
 & $ISCC @argsForCompiler "$PSScriptRoot\Setup.iss"
 if ($LASTEXITCODE) { throw 'Inno Setup compilation failed.' }

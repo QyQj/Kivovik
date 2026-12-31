@@ -3,12 +3,6 @@
     if ($app.VersionInfo.ProductName -ne 'Kivovik' -or [version]$app.VersionInfo.ProductVersion -gt $PackageVersion) {
         throw '无法确认旧安装目录属于兼容版本的 Kivovik，请检查后重试。'
     }
-    foreach ($name in 'Kivovik.ini','logs') {
-        if ((Test-Path -LiteralPath "$legacyDir\$name") -and (Test-Path -LiteralPath "$homeDir\$name")) {
-            throw "新旧目录中同时存在 $name，请先确认保留哪一份。"
-        }
-    }
-    if (Test-Path "$legacyDir\logs") { Assert-Directory "$legacyDir\logs" }
     foreach ($child in Get-ChildItem -LiteralPath $legacyDir -Recurse -Force) {
         if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "旧安装目录中存在文件链接，已停止迁移。$($child.FullName)"
@@ -19,23 +13,13 @@
 function Move-LegacyInstall($Services) {
     Test-LegacyLayout
     Update-ServiceDirectory $Services
-    foreach ($name in 'Kivovik.ini','logs') {
-        if (Test-Path -LiteralPath "$legacyDir\$name") {
-            Move-Item -LiteralPath "$legacyDir\$name" -Destination $homeDir
-        }
-    }
-    if (Test-Path $bootKey) {
-        $preferences = (Get-ItemProperty $bootKey).PreferencesDirectory
-        if ($preferences -and $preferences.Replace('/','\') -eq $legacyDir) {
-            Set-ItemProperty $bootKey PreferencesDirectory $homeDir
-        }
-    }
-
     # Only remove files shipped by the package. Leave any user-created files in place.
     $files = @(Get-Content -LiteralPath "$PSScriptRoot\RuntimeFiles.txt" -Encoding UTF8 |
         ForEach-Object { $_.Split('|')[0] })
-    Remove-LegacyComponents $legacyDir
-    $files += 'KivovikDisplay.exe','KivovikUser.exe','Update.ps1','KivovikService.exe','KivovikWorker.exe','KivovikStream.exe'
+    if ($splitInstall) {
+        # The split client's directory did not own service executables or maintenance scripts.
+        $files = $files | Where-Object { $_ -notlike '*.ps1' -and $_ -notin 'KivovikService.exe','KivovikWorker.exe','KivovikStream.exe' }
+    }
     foreach ($file in $files) {
         if ($file -eq 'Kivovik.exe') { continue }
         $path = Join-Path $legacyDir $file

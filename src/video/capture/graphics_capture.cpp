@@ -29,6 +29,14 @@ struct DuplicationTarget {
     winrt::com_ptr<IDXGIOutput1> output;
 };
 
+HMONITOR captureMonitor()
+{
+    const auto monitor = reinterpret_cast<HMONITOR>(desktopMonitor());
+    MONITORINFO info{sizeof(info)};
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) throw std::runtime_error("所选屏幕已不可用。");
+    return monitor;
+}
+
 DuplicationTarget duplicationTarget(HMONITOR monitor)
 {
     winrt::com_ptr<IDXGIFactory1> factory;
@@ -67,7 +75,7 @@ class GraphicsDesktop {
 public:
     explicit GraphicsDesktop(VideoSettings settings)
     {
-        const auto monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        const auto monitor = captureMonitor();
         const auto target = captureTarget(settings.capture, monitor);
         winrt::check_hresult(D3D11CreateDevice(target.adapter.get(),
             target.adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
@@ -83,7 +91,7 @@ public:
     bool restartCapture(VideoSettings settings)
     {
         if (FAILED(device->GetDeviceRemovedReason())) return false;
-        const auto monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        const auto monitor = captureMonitor();
         const auto target = captureTarget(settings.capture, monitor);
         if (target.adapter) {
             winrt::com_ptr<IDXGIAdapter> current;
@@ -341,7 +349,7 @@ private:
         duplication->GetDesc(&description);
         source = {static_cast<int>(description.ModeDesc.Width), static_cast<int>(description.ModeDesc.Height)};
         if (!validVideoSize(source.Width, source.Height))
-            throw std::runtime_error("The primary display size is outside the supported video dimensions");
+            throw std::runtime_error("The selected display size is outside the supported video dimensions");
 
         // Own the BGRA surface after ReleaseFrame and let both existing conversion paths read it.
         D3D11_TEXTURE2D_DESC texture{};
@@ -450,7 +458,7 @@ private:
     void configureProcessor()
     {
         if (!validVideoSize(source.Width, source.Height))
-            throw std::runtime_error("The primary display size is outside the supported video dimensions");
+            throw std::runtime_error("The selected display size is outside the supported video dimensions");
         output = {source.Width, source.Height};
         surfaces = {};
         latest = {};

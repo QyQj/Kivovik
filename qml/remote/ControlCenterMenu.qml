@@ -91,10 +91,21 @@ ControlMenu {
     }
     MenuItem {
         objectName: "virtualDisplaySettings"
-        text: !root.options.virtualDisplay ? qsTr("虚拟屏与隐私…")
+        readonly property bool selectVirtual: root.options.canConfigureVirtual === false
+        text: selectVirtual && root.options.signInDesktop ? qsTr("登录期间仅可调整单一虚拟主屏")
+              : selectVirtual ? qsTr("请先选择虚拟屏标签")
+              : !root.options.virtualDisplay ? qsTr("虚拟屏与隐私…")
               : root.options.privacy ? qsTr("虚拟屏 · 隐私模式…") : qsTr("虚拟屏 · 已启用…")
-        enabled: root.settingsAvailable && !root.bridge.videoSettingsPending
+        enabled: !selectVirtual && root.settingsAvailable && !root.bridge.videoSettingsPending
         onTriggered: root.virtualDisplayRequested()
+    }
+    MenuItem {
+        objectName: "restoreAllScreens"
+        visible: root.options.virtualCount > 0 && !root.options.privacy
+        height: visible ? implicitHeight : 0
+        text: qsTr("恢复全部原屏幕")
+        enabled: root.settingsAvailable && !root.bridge.videoSettingsPending
+        onTriggered: root.bridge.changeVideoResolution(0, 0)
     }
     MenuSeparator {}
     MenuItem {

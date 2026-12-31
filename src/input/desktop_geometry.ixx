@@ -2,6 +2,15 @@ export module kivovik.desktop_geometry;
 import std;
 
 export namespace kivovik {
+struct ScreenId {
+    std::uint32_t low{}, high{}, source{};
+
+    constexpr bool physical() const { return low || high; }
+    constexpr int slot() const { return !physical() && source >= 1 && source <= 8 ? int(source - 1) : -1; }
+    static constexpr ScreenId virtualScreen(int slot) { return {0, 0, std::uint32_t(slot) + 1}; }
+    bool operator==(const ScreenId&) const = default;
+};
+
 struct PixelPoint {
     int x{}, y{};
     bool operator==(const PixelPoint&) const = default;
@@ -72,5 +81,7 @@ struct DesktopGeometry {
     }
 };
 
+void selectDesktopMonitor(std::uintptr_t monitor);
+std::uintptr_t desktopMonitor();
 std::optional<DesktopGeometry> desktopGeometry();
 }

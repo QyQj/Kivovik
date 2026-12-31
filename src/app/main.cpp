@@ -9,6 +9,7 @@
 
 import std;
 import kivovik.session;
+import kivovik.settings;
 import kivovik.startup;
 import kivovik.app;
 import kivovik.display_refresh;
@@ -21,18 +22,8 @@ int main(int argc, char** argv)
     if (argc >= 2 && std::string_view(argv[1]) == "--probe-video-hardware")
         return DesktopVideo::probeHardware(argc == 3 ? argv[2] : "wgc");
 
-    if (argc >= 2 && std::string_view(argv[1]) == "--host-settings") {
-        QCoreApplication app(argc, argv);
-        QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
-        try {
-            kivovik::applyHostSettings(std::span(argv + 2, argc - 2));
-            return 0;
-        } catch (const std::exception& error) {
-            const auto reason = QString::fromUtf8(error.what()).toStdWString();
-            MessageBoxW(nullptr, reason.c_str(), L"Kivovik · 系统设置", MB_ICONERROR);
-            return 1;
-        }
-    }
+    if (argc >= 2 && std::string_view(argv[1]) == "--host-settings")
+        return kivovik::runHostSettings(argc, argv);
 
     const bool signIn = argc == 2 && std::string_view(argv[1]) == "--after-sign-in";
     const bool upgrade = argc >= 2 && std::string_view(argv[1]) == "--after-upgrade";
@@ -67,7 +58,7 @@ int main(int argc, char** argv)
     QQuickStyle::setStyle(QStringLiteral("FluentWinUI3"));
     QFont::insertSubstitution(QStringLiteral("Segoe Fluent Icons"), QStringLiteral("Segoe MDL2 Assets"));
     QFontDatabase::setApplicationFallbackFontFamilies(QChar::Script_Han, {QStringLiteral("Microsoft YaHei UI")});
-    QCoreApplication::setOrganizationName(QStringLiteral("Kivovik"));
+    kivovik::configureUserData();
     QCoreApplication::setApplicationName(QStringLiteral("Kivovik"));
     QCoreApplication::setApplicationVersion(QStringLiteral(KIVOVIK_VERSION));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Kivovik · 回映"));

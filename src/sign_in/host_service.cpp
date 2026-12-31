@@ -5,6 +5,7 @@
 
 import std;
 import kivovik.session;
+import kivovik.settings;
 import kivovik.sign_in;
 import kivovik.startup;
 import kivovik.host_ipc;
@@ -82,6 +83,7 @@ DWORD run()
     char program[] = "KivovikService";
     char* argv[]{program, nullptr};
     QCoreApplication app(argc, argv);
+    configureUserData();
     QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
     const SessionRuntime runtime;
     const auto result = listen();
@@ -102,9 +104,11 @@ void WINAPI serviceMain(DWORD, LPWSTR*)
 }
 }
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+int main(int argc, char** argv)
 {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (argc >= 2 && std::string_view(argv[1]) == "--host-settings")
+        return kivovik::runHostSettings(argc, argv);
     SERVICE_TABLE_ENTRYW services[]{{const_cast<wchar_t*>(host::serviceName), serviceMain}, {}};
     return StartServiceCtrlDispatcherW(services) ? 0 : int(GetLastError());
 }

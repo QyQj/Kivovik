@@ -283,7 +283,7 @@ void RemoteInput::Impl::takeInputWhenReady()
         if (needsCursorClip()) updateCursorClip();
         if (captureArea && captureArea->isEnabled() && captureArea->hasActiveFocus()) {
             keyboard.activate(nativeWindow, remoteDisplay->visibility() == QWindow::FullScreen, localMessage);
-            keyboard.syncLockKeys(view.lockKeysRevision);
+            keyboard.beginRevision(view.keyboardRevision, view.syncLockKeys);
         }
         return;
     }
@@ -450,7 +450,7 @@ void RemoteInput::setLocalActions(std::function<void()> released, std::function<
 {
     impl->keyboard.pasteFiles = std::move(pasteFiles);
     impl->keyboard.forward = [this](InputEvent event) {
-        event.modeGeneration = impl->view.lockKeysRevision;
+        event.modeGeneration = impl->view.keyboardRevision;
         impl->session.sendInput(event);
     };
     impl->keyboard.local = [this, released = std::move(released), toggle = std::move(toggleFullScreen)](bool full) {

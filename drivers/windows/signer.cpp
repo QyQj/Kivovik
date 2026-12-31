@@ -6,6 +6,14 @@
 import std;
 
 namespace {
+#ifdef KIVOVIK_DISPLAY
+constexpr auto packageName = L"KivovikDisplay";
+constexpr auto certificateName = L"CN=Kivovik Local Display ";
+#else
+constexpr auto packageName = L"KivovikHid";
+constexpr auto certificateName = L"CN=Kivovik Local HID ";
+#endif
+
 using Bytes = std::vector<BYTE>;
 using Certificate = std::unique_ptr<const CERT_CONTEXT, decltype(&CertFreeCertificateContext)>;
 constexpr DWORD encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
@@ -37,17 +45,17 @@ void requireOriginal(const std::filesystem::path& file, WORD id)
                     FILE_FLAG_OPEN_REPARSE_POINT, nullptr), CloseHandle);
     if (handle.get() == INVALID_HANDLE_VALUE) {
         handle.release();
-        check(false, "Open HID package file");
+        check(false, "Open driver package file");
     }
     BY_HANDLE_FILE_INFORMATION info{};
-    check(GetFileInformationByHandle(handle.get(), &info), "HID package file information");
+    check(GetFileInformationByHandle(handle.get(), &info), "Driver package file information");
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || info.nFileSizeHigh ||
-        info.nFileSizeLow != expected.size()) throw std::runtime_error("Unexpected HID package file");
+        info.nFileSizeLow != expected.size()) throw std::runtime_error("Unexpected driver package file");
     Bytes bytes(info.nFileSizeLow);
     DWORD count{};
-    check(ReadFile(handle.get(), bytes.data(), info.nFileSizeLow, &count, nullptr), "Read HID package file");
+    check(ReadFile(handle.get(), bytes.data(), info.nFileSizeLow, &count, nullptr), "Read driver package file");
     if (count != expected.size() || !std::ranges::equal(bytes, expected))
-        throw std::runtime_error("HID package differs from build");
+        throw std::runtime_error("Driver package differs from build");
 }
 
 struct SigningKey {
@@ -97,7 +105,7 @@ Certificate createCertificate(NCRYPT_KEY_HANDLE key)
 {
     GUID guid{};
     if (CoCreateGuid(&guid) != S_OK) throw std::runtime_error("Generate signing identity");
-    std::wstring subject = L"CN=Kivovik Local HID ";
+    std::wstring subject = certificateName;
     for (const auto b : std::as_bytes(std::span(&guid, 1)))
         subject += std::format(L"{:02x}", std::to_integer<unsigned>(b));
     BYTE name[256]{};
@@ -127,7 +135,7 @@ Certificate createCertificate(NCRYPT_KEY_HANDLE key)
     if (expires.wMonth == 2 && expires.wDay == 29) expires.wDay = 28;
     Certificate cert(CertCreateSelfSignCertificate(key, &blob, CERT_CREATE_SELFSIGN_NO_KEY_INFO, nullptr,
                                                    &algorithm, nullptr, &expires, &extensions), CertFreeCertificateContext);
-    check(bool(cert), "Create local HID certificate");
+    check(bool(cert), "Create local driver certificate");
     return cert;
 }
 
@@ -141,7 +149,7 @@ Certificate signCatalog(HCRYPTMSG message)
     signer.pCertInfo = cert->pCertInfo;
     signer.hNCryptKey = key.key;
     signer.HashAlgorithm.pszObjId = const_cast<char*>(szOID_NIST_sha256);
-    check(CryptMsgControl(message, 0, CMSG_CTRL_ADD_SIGNER, &signer), "Sign HID catalog");
+    check(CryptMsgControl(message, 0, CMSG_CTRL_ADD_SIGNER, &signer), "Sign driver catalog");
     key.destroy();
     return cert;
 }
@@ -160,19 +168,19 @@ std::string base64(const BYTE* bytes, DWORD count)
 
 int wmain(int argc, wchar_t**)
 try {
-    if (argc != 1) throw std::runtime_error("KivovikHidSign takes no arguments");
+    if (argc != 1) throw std::runtime_error("Driver signing tool takes no arguments");
     wchar_t path[32768];
     const auto length = GetModuleFileNameW(nullptr, path, DWORD(std::size(path)));
-    check(length && length < std::size(path), "Locate HID package");
+    check(length && length < std::size(path), "Locate driver package");
     const auto folder = std::filesystem::path(path).parent_path();
-    requireOriginal(folder / L"KivovikHid.inf", 1);
-    requireOriginal(folder / L"KivovikHid.dll", 2);
+    requireOriginal(folder / (std::wstring(packageName) + L".inf"), 1);
+    requireOriginal(folder / (std::wstring(packageName) + L".dll"), 2);
 
     const auto catalog = resource(3);
     std::unique_ptr<void, decltype(&CryptMsgClose)> message(
         CryptMsgOpenToDecode(encoding, 0, 0, 0, nullptr, nullptr), CryptMsgClose);
-    check(bool(message), "Open HID catalog");
-    check(CryptMsgUpdate(message.get(), catalog.data(), DWORD(catalog.size()), TRUE), "Decode HID catalog");
+    check(bool(message), "Open driver catalog");
+    check(CryptMsgUpdate(message.get(), catalog.data(), DWORD(catalog.size()), TRUE), "Decode driver catalog");
     const auto cert = signCatalog(message.get());
     CERT_BLOB der{cert->cbCertEncoded, cert->pbCertEncoded};
     check(CryptMsgControl(message.get(), 0, CMSG_CTRL_ADD_CERT, &der), "Attach public certificate");

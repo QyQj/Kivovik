@@ -30,7 +30,7 @@ ApplicationWindow {
         if (!sessionShown || visibility !== Window.Windowed || switching)
             return
         fitOnFirstFrame = !surface.hasFrame
-        bridge.fitRemoteWindow(remoteWindow, titleBar.implicitHeight)
+        bridge.fitRemoteWindow(remoteWindow, titleBar.implicitHeight + (displayTabs.available ? displayTabs.implicitHeight : 0))
     }
 
     Timer {
@@ -102,19 +102,32 @@ ApplicationWindow {
         onFullScreenRequested: remoteWindow.toggleFullScreen()
     }
 
+    ScreenTabs {
+        id: displayTabs
+        objectName: "screenTabs"
+        bridge: remoteWindow.bridge
+        onConfigureRequested: extend => virtualDialog.show(extend)
+    }
+
     ControlCenterMenu {
         id: controlCenter
         objectName: "controlCenterMenu"
         bridge: remoteWindow.bridge
         targetWindow: remoteWindow
-        onVirtualDisplayRequested: virtualDialog.active = true
+        onVirtualDisplayRequested: virtualDialog.show(false)
     }
 
     Loader {
         id: virtualDialog
         objectName: "virtualDisplayLoader"
+        property bool extend: false
+        function show(create: bool) {
+            extend = create
+            active = true
+        }
         active: false
         sourceComponent: VirtualDisplayDialog {
+            extend: virtualDialog.extend
             parent: remoteWindow.contentItem
             bridge: remoteWindow.bridge
             onClosed: virtualDialog.active = false
@@ -125,6 +138,7 @@ ApplicationWindow {
     readonly property bool loginDesktop: !!bridge.videoOptions.signInDesktop
     onLoginDesktopChanged: {
         if (loginDesktop && filesWindow.visible) filesWindow.close()
+        if (loginDesktop && displayTabs.screens.length && virtualDialog.status === Loader.Ready) virtualDialog.item.close()
     }
 
     Connections {
@@ -181,6 +195,15 @@ ApplicationWindow {
             targetWindow: remoteWindow
             onControlCenterRequested: button => controlCenter.popup(button, 0, button.height)
         }
+        LayoutItemProxy {
+            target: displayTabs
+            visible: !remoteWindow.fullScreen && displayTabs.available
+            Layout.fillWidth: true
+            Layout.fillHeight: false
+            Layout.maximumHeight: displayTabs.implicitHeight
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+        }
         RemoteDesktopSurface {
             id: surface
             onHasFrameChanged: {
@@ -196,7 +219,7 @@ ApplicationWindow {
             dropAvailable: remoteWindow.sessionShown && !remoteWindow.recovering
                             && remoteWindow.visibility !== Window.Minimized
                             && !remoteWindow.controlCenterVisible && !remoteWindow.switching
-                            && !remoteWindow.bridge.files.opening && !floatingBar.visible
+                            && !remoteWindow.bridge.files.opening && !floatingBar.visible && !remoteWindow.bridge.screenChangePending
         }
     }
 
@@ -281,6 +304,7 @@ ApplicationWindow {
     }
     FullScreenBar {
         id: floatingBar
+        screenTabs: displayTabs
         objectName: "fullScreenBar"
         anchors.top: parent.top
         anchors.horizontalCenter: parent.horizontalCenter

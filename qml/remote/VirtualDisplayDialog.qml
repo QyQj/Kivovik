@@ -8,8 +8,13 @@ Dialog {
     objectName: "virtualDisplayDialog"
     required property QtObject bridge
     readonly property var options: bridge.videoOptions
-    readonly property bool inUse: !!options.virtualDisplay
+    property bool extend: false
+    readonly property bool inUse: !extend && !!options.virtualDisplay
+    readonly property bool privacyAvailable: (options.virtualCount || 0) <= (inUse ? 1 : 0)
     readonly property bool supported: !!options.canUseVirtualDisplay
+    readonly property int activeColor: options.hdr ? 2 : options.bitsPerChannel === 10 ? 1 : 0
+    readonly property bool modified: pixelsWide !== options.width || pixelsHigh !== options.height
+        || milliHz !== options.refreshMilliHz || color.currentIndex !== activeColor || privacy.checked !== !!options.privacy
     readonly property int pixelsWide: Number(pixelWidth.text)
     readonly property int pixelsHigh: Number(pixelHeight.text)
     readonly property int milliHz: Math.round(Number(refresh.text) * 1000)
@@ -17,7 +22,8 @@ Dialog {
     readonly property bool validMode: pixelWidth.acceptableInput && pixelHeight.acceptableInput
         && (!oddSize || !!options.supportsOddSize) && pixelsWide * pixelsHigh <= 8192 * 4320
         && refresh.acceptableInput && milliHz >= 1000 && milliHz <= 1000000
-    title: inUse && options.privacy ? qsTr("虚拟屏 · 隐私模式") : qsTr("虚拟屏")
+    title: extend ? qsTr("新建虚拟扩展屏")
+           : inUse && options.privacy ? qsTr("虚拟屏 · 隐私模式") : qsTr("虚拟屏")
     modal: true
     focus: true
     anchors.centerIn: parent
@@ -27,8 +33,8 @@ Dialog {
         pixelWidth.text = String(options.width || 1920)
         pixelHeight.text = String(options.height || 1080)
         refresh.text = String((options.refreshMilliHz || 60000) / 1000)
-        color.currentIndex = options.hdr ? 2 : options.bitsPerChannel === 10 ? 1 : 0
-        privacy.checked = !!options.privacy
+        color.currentIndex = extend ? 0 : activeColor
+        privacy.checked = inUse && !!options.privacy
     }
 
     contentItem: ScrollView {
@@ -37,12 +43,14 @@ Dialog {
         implicitHeight: form.implicitHeight
         ColumnLayout {
             id: form
+            enabled: !dialog.bridge.videoSettingsPending
             width: parent.width
             spacing: 10
             Label {
                 Layout.fillWidth: true
-                text: !dialog.supported ? qsTr("被控端未启用虚拟屏。请更新 Kivovik，并在被控机上配置 MttVDD 驱动。")
-                      : dialog.inUse ? qsTr("当前输出已生效。要修改参数，请先恢复原屏幕。")
+                text: !dialog.supported ? qsTr("被控端虚拟屏不可用。请在被控机上运行新版安装包。首次使用时勾选「启用 Kivovik 虚拟屏」，已安装的驱动会自动更新。")
+                      : dialog.extend ? qsTr("在被控机上扩展桌面并切换到新屏幕。刷新率独立于串流帧率。")
+                      : dialog.inUse ? qsTr("修改后继续使用当前虚拟屏。切换显示模式时画面可能短暂中断。")
                       : qsTr("将虚拟屏设为被控机主屏。刷新率独立于串流帧率，画面仍以 SDR 8 位传输。")
                 wrapMode: Text.Wrap
             }
@@ -50,7 +58,6 @@ Dialog {
                 Layout.fillWidth: true
                 columns: 3
                 visible: dialog.supported
-                enabled: !dialog.inUse
                 Label { text: qsTr("宽度（像素）") }
                 Label { text: qsTr("高度（像素）") }
                 Label { text: qsTr("刷新率（Hz）") }
@@ -96,7 +103,6 @@ Dialog {
                 id: color
                 objectName: "virtualColor"
                 visible: dialog.supported
-                enabled: !dialog.inUse
                 Layout.fillWidth: true
                 Accessible.name: qsTr("虚拟屏输出格式")
                 model: [qsTr("SDR · 8 位"), qsTr("SDR · 10 位"), qsTr("HDR · 10 位")]
@@ -105,12 +111,14 @@ Dialog {
                 id: privacy
                 objectName: "virtualPrivacy"
                 visible: dialog.supported
-                enabled: !dialog.inUse
-                text: qsTr("隐私模式（停用被控机其他屏幕）")
+                enabled: dialog.privacyAvailable
+                text: dialog.privacyAvailable ? qsTr("隐私模式（停用被控机其他屏幕）")
+                      : qsTr("隐私模式仅支持一块虚拟屏")
             }
             Label {
-                visible: dialog.supported && privacy.checked
-                text: qsTr("断开连接后会恢复原屏幕，桌面可能重新可见。")
+                visible: dialog.supported && (privacy.checked || !!dialog.options.privacy)
+                text: privacy.checked ? qsTr("断开连接后会恢复原屏幕，桌面可能重新可见。")
+                                      : qsTr("关闭隐私模式后，被控机的其他屏幕将重新显示桌面。")
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
             }
@@ -122,17 +130,31 @@ Dialog {
             DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
         }
         Button {
+            objectName: "restoreVirtualDisplay"
+            text: dialog.options.virtualCount > 1 ? qsTr("恢复全部原屏幕") : qsTr("恢复原屏幕")
+            visible: dialog.inUse
+            enabled: !dialog.bridge.videoSettingsPending
+            DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+            onClicked: {
+                dialog.bridge.changeVideoResolution(0, 0)
+                dialog.close()
+            }
+        }
+        Button {
+            id: apply
             objectName: "applyVirtualDisplay"
-            text: dialog.inUse ? qsTr("恢复原屏幕") : qsTr("启用虚拟屏")
+            text: dialog.extend ? qsTr("创建并切换") : dialog.inUse ? qsTr("应用修改") : qsTr("启用虚拟屏")
             visible: dialog.supported
-            enabled: !dialog.bridge.videoSettingsPending && (dialog.inUse || dialog.validMode)
+            enabled: !dialog.bridge.videoSettingsPending && dialog.validMode && (!dialog.inUse || dialog.modified)
             DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
         }
     }
     onAccepted: {
-        if (inUse)
-            bridge.changeVideoResolution(0, 0)
-        else if (supported && validMode)
+        if (!supported || !apply.enabled) return
+        if (extend)
+            bridge.addVirtualDisplay(pixelsWide, pixelsHigh, milliHz, color.currentIndex ? 10 : 8,
+                                     color.currentIndex === 2, privacy.checked)
+        else
             bridge.changeVirtualDisplay(pixelsWide, pixelsHigh, milliHz, color.currentIndex ? 10 : 8,
                                         color.currentIndex === 2, privacy.checked)
     }

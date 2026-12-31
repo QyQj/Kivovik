@@ -99,7 +99,7 @@ void session_detail::Context::closeConnection(std::wstring message, bool gracefu
     forwardedLocal.clear();
     forwardedPeer.clear();
     forwardedCertificate = QSslCertificate();
-    peerDesktopUpdates = peerDesktopModes = false;
+    peerDesktopUpdates = peerDesktopModes = peerScreenTabs = false;
     keepDesktopInput = sourcePending = inputPaused = false;
     stopAudio(false);
     audioSequence = 0;

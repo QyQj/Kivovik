@@ -155,8 +155,8 @@ void session_detail::Context::encrypted()
 
 QByteArray session_detail::Context::commitment(const QByteArray& fingerprint, const QByteArray& nonce)
 {
-    // 配对承诺和显示码的前缀均属于协议，改名时保持不变。
-    return sha256("EjyRDP pairing commitment v1" + fingerprint + nonce);
+    // 修改配对承诺或显示码前缀时同步更新 streamSessionVersion。
+    return sha256("Kivovik pairing commitment v1" + fingerprint + nonce);
 }
 
 void session_detail::Context::readControl()
@@ -313,8 +313,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
             return false;
         peerCanReconnect = message.value("canReconnect").toBool();
         peerUpgradeWait = peerCanReconnect && message.value("upgradeWait").toBool();
-        // Older peers did not send this hint. Only a local saved identity can authorize automatic approval.
-        peerHasPairing = message.value("paired").toBool(true);
+        peerHasPairing = message.value("paired").toBool();
         peerClipboard = message.value("clipboard").toInt() == 1;
         peerDirectFiles = peerClipboard && message.value("directFiles").toInt() == 1;
         peerFileDrag = peerDirectFiles && message.value("fileDrag").toInt() == 1;
@@ -350,7 +349,7 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         }
         const auto transcript = incoming ? remoteFingerprint + localFingerprint + secret + localSecret
                                          : localFingerprint + remoteFingerprint + localSecret + secret;
-        view.pairingCode = sha256("EjyRDP pairing display v1" + transcript).toHex().left(8).toUpper().toStdString();
+        view.pairingCode = sha256("Kivovik pairing display v1" + transcript).toHex().left(8).toUpper().toStdString();
         phase = Phase::approval;
         deadline = Clock::now() + approvalTimeout;
         view.state = SessionState::pairing;
@@ -379,7 +378,8 @@ bool session_detail::Context::handleControl(const QJsonObject& message)
         && message.value("signIn").isBool() && message.value("error").isString()) {
         const bool signIn = message.value("signIn").toBool();
         const bool stable = message.value("keepDesktopInput").toBool();
-        if (stable) pauseControllerInput(message.value("pauseInput").toBool());
+        if (stable) pauseControllerInput(message.value("pauseInput").toBool(),
+                                         !signIn && message.value("lockKeys").toBool());
         if (view.signInDesktop != signIn) {
             if (!stable && (view.capture == CaptureState::captured || view.capture == CaptureState::acquiring))
                 stopSendingInput();

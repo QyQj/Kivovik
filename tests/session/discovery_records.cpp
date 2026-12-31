@@ -12,11 +12,11 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
     using namespace kivovik;
     using namespace std::chrono_literals;
     const auto now = DiscoveryClock::now();
-    wchar_t type[] = L"_ejyrdp._tcp.local";
-    wchar_t service[] = L"Host [12345678]._ejyrdp._tcp.local.";
+    wchar_t type[] = L"_kivovik._tcp.local";
+    wchar_t service[] = L"Host [12345678]._kivovik._tcp.local.";
     wchar_t host[] = L"Host.local.";
     std::wstring version = L"v=" + std::to_wstring(protocolVersion);
-    wchar_t invalidVersion[] = L"v=0";
+    std::wstring invalidVersion = L"v=" + std::to_wstring(protocolVersion - 1);
     const std::wstring selfId = L"12345678" + std::wstring(56, L'a');
     std::wstring id = L"id=" + selfId;
     DNS_RECORDW ptr{}, srv{}, txt{}, a{};
@@ -44,8 +44,8 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
     records.update(&ptr, now);
     if (records.resolve(service, now) || records.nearby(L"other", now).size() != 1)
         throw std::runtime_error("Browse PTR alone must remain visible and require resolution");
-    wchar_t alias[] = L"Host [12345678] (2)._ejyrdp._tcp.local.";
-    wchar_t another[] = L"HOST [12345678]-3._EJYRDP._TCP.LOCAL";
+    wchar_t alias[] = L"Host [12345678] (2)._kivovik._tcp.local.";
+    wchar_t another[] = L"HOST [12345678]-3._KIVOVIK._TCP.LOCAL";
     for (auto* instance : {alias, another}) {
         ptr.Data.PTR.pNameHost = instance;
         records.update(&ptr, now);
@@ -55,12 +55,12 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
     a.pNext = &txt;
     txt.pNext = &srv;
     records.update(&a, now);
-    const auto device = records.resolve(L"HOST [12345678]._EJYRDP._TCP.LOCAL", now);
+    const auto device = records.resolve(L"HOST [12345678]._KIVOVIK._TCP.LOCAL", now);
     if (!device || !*device || (*device)->endpoint.ipv4 != "127.0.0.1" || (*device)->endpoint.port != 47980
         || (*device)->deviceId != std::string(selfId.begin(), selfId.end()) || !records.nearby(selfId, now).empty())
         throw std::runtime_error("Use the advertised host, port and identity on click");
     const auto partial = records.nearby(L"other", now);
-    if (partial.size() != 1 || partial.front().serviceName != L"Host [12345678]._ejyrdp._tcp.local")
+    if (partial.size() != 1 || partial.front().serviceName != L"Host [12345678]._kivovik._tcp.local")
         throw std::runtime_error("Keep the identified service when another alias only has PTR");
     // A single callback can include two aliases with the same identity and timestamp.
     // The suffixed name sorts first, but only the original still has a usable endpoint.
@@ -77,7 +77,7 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
         records.update(&ptr, now);
     }
     ptr.dwTtl = 4500;
-    wchar_t renamed[] = L"Other name [87654321]._ejyrdp._tcp.local";
+    wchar_t renamed[] = L"Other name [87654321]._kivovik._tcp.local";
     ptr.Data.PTR.pNameHost = renamed;
     txt.pName = renamed;
     txt.pNext = nullptr;
@@ -98,7 +98,7 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
     txt.pName = service;
     if (records.resolve(service, now + 60s))
         throw std::runtime_error("A long-lived PTR must not extend the IPv4 address lifetime");
-    txt.Data.TXT.pStringArray[0] = invalidVersion;
+    txt.Data.TXT.pStringArray[0] = invalidVersion.data();
     records.update(&txt, now);
     const auto incompatible = records.resolve(service, now);
     if (!incompatible || *incompatible)

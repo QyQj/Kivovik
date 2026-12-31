@@ -2,6 +2,7 @@ module;
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <QCoreApplication>
 #include <QSettings>
 #include <QSslCertificate>
 
@@ -54,6 +55,7 @@ void stopListener(bool local)
     QSettings boot(bootProfilePath(), QSettings::NativeFormat);
     boot.setFallbacksEnabled(false);
     boot.setValue("Unattended", 0);
+    boot.remove("SetupRestoreOwner");
     flush(boot);
     boot.remove("peers");
     boot.remove("identity");
@@ -113,7 +115,7 @@ void changeHost(HostChange change, bool loopback, std::string_view peer)
         throw std::runtime_error("系统设置未能完成，请检查管理员授权和服务状态。");
 }
 
-void applyHostSettings(std::span<char*> args)
+static void applyHostSettings(std::span<char*> args)
 {
     if (args.size() < 3 || !IsUserAnAdmin()
         || startup::currentOwner() != QString::fromLatin1(args[1]).toStdWString())
@@ -145,6 +147,21 @@ void applyHostSettings(std::span<char*> args)
             throw std::runtime_error("开机设备身份和当前设备不匹配。");
         updatePeer(boot, profile, QString::fromLatin1(args[3]), change);
         flush(boot);
+    }
+}
+
+int runHostSettings(int argc, char** argv)
+{
+    QCoreApplication app(argc, argv);
+    configureUserData();
+    QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
+    try {
+        applyHostSettings(std::span(argv + 2, argc - 2));
+        return 0;
+    } catch (const std::exception& error) {
+        const auto reason = QString::fromUtf8(error.what()).toStdWString();
+        MessageBoxW(nullptr, reason.c_str(), L"Kivovik · 系统设置", MB_ICONERROR);
+        return 1;
     }
 }
 }

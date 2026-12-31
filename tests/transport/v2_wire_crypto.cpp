@@ -124,8 +124,8 @@ void checkProtection(const InputMasterKey& masterKey)
                     "HKDF channel keys and nonce salts are distinct");
         }
     }
-    require(matchesHex(keys.videoH2C.key, "e0e4074f9019c0afe3103e1ff6f43a0d")
-            && matchesHex(keys.videoH2C.salt, "1b0cd01591ae050aff200c6a"), "HKDF-SHA256 known answer");
+    require(matchesHex(keys.videoH2C.key, "ed4746dee63e0fb949187a247dad7a6c")
+            && matchesHex(keys.videoH2C.salt, "b54fd93a752366a38d08dcf1"), "HKDF-SHA256 known answer");
 
     constexpr std::uint64_t start = 0xffff'fffe;
     PacketProtection sender(keys.videoH2C, keys.videoC2H, start);
@@ -148,9 +148,9 @@ void checkProtection(const InputMasterKey& masterKey)
     const auto clear = seal(0);
     const auto wrapped = seal(encryptedFlag);
     const auto next = seal(0);
-    require(matchesHex(encrypted, "81000000fffffffe00000000000000000000000080f63806b0f373770628743161a47619440d9d8ec539ef7526af2581")
-            && matchesHex(clear, "80000000ffffffff000000000000000000000000456a7953747265616d20763278f02b36ad356ffb288d81dc45a22ea0")
-            && matchesHex(wrapped, "8100000000000000000000000000000000000000c494099b5371bfc99c5d296f627b63b2d3f0b84bf1c5da3d1e0dfa14"),
+    require(matchesHex(encrypted, "81000000fffffffe00000000000000000000000003e4a0370beedcee3330b21b335d4180121fe8e164dcf8ab9c8d392e")
+            && matchesHex(clear, "80000000ffffffff000000000000000000000000456a7953747265616d207632d0586b05454f5262a9dcfd82aafd0adc")
+            && matchesHex(wrapped, "8100000000000000000000000000000000000000e1db09aa6da0623d35418e600a6a07dba56c9abd6986f611637facba"),
             "GCM and GMAC known answers use the 64-bit counter across wrap");
     require(!std::ranges::equal(std::span(encrypted).subspan(packetHeaderBytes, payload.size()), payload)
             && std::ranges::equal(std::span(clear).subspan(packetHeaderBytes, payload.size()), payload),

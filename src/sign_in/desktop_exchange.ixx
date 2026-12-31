@@ -8,7 +8,7 @@ import kivovik.video;
 import kivovik.audio;
 
 export namespace kivovik::host {
-enum class Operation : std::uint32_t { capabilities, capture, output, suspend, pause, checkDesktop };
+enum class Operation : std::uint32_t { capabilities, capture, output, suspend, pause, checkDesktop, screens, selectScreen };
 enum class Signal : std::uint32_t { capture, reply, output, input, applied, audio, count };
 
 // Only fixed-size value types cross processes. GPU objects and encoder
@@ -149,6 +149,7 @@ struct DesktopData {
     SessionEncoders encoders{};
     Request request;
     Reply reply;
+    // The request/reply sequence gives modes, the screen list and a selection exclusive use of this buffer.
     std::array<DisplayResolution, maxModes> modes;
     std::atomic_uint32_t produced{}, consumed{};
     std::array<std::array<std::byte, maxDesktopFrameBytes>, 2> video;
@@ -157,6 +158,7 @@ struct DesktopData {
     InputEvent input{};
     std::uint32_t pointerFormat{}; // Previously reserved. All subsequent offsets stay unchanged.
     bool accepted{};
+    bool supportsScreens{}; // Zero-filled padding in older workers.
     std::atomic_uint32_t playbackError{};
     std::atomic_bool survey{}, cursorEnabled{}, systemArrow{};
     std::atomic_uint32_t cursorId{};
@@ -168,6 +170,8 @@ struct DesktopData {
     MouseInjection injection;
 };
 
+static_assert(std::is_trivially_copyable_v<ScreenInfo> && std::is_trivially_copyable_v<ScreenId>
+    && sizeof(ScreenInfo) * maxPhysicalScreens <= sizeof(DesktopData::modes));
 static_assert(std::is_trivially_copyable_v<Request> && std::is_trivially_copyable_v<Reply>);
 
 class DesktopExchange {

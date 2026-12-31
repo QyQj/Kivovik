@@ -156,7 +156,7 @@ std::wstring workerSection(std::wstring_view name, std::wstring_view channel)
 std::wstring sessionName(std::wstring_view ticket)
 {
     if (!validTicket(ticket)) throw std::runtime_error("会话标识无效。");
-    return std::format(L"Session.{}", ticket);
+    return std::format(L"Session.2.{}", ticket);
 }
 
 ConnectionLink::ConnectionLink(std::wstring ticket, bool create)

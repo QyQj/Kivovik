@@ -20,7 +20,7 @@ Rectangle {
         scale: surface.hasFrame ? Math.min(surface.width / width, surface.height / height) : 1
         children: [surface.bridge.desktopItem]
         Accessible.role: Accessible.Graphic
-        Accessible.name: qsTr("远端主显示器")
+        Accessible.name: qsTr("远端屏幕")
     }
 
     Column {
@@ -71,6 +71,8 @@ Rectangle {
         anchors.margins: 8
         width: 300
         lines: [
+            surface.bridge.videoOptions.signInDesktop && surface.bridge.videoOptions.screens?.length
+                ? qsTr("登录期间显示主屏，解锁后返回所选屏幕。") : "",
             surface.bridge.inputNotice,
             surface.bridge.files.directNotice,
             surface.bridge.videoSettingsPending

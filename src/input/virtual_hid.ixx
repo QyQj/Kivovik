@@ -17,7 +17,9 @@ public:
     void open();
     bool selected() const { return pipe || failed; }
     bool activeDesktop() const;
-    std::optional<int> readLocks(int windowsState);
+    bool onUnlockedDesktop() const;
+    bool hasLockState() const { return pipe && (leds & 0x80); }
+    std::optional<int> readLocks();
     bool key(unsigned char usage, bool down);
     bool button(int index, bool down, std::uint32_t generation);
     bool wheel(int delta, bool horizontal, std::uint32_t generation);

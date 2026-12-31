@@ -105,7 +105,7 @@ target_sources(kivovik_core
     PUBLIC FILE_SET CXX_MODULES FILES src/settings.ixx
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
-target_link_libraries(kivovik_core PRIVATE Qt6::Network VPL kcp advapi32 avrt bcrypt crypt32 d3d11 dnsapi dxgi gdi32 cfgmgr32 swdevice ncrypt ole32 oleaut32 runtimeobject shell32 user32 winmm ws2_32)
+target_link_libraries(kivovik_core PRIVATE Qt6::Network VPL kcp advapi32 avrt bcrypt crypt32 d3d11 dnsapi dxgi gdi32 cfgmgr32 ncrypt ole32 oleaut32 runtimeobject shell32 user32 winmm ws2_32)
 
 set(KIVOVIK_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/Kivovik.ico")
 configure_file(src/app/version.rc.in Kivovik.rc @ONLY)
@@ -144,6 +144,7 @@ qt_add_qml_module(Kivovik
         qml/ConnectionSessionCard.qml
         qml/PairedDeviceRow.qml
         qml/remote/RemoteWindow.qml
+        qml/remote/ScreenTabs.qml
         qml/remote/ActivityIcon.qml
         qml/remote/ConnectionStatusBar.qml
         qml/remote/ConnectionAlertButton.qml

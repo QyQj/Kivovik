@@ -62,6 +62,7 @@ Item {
         property bool allowDecodeSkipping: true
         property bool allowRenderSkipping: true
         property bool videoSettingsPending: false
+        property bool screenChangePending: false
         property string computerName: "本机"
         property string peerName: "测试设备"
         property string pairingCode: "12345678"
@@ -96,6 +97,12 @@ Item {
         function changeVideoResolution(width, height) { videoRequest = ["resolution", width, height] }
         function changeVirtualDisplay(width, height, milliHz, bits, hdr, privacy) {
             videoRequest = ["virtual", width, height, milliHz, bits, hdr, privacy]
+        }
+        function selectRemoteScreen(number, slot) { videoRequest = ["select", number, slot] }
+        function replacePhysicalScreen() { videoRequest = ["replace"] }
+        function removeVirtualDisplay() { videoRequest = ["remove"] }
+        function addVirtualDisplay(width, height, milliHz, bits, hdr, privacy) {
+            videoRequest = ["add", width, height, milliHz, bits, hdr, privacy]
         }
         property int disconnects: 0
         property int maintenanceRequests: 0
@@ -525,6 +532,203 @@ Item {
                 bridge.videoOptions = Object.assign({}, bridge.videoOptions, {signInDesktop: false})
                 tryCompare(files, "enabled", true)
                 tryCompare(drop, "enabled", true)
+            } finally {
+                bridge.videoOptions = original
+                bridge.videoRequest = []
+            }
+        }
+        function test_screenTabs_data() {
+            return [{tag: "minimum", fullScreen: false}, {tag: "fullscreen", fullScreen: true}]
+        }
+        function test_screenTabs(data) {
+            connectAs(true)
+            tryCompare(remote, "active", true)
+            const original = bridge.videoOptions
+            const tabs = findChild(remote, "screenTabs")
+            const plus = findChild(remote, "addVirtualDisplay")
+            const replace = findChild(remote, "replacePhysicalScreen")
+            const edit = findChild(remote, "editVirtualDisplay")
+            const remove = findChild(remote, "removeVirtualDisplay")
+            const loader = findChild(remote, "virtualDisplayLoader")
+            const strip = findChild(remote, "screenTabStrip")
+            const next = findChild(remote, "nextScreenTabs")
+            const previous = findChild(remote, "previousScreenTabs")
+            verify(!!tabs && !!plus && !!replace && !!edit && !!remove && !!loader && !!strip && !!next && !!previous)
+            compare(tabs.visible, false)
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
+            try {
+                const screens = Array.from({length: 10}, (_, i) => ({
+                    number: i + 1, slot: -1, current: i === 0, primary: i === 0,
+                    width: 1920, height: 1080, refreshMilliHz: 60000
+                }))
+                bridge.videoOptions = Object.assign({}, original, {screens, canUseVirtualDisplay: false, virtualCount: 0})
+                if (data.fullScreen) {
+                    bridge.toggleFullScreenRequested()
+                    tryCompare(remote, "fullScreen", true)
+                    bridge.inputReleased()
+                } else {
+                    remote.showNormal()
+                    tryCompare(remote, "visibility", Window.Windowed)
+                    remote.width = remote.minimumWidth
+                    tryVerify(() => bridge.fitTitleHeight > 32)
+                }
+                tryCompare(tabs, "visible", true)
+                tryVerify(() => tabs.height >= 28 && tabs.height <= 44)
+                tryVerify(() => bridge.inputArea.height > 100)
+                tryCompare(next, "visible", true)
+                tryVerify(() => strip.width > 100 && strip.width < strip.contentWidth)
+                compare(plus.enabled, false)
+                compare(replace.visible, false)
+                tryCompare(next, "enabled", true)
+                mouseClick(next)
+                tryVerify(() => strip.contentX > 0)
+                mouseClick(previous)
+                tryCompare(strip, "contentX", 0)
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {canUseVirtualDisplay: true})
+                tryCompare(replace, "visible", true)
+                const first = findChild(strip.contentItem, "screenTab0")
+                const second = findChild(strip.contentItem, "screenTab1")
+                verify(!!first && !!second)
+                tryCompare(first, "highlighted", true)
+                first.forceActiveFocus(Qt.TabFocusReason)
+                keyClick(Qt.Key_Right)
+                tryCompare(second, "activeFocus", true)
+                keyClick(Qt.Key_Space)
+                tryCompare(bridge, "videoRequest", ["select", 2, -1])
+                bridge.screenChangePending = bridge.videoSettingsPending = true
+                compare(first.highlighted, true)
+                compare(second.highlighted, false)
+                compare(plus.enabled, false)
+                compare(replace.enabled, false)
+                compare(bridge.inputArea.enabled, false)
+                bridge.screenChangePending = bridge.videoSettingsPending = false
+                compare(first.highlighted, true)
+                mouseClick(replace)
+                tryCompare(bridge, "videoRequest", ["replace"])
+                const converted = screens.map((s, i) => Object.assign({}, s, {current: i === 9, slot: i === 9 ? 0 : -1}))
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {
+                    screens: converted, virtualDisplay: true, virtualCount: 1, width: 1920, height: 1080,
+                    bitsPerChannel: 8, refreshMilliHz: 60000, privacy: false
+                })
+                tryVerify(() => strip.contentX > 0)
+                tryCompare(remove, "visible", true)
+                compare(remove.text, qsTr("还原物理屏"))
+                mouseClick(remove)
+                tryCompare(bridge, "videoRequest", ["remove"])
+                mouseClick(plus)
+                tryVerify(() => !!loader.item && loader.item.opened)
+                const create = findChild(loader.item, "applyVirtualDisplay")
+                const privacy = findChild(loader.item, "virtualPrivacy")
+                verify(!!create && !!privacy)
+                compare(privacy.enabled, false)
+                compare(create.enabled, true)
+                mouseClick(create)
+                tryCompare(bridge, "videoRequest", ["add", 1920, 1080, 60000, 8, false, false])
+                tryCompare(loader, "active", false)
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {virtualCount: 8})
+                compare(plus.enabled, false)
+                mouseClick(edit)
+                tryVerify(() => !!loader.item && loader.item.opened)
+                const apply = findChild(loader.item, "applyVirtualDisplay")
+                const rate = findChild(loader.item, "virtualRefresh")
+                verify(!!apply && !!rate)
+                compare(apply.enabled, false)
+                rate.text = "144"
+                mouseClick(apply)
+                tryCompare(bridge, "videoRequest", ["virtual", 1920, 1080, 144000, 8, false, false])
+                tryCompare(loader, "active", false)
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {virtualCount: 1, privacy: true})
+                compare(plus.enabled, false)
+                compare(remove.visible, false)
+                const blocked = findChild(strip.contentItem, "screenTab0")
+                verify(!!blocked)
+                compare(blocked.enabled, false)
+            } finally {
+                bridge.screenChangePending = bridge.videoSettingsPending = false
+                bridge.videoOptions = original
+                bridge.videoRequest = []
+            }
+        }
+        function test_screenTabsAtSignIn() {
+            connectAs(true)
+            tryCompare(remote, "active", true)
+            const original = bridge.videoOptions
+            const tabs = findChild(remote, "screenTabs")
+            const plus = findChild(remote, "addVirtualDisplay")
+            const loader = findChild(remote, "virtualDisplayLoader")
+            const menu = findChild(remote, "controlCenterMenu")
+            const open = findChild(remote, "controlCenterButton")
+            const virtual = findChild(menu, "virtualDisplaySettings")
+            const restore = findChild(menu, "restoreAllScreens")
+            verify(!!tabs && !!plus && !!loader && !!menu && !!open && !!virtual && !!restore)
+            try {
+                bridge.videoOptions = Object.assign({}, original, {
+                    codecs: [{label: "H.264", value: 0, hardware: true, software: true}],
+                    screens: [{number: 1, slot: -1, current: false, primary: true,
+                               width: 1920, height: 1080, refreshMilliHz: 60000},
+                              {number: 0, slot: 0, current: true, primary: false,
+                               width: 2560, height: 1440, refreshMilliHz: 120000}],
+                    canUseVirtualDisplay: true, virtualDisplay: true, virtualCount: 1,
+                    canConfigureVirtual: true, width: 2560, height: 1440, refreshMilliHz: 120000
+                })
+                tryCompare(plus, "visible", true)
+                verify(waitForRendering(plus))
+                mouseClick(plus)
+                tryVerify(() => !!loader.item && loader.item.opened)
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {signInDesktop: true, canConfigureVirtual: false})
+                tryCompare(tabs, "visible", false)
+                tryCompare(loader, "active", false)
+                verify(waitForRendering(open))
+                mouseClick(open)
+                tryCompare(menu, "opened", true)
+                compare(virtual.enabled, false)
+                compare(restore.visible, true)
+                mouseClick(restore)
+                tryCompare(bridge, "videoRequest", ["resolution", 0, 0])
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {signInDesktop: false, canConfigureVirtual: true})
+                tryCompare(tabs, "visible", true)
+                compare(virtual.enabled, true)
+                const strip = findChild(remote, "screenTabStrip")
+                verify(!!strip)
+                const physical = findChild(strip.contentItem, "screenTab0")
+                verify(!!physical)
+                mouseClick(physical)
+                tryCompare(bridge, "videoRequest", ["select", 1, -1])
+            } finally {
+                bridge.videoOptions = original
+                bridge.videoRequest = []
+            }
+        }
+        function test_oddScreenTarget() {
+            connectAs(true)
+            tryCompare(remote, "active", true)
+            const original = bridge.videoOptions
+            const strip = findChild(remote, "screenTabStrip")
+            const remove = findChild(remote, "removeVirtualDisplay")
+            verify(!!strip && !!remove)
+            try {
+                bridge.videoOptions = Object.assign({}, original, {
+                    screens: [{number: 1, slot: 0, current: false, primary: true,
+                               width: 1921, height: 1080, refreshMilliHz: 60000},
+                              {number: 0, slot: 1, current: true, primary: false,
+                               width: 2560, height: 1440, refreshMilliHz: 120000}],
+                    canUseVirtualDisplay: true, virtualDisplay: true, virtualCount: 2,
+                    supportsOddSize: false, removeNeedsSoftware: true
+                })
+                const primary = findChild(strip.contentItem, "screenTab0")
+                verify(!!primary)
+                verify(waitForRendering(primary))
+                compare(primary.incompatible, true)
+                verify(remove.Accessible.description.includes(qsTr("软件编码")))
+                bridge.videoRequest = []
+                mouseClick(primary)
+                mouseClick(remove)
+                compare(bridge.videoRequest, [])
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {supportsOddSize: true, removeNeedsSoftware: false})
+                compare(remove.Accessible.description, "")
+                mouseClick(remove)
+                tryCompare(bridge, "videoRequest", ["remove"])
             } finally {
                 bridge.videoOptions = original
                 bridge.videoRequest = []

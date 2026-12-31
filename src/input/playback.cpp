@@ -14,33 +14,23 @@ int lockKeyState()
 }
 
 namespace {
-bool changeLockKeys(int target, VirtualHid& device, auto tap)
+constexpr KEYBDINPUT windowsKey(int scan, bool release)
 {
-    const auto desktop = GetThreadDesktop(GetCurrentThreadId());
-    const auto active = [desktop] {
-        BOOL receivesInput{};
-        DWORD bytes{};
-        return GetUserObjectInformationW(desktop, UOI_IO, &receivesInput, sizeof(receivesInput), &bytes) && receivesInput;
-    };
-    if (!active()) return false;
-    const auto current = device.readLocks(lockKeyState());
-    if (!current) return false;
-    const int changed = target ^ *current;
-    if (!changed) return true;
-    if ((changed & 1) && !tap(0x3a)) return false;
-    if ((changed & 2) && (!active() || !tap(0x145))) return false;
-
-    // Submission can complete before Windows updates the toggles. Never tap twice while waiting.
-    const auto deadline = GetTickCount64() + 100;
-    while (active()) {
-        const auto locks = device.readLocks(lockKeyState());
-        if (!locks) return false;
-        if (*locks == target) return true;
-        if (GetTickCount64() >= deadline) break;
-        Sleep(1);
-    }
-    return false;
+    KEYBDINPUT key{};
+    key.wScan = static_cast<WORD>(scan & 0xff);
+    // Windows can ignore Num Lock when E0 45 is sent as a scan code alone.
+    if (scan == 0x3a) key.wVk = VK_CAPITAL;
+    else if (scan == 0x145) key.wVk = VK_NUMLOCK;
+    else key.dwFlags = KEYEVENTF_SCANCODE;
+    if (scan & 0x100) key.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    if (release) key.dwFlags |= KEYEVENTF_KEYUP;
+    return key;
 }
+
+static_assert(windowsKey(0x3a, false).wVk == VK_CAPITAL && windowsKey(0x3a, false).dwFlags == 0);
+static_assert(windowsKey(0x145, true).wVk == VK_NUMLOCK && windowsKey(0x145, true).wScan == 0x45
+              && windowsKey(0x145, true).dwFlags == (KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+static_assert(windowsKey(0x45, false).wVk == 0 && windowsKey(0x45, false).dwFlags == KEYEVENTF_SCANCODE);
 
 bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, MouseInjection& injection,
                    const std::optional<DesktopGeometry>& bound, VirtualHid& device)
@@ -114,10 +104,7 @@ bool submitWindows(InputEvent event, const std::set<std::int32_t>& buttons, Mous
         if (const auto usage = keyboardUsage(event.x); usage && device.selected())
             return device.key(usage, !release);
         input.type = INPUT_KEYBOARD;
-        input.ki.wScan = static_cast<WORD>(event.x & 0xff);
-        input.ki.dwFlags = KEYEVENTF_SCANCODE;
-        if ((event.x & 0x100) != 0) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-        if (event.kind == InputKind::keyUp) input.ki.dwFlags |= KEYEVENTF_KEYUP;
+        input.ki = windowsKey(event.x, release);
         break;
     case InputKind::buttonDown:
     case InputKind::buttonUp: {
@@ -172,16 +159,52 @@ bool Playback::submit(InputEvent event)
         if (const auto result = signIn(event, injection)) return *result;
     }
     if (localSubmit) return localSubmit(event);
-    const auto send = [this](InputEvent input) {
-        return submitWindows(input, buttons, injection, boundLayout, *device);
+    if (event.kind == InputKind::lockKeys) return changeLockKeys(event.x);
+    return submitWindows(event, buttons, injection, boundLayout, *device);
+}
+
+bool Playback::changeLockKeys(int target)
+{
+    if (!boundLayout || !boundLayout->valid()) return false;
+    const bool led = device->hasLockState();
+    const auto read = [&]() -> std::optional<int> {
+        if (!device->onUnlockedDesktop()) return {};
+        if (led || device->hasLockState()) return device->readLocks();
+        return lockKeyState();
     };
-    if (event.kind != InputKind::lockKeys) return send(event);
-    return changeLockKeys(event.x, *device, [&](int scan) {
-        if (!send({InputKind::keyDown, scan}) || injection.skipped) return false;
-        if (send({InputKind::keyUp, scan})) return true;
+    const auto current = read();
+    if (!current) return false;
+    // A late acknowledgement blocks only the key still awaiting its own toggle.
+    pendingLocks &= expectedLocks ^ *current;
+    const int changed = (target ^ *current) & ~pendingLocks;
+    if (!changed) {
+        injection.skipped = pendingLocks != 0;
+        return true;
+    }
+    const auto tap = [&](int scan) {
+        if (!device->onUnlockedDesktop()) return false;
+        if (!submitWindows({InputKind::keyDown, scan}, buttons, injection, boundLayout, *device)
+            || injection.skipped) return false;
+        if (submitWindows({InputKind::keyUp, scan}, buttons, injection, boundLayout, *device)) return true;
         keys.insert(scan); // Keep a failed release for releaseAll().
         return false;
-    });
+    };
+    if ((changed & 1) && !tap(0x3a)) return false;
+    if ((changed & 2) && !tap(0x145)) return false;
+
+    expectedLocks = (expectedLocks & pendingLocks) | (target & changed);
+    pendingLocks |= changed;
+    const auto deadline = GetTickCount64() + 100;
+    for (;;) {
+        const auto locks = read();
+        if (!locks) return false;
+        pendingLocks &= expectedLocks ^ *locks;
+        if (!(pendingLocks & changed) || GetTickCount64() >= deadline) {
+            injection.skipped = pendingLocks || *locks != target;
+            return true;
+        }
+        Sleep(1);
+    }
 }
 
 Playback::~Playback() { releaseAll(); }
@@ -249,6 +272,7 @@ bool Playback::apply(InputEvent event, std::optional<GameTurnMode> turnMode)
 
 bool Playback::releaseAll()
 {
+    pendingLocks = 0;
     const bool hid = device && device->selected();
     // The device can release every held usage and mouse button in one transaction.
     // Unknown scans have always been submitted separately through Windows.

@@ -15,7 +15,7 @@ void session_detail::Context::updateDesktopMessage()
         view.message = incoming ? L"正在共享 Windows 登录画面，对端可控制键鼠。" : L"已连接。";
         return;
     }
-    view.message = incoming ? L"正在共享主显示器，对端可控制键鼠并传输文件。" : L"已连接。";
+    view.message = incoming ? L"正在共享屏幕，对端可控制键鼠并传输文件。" : L"已连接。";
     if (peerClipboard) view.message += L" 正在同步剪贴板文字和图片。";
 }
 
@@ -24,6 +24,7 @@ void session_detail::Context::publishSignIn()
     if (!peerDesktopUpdates || !desktopStarted) return;
     sendControl({{"type", "desktopStatus"}, {"signIn", view.signInDesktop},
                  {"keepDesktopInput", keepDesktopInput}, {"pauseInput", sourcePending},
+                 {"lockKeys", peerDesktopLockKeys && view.syncLockKeys},
                  {"error", QString::fromStdWString(view.signInError)}});
 }
 

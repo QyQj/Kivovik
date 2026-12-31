@@ -13,6 +13,11 @@ public:
                          std::function<bool()> authorizeDxgi = {})
         : exchange(exchange), data(exchange.state()), backend(backend), authorizeDxgi(std::move(authorizeDxgi)) {}
 
+    ~WorkerVideo()
+    {
+        if (selected != ScreenId{}) selectDesktopMonitor(0);
+    }
+
     bool pipelined() const { return desktop.pipelineStats().has_value(); }
     void discardCapture() { desktop.suspendCapture(); }
 
@@ -29,6 +34,17 @@ public:
                 }
                 return {.accepted = 1};
             }
+            if (request.operation == Operation::selectScreen) {
+                ScreenId screen{};
+                std::memcpy(&screen, data.modes.data(), sizeof(screen));
+                if (screen != ScreenId{} && (!data.user || (!screen.physical() && screen.slot() < 0))) return {};
+                if (screen == ScreenId{} && selected == screen) return {.accepted = 1};
+                desktop.suspendCapture();
+                // The SYSTEM input worker and the tray drag target both need this even when the other captures.
+                display::selectScreen(screen);
+                selected = screen;
+                return {.accepted = 1};
+            }
             const bool user = data.user.load();
             if (!capabilities) {
                 capabilities = desktop.capabilities(diagnostics, &data.encoders, backend);
@@ -38,6 +54,12 @@ public:
             }
             userModes = user;
             if (request.operation == Operation::capabilities) return offer();
+            if (request.operation == Operation::screens) {
+                const auto& screens = capabilities->screens;
+                if (screens.size() > maxPhysicalScreens) return {};
+                if (!screens.empty()) std::memcpy(data.modes.data(), screens.data(), screens.size() * sizeof(ScreenInfo));
+                return {.accepted = 1, .payloadSize = std::uint32_t(screens.size())};
+            }
             if (request.operation == Operation::capture || request.operation == Operation::output) return capture(request);
             return {};
         } catch (const std::exception& error) {
@@ -53,12 +75,14 @@ private:
     CaptureBackend backend;
     std::function<bool()> authorizeDxgi;
     DesktopVideo desktop;
+    ScreenId selected;
     std::optional<VideoCapabilities> capabilities;
     bool userModes{};
     std::string diagnostics;
 
     Reply offer()
     {
+        data.supportsScreens = true;
         const auto& caps = *capabilities;
         const auto count = std::min<std::size_t>(caps.resolutions.size(), maxModes);
         std::copy_n(caps.resolutions.begin(), count, data.modes.begin());
@@ -100,6 +124,7 @@ private:
                     if (!data.dxgi.push(sample)) ++data.skippedDxgi;
                 };
             }
+            settings.screen = selected;
             settings.bitrate = rate.bitrate;
             desktop.setSettings(settings);
             if (request.refresh && !desktop.requestIndependentRefresh(request.recovery)) desktop.restartEncoder();

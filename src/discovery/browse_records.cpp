@@ -10,8 +10,7 @@ import std;
 
 namespace kivovik {
 using DiscoveryClock = std::chrono::steady_clock;
-// 同一协议版本的旧客户端仍通过此 DNS-SD 类型发现设备。
-constexpr wchar_t serviceType[] = L"_ejyrdp._tcp.local";
+constexpr wchar_t serviceType[] = L"_kivovik._tcp.local";
 
 std::wstring dnsKey(std::wstring_view name)
 {

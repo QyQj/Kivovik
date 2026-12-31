@@ -5,7 +5,7 @@
 | 组件 | 用途 | 当前构建的许可要点 |
 | --- | --- | --- |
 | [Inno Setup 简体中文译文](https://github.com/jrsoftware/issrc/blob/main/Files/Languages/ChineseSimplified.isl) | Windows 安装与卸载向导 | 译者为 Zhenghan Yang（Kira）。[源文件](../packaging/windows/ChineseSimplified.isl)保留译者署名及 Inno Setup 许可。 |
-| [Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/tree/26.12.3) | 可选的 Windows x64 虚拟显示驱动 | [MIT](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/26.12.3/LICENSE)，安装包保留原始 INF、DLL、CAT 和 licenses/MttVDD.txt。 |
+| [Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/tree/26.12.3) | Kivovik 可选虚拟屏的 IddCx 适配器、EDID 与交换链实现来源 | [MIT](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/26.12.3/LICENSE)。保留 Virtual Display 及 Microsoft Corporation 的署名。随安装包提供 `licenses/MttVDD.txt`。 |
 | [Qt 6](https://doc.qt.io/qt-6/licensing.html) | Network、QML、Quick、Quick Controls、FluentWinUI3、Dialogs、Layouts 和 SVG 等 | 已核对的 Qt 6.12.1 模块提供 GPL-3.0-only 选项。分发时按实际套件的 SPDX 清单核对库、插件和内含的第三方素材，保留相应声明。 |
 | [FFmpeg 8.1](https://ffmpeg.org/doxygen/trunk/md_LICENSE.html) | 直接链接 libavcodec、libavutil、libswscale 和 libswresample。音频重采样与时钟频差补偿均使用 libswresample | 本项目使用的 GPL shared 构建启用了 `--enable-gpl` 和 `--enable-version3`，包括 libx264、libx265。该构建允许选择 GPL 第 3 版。动态链接不会消除 GPL 义务。 |
 | [Opus 1.6.1](https://github.com/xiph/opus/blob/v1.6.1/COPYING) | 系统声音低延迟编解码和丢包隐藏，静态链接 libopus | 随包保留上游 `COPYING` 的版权、许可和免责声明，构建时复制到 `licenses/Opus.txt`。 |
@@ -14,7 +14,7 @@
 | [NVENC API 12.1](https://github.com/FFmpeg/nv-codec-headers/blob/n12.1.14.1/include/ffnvcodec/nvEncodeAPI.h) | NVIDIA 编码接口声明 | 使用头文件中的 NVIDIA 许可声明。程序从系统目录加载显卡驱动提供的 nvEncodeAPI64.dll。 |
 | [Intel libvpl 2.15.0](https://github.com/intel/libvpl/blob/v2.15.0/LICENSE) | Intel oneVPL 调度库和 API | MIT。静态链接调度库，运行时选择与采集设备匹配的 Intel 硬件实现。 |
 
-[Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3) 是可选的被控机驱动。Kivovik 通过 Windows 软件设备 API 和 MttVDD 配置文件使用它，构建不下载、链接或分发驱动。需要虚拟屏时单独取得上游签名包。使用实体屏的开机远控无需该驱动。
+[KivovikDisplay](../drivers/windows/virtual_display) 使用独立设备标识、INF、DLL 和目录签名。源码包括对上游 [Driver.cpp](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/26.12.3/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp) 的修改，保留了[上游许可](../drivers/windows/virtual_display/LICENSE.txt)。默认从源码构建，驱动包仅在选中虚拟屏时安装。未随附上游安装器、控制程序、配置文件或已签名二进制包。
 
 ## FFmpeg 的两个配置选项
 

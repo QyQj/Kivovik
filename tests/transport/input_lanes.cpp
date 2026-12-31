@@ -675,6 +675,9 @@ void checkInputLanes()
         masks.push_back(event.x);
         return event.kind == InputKind::lockKeys;
     });
+    Playback unbound;
+    require(!unbound.supportsLockKeys() && !unbound.apply({InputKind::lockKeys, 3}) && playback.supportsLockKeys(),
+            "Only negotiate lock targets with a backend that can handle them");
     bool dropped = false;
     bool holdMouse = true;
     QByteArray oldClick;

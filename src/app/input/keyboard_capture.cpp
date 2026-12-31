@@ -40,12 +40,13 @@ public:
     bool held() const { return keys.held(); }
     bool localHold(unsigned vk, bool down) { return keys.localHold(vk, down); }
 
-    void syncLockKeys(std::uint32_t revision)
+    void beginRevision(std::uint32_t revision, bool syncLocks)
     {
-        if (!armed || !revision || lockRevision == revision || GetForegroundWindow() != activeWindow) return;
+        if (!armed || !revision || keyboardRevision == revision || GetForegroundWindow() != activeWindow) return;
         discardPending();
-        lockRevision = revision;
-        forward({InputKind::lockKeys, lockKeyState()});
+        keyboardRevision = revision;
+        syncLockKeys = syncLocks;
+        if (syncLockKeys) forward({InputKind::lockKeys, lockKeyState()});
     }
 
     void lockMessage(unsigned vk, bool down, bool repeated)
@@ -56,9 +57,9 @@ public:
             if (!pending.empty() && pending.front().vk == vk) {
                 pending.pop_front();
                 ++locksRead;
-            } else if (!lockRevision) return;
+            } else if (!syncLockKeys) return;
         }
-        if (lockRevision) {
+        if (syncLockKeys) {
             forward({InputKind::lockKeys, lockKeyState()});
         } else {
             const int scan = vk == VK_CAPITAL ? 0x3a : 0x145;
@@ -72,7 +73,8 @@ public:
     {
         armed = false;
         pasting = false;
-        lockRevision = 0;
+        keyboardRevision = 0;
+        syncLockKeys = false;
         discardPending();
         activeWindow = nullptr;
         if (!held()) {
@@ -111,7 +113,8 @@ private:
     KeyboardRoute keys;
     bool armed = false;
     unsigned generation = 0;
-    std::uint32_t lockRevision{};
+    std::uint32_t keyboardRevision{};
+    bool syncLockKeys = false;
     std::uint64_t locksQueued{}, locksRead{};
     struct PendingKey {
         unsigned vk;

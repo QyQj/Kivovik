@@ -84,18 +84,68 @@ Item {
             compare(apply.enabled, false)
         }
 
+        function test_editActiveOutput() {
+            const dialog = openDialog({canUseVirtualDisplay: true, virtualDisplay: true, width: 2560, height: 1440,
+                                      bitsPerChannel: 10, hdr: true, refreshMilliHz: 119880, privacy: true})
+            const apply = control(dialog, "applyVirtualDisplay")
+            const width = control(dialog, "virtualWidth")
+            const height = control(dialog, "virtualHeight")
+            const refresh = control(dialog, "virtualRefresh")
+            const color = control(dialog, "virtualColor")
+            const privacy = control(dialog, "virtualPrivacy")
+            compare(width.enabled, true)
+            compare(width.text, "2560")
+            compare(height.text, "1440")
+            compare(refresh.text, "119.88")
+            compare(color.enabled, true)
+            compare(privacy.checked, true)
+            compare(apply.enabled, false)
+            color.currentIndex = 1
+            compare(apply.enabled, true)
+            width.text = "1920"
+            height.text = "1080"
+            refresh.text = "59.94"
+            mouseClick(privacy)
+            tryCompare(privacy, "checked", false)
+            mouseClick(apply)
+            tryCompare(bridge, "request", [1920, 1080, 59940, 10, false, false])
+            tryCompare(dialog, "visible", false)
+
+            dialog.open()
+            tryCompare(dialog, "opened", true)
+            compare(width.text, "2560")
+            compare(privacy.checked, true)
+            compare(apply.enabled, false)
+            mouseClick(privacy)
+            tryCompare(apply, "enabled", true)
+            mouseClick(apply)
+            tryCompare(bridge, "request", [2560, 1440, 119880, 10, true, false])
+        }
+
         function test_restore() {
             const dialog = openDialog({canUseVirtualDisplay: true, virtualDisplay: true, width: 2560, height: 1440,
                                       bitsPerChannel: 10, hdr: false, refreshMilliHz: 120000, privacy: true})
-            compare(control(dialog, "virtualPrivacy").checked, true)
-            compare(control(dialog, "virtualWidth").enabled, false)
-            mouseClick(control(dialog, "applyVirtualDisplay"))
+            const apply = control(dialog, "applyVirtualDisplay")
+            const restore = control(dialog, "restoreVirtualDisplay")
+            const width = control(dialog, "virtualWidth")
+            width.text = "1920"
+            compare(apply.enabled, true)
+            bridge.videoSettingsPending = true
+            compare(apply.enabled, false)
+            compare(restore.enabled, false)
+            bridge.videoSettingsPending = false
+            width.text = "0"
+            compare(apply.enabled, false)
+            compare(restore.enabled, true)
+            mouseClick(restore)
             tryCompare(bridge, "request", [0, 0])
+            tryCompare(dialog, "visible", false)
         }
 
         function test_legacyHost() {
             const dialog = openDialog({})
             compare(control(dialog, "applyVirtualDisplay").visible, false)
+            compare(control(dialog, "restoreVirtualDisplay").visible, false)
             compare(bridge.request, [])
         }
     }

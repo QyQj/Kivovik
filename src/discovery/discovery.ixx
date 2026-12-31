@@ -4,7 +4,7 @@ import std;
 
 export namespace kivovik {
 inline constexpr std::uint16_t sessionPort = 47980;
-inline constexpr int protocolVersion = 17;
+inline constexpr int protocolVersion = 18;
 
 struct Endpoint {
     std::string ipv4;

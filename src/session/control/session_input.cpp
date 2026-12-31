@@ -75,7 +75,8 @@ void session_detail::Context::sendInputProtocol(InputEvent event, bool releaseAc
         message.insert("desktopPositions", true);
         message.insert("supportsCursorTurn", true);
         message.insert("supportsRawTurn", true);
-        if (view.lockKeysRevision) message.insert("lockKeys", true);
+        if (view.syncLockKeys) message.insert("lockKeys", true);
+        if (peerDesktopLockKeys) message.insert("desktopLockKeys", true);
         message.insert("cursorTurnFences", hostTurn.has_value());
     }
     sendControl(message);
@@ -104,7 +105,8 @@ void session_detail::Context::closeInput()
     {
         std::lock_guard lock(inputSendMutex);
         inputSendActive = false;
-        view.lockKeysRevision = 0;
+        view.keyboardRevision = 0;
+        view.syncLockKeys = false;
         sentKeysDown.clear();
         sentButtonsDown.clear();
         lastKeyboardInput = lastMouseInput = {};
@@ -113,6 +115,7 @@ void session_detail::Context::closeInput()
     }
     hostInputCaptured = false;
     peerMouseBackend = false;
+    peerDesktopLockKeys = false;
     view.mouseBackend = InputBackend::unknown;
     detector.reset(Clock::now());
     pointerLayout.reset();
@@ -180,20 +183,6 @@ void session_detail::Context::releaseRemoteInput(InputReleaseReason reason)
 void session_detail::Context::receiveOnHost(InputEvent event)
 {
     switch (event.kind) {
-    case InputKind::acquire: {
-        if (remoteCaptured) return;
-        if (keysNeedRelease) {
-            releaseRemoteInput(InputReleaseReason::playbackRejected);
-            return;
-        }
-        view.inputMessage.clear();
-        remoteCaptured = true;
-        lastCursorHandle = std::numeric_limits<std::uintptr_t>::max();
-        beginPointerMode();
-        hostInputCaptured = !sourcePending;
-        sendInputProtocol({InputKind::acquired, event.x});
-        return;
-    }
     case InputKind::release:
         releaseRemoteInput(InputReleaseReason::requested);
         return;
@@ -267,7 +256,9 @@ void session_detail::Context::beginPointerMode()
     detector.reset(Clock::now());
     const auto pointer = view.signInDesktop ? std::nullopt : desktopPointer(true);
     pointerLayout = pointer ? std::optional(pointer->layout) : std::nullopt;
-    if (!desktopClient) {
+    if (desktopClient) {
+        view.syncLockKeys = peerDesktopLockKeys && !view.signInDesktop && desktopClient->supportsLockKeys();
+    } else {
         if (!pointerLayout && !view.signInDesktop) pointerLayout = desktopGeometry();
         const std::lock_guard lock(playbackMutex);
         playback.bindDesktop(pointerLayout);
@@ -276,7 +267,7 @@ void session_detail::Context::beginPointerMode()
     if (requestedMode == MouseMode::automatic && pointer && pointer->visible)
         detector.sample(initial, pointer, {}, Clock::now());
     publishMode(initial, pointer);
-    if (view.lockKeysRevision) view.lockKeysRevision = hostInputGeneration.load();
+    view.keyboardRevision = hostInputGeneration.load();
 }
 
 void session_detail::Context::samplePointer(Clock::time_point now)
@@ -327,7 +318,9 @@ void session_detail::Context::samplePointer(Clock::time_point now)
 void session_detail::Context::sampleCursor(Clock::time_point now)
 {
     constexpr qint64 cursorWriteWindow = 64 * 1024;
-    if (!remoteCaptured || view.signInDesktop || !view.videoSettings.localCursor || now - lastCursorSample < std::chrono::milliseconds(16)
+    if (!remoteCaptured || sourcePending || view.signInDesktop || !view.videoSettings.localCursor
+        || (requestedVideo && screenChanged(view.videoSettings, *requestedVideo))
+        || now - lastCursorSample < std::chrono::milliseconds(16)
         || pendingControl() >= cursorWriteWindow)
         return;
     lastCursorSample = now;
@@ -367,19 +360,35 @@ bool session_detail::Context::handleInputControl(const QJsonObject& message)
         else if (fences && (message.value("rawTurn").toBool() || message.value("splitTurn").toBool()))
             hostTurn = GameTurnMode::raw;
         else hostTurn.reset();
-        view.lockKeysRevision = message.value("lockKeys").toBool() ? 1 : 0;
-        input.setPeerPort(static_cast<quint16>(port), false, fences && hostTurn.has_value(), view.lockKeysRevision != 0);
+        if (keysNeedRelease) {
+            releaseRemoteInput(InputReleaseReason::playbackRejected);
+            return true;
+        }
         peerSystemArrow = message.value("systemArrow").toBool();
         peerMouseBackend = message.value("mouseBackend").toBool();
-        event.x = localPort;
+        view.inputMessage.clear();
+        remoteCaptured = true;
+        lastCursorHandle = std::numeric_limits<std::uintptr_t>::max();
+        const bool locks = message.value("lockKeys").toBool();
+        // A grant can survive a switch from the login desktop to a different worker.
+        peerDesktopLockKeys = desktopClient && locks && message.value("desktopLockKeys").toBool();
+        beginPointerMode();
+        if (!desktopClient) view.syncLockKeys = locks && !view.signInDesktop && playback.supportsLockKeys();
+        input.setPeerPort(static_cast<quint16>(port), false, fences && hostTurn.has_value(),
+                          view.syncLockKeys || peerDesktopLockKeys);
+        hostInputCaptured = !sourcePending;
+        sendInputProtocol({InputKind::acquired, localPort});
+        return true;
     } else if (!incoming && event.kind == InputKind::acquired) {
         if (event.x < 1 || event.x > 65535) return false;
         if (view.capture == CaptureState::acquiring) {
             view.cursorTurnAvailable = message.value("supportsCursorTurn").toBool();
             view.rawTurnAvailable = message.value("supportsRawTurn").toBool();
-            view.lockKeysRevision = message.value("lockKeys").toBool() ? inputGeneration.load() : 0;
+            view.keyboardRevision = inputGeneration.load();
+            peerDesktopLockKeys = message.value("desktopLockKeys").toBool();
+            view.syncLockKeys = !view.signInDesktop && message.value("lockKeys").toBool();
             input.setPeerPort(static_cast<quint16>(event.x), message.value("desktopPositions").toBool(),
-                              message.value("cursorTurnFences").toBool(), view.lockKeysRevision != 0);
+                              message.value("cursorTurnFences").toBool(), view.syncLockKeys || peerDesktopLockKeys);
         }
     }
     if (incoming) receiveOnHost(event);
@@ -387,13 +396,14 @@ bool session_detail::Context::handleInputControl(const QJsonObject& message)
     return true;
 }
 
-void session_detail::Context::pauseControllerInput(bool pause)
+void session_detail::Context::pauseControllerInput(bool pause, bool lockKeys)
 {
     std::lock_guard lock(inputSendMutex);
     if (std::exchange(inputPaused, pause) == pause) return;
     inputSendActive = !pause && view.capture == CaptureState::captured;
     view.mouseBackend = InputBackend::unknown;
-    if (inputSendActive && view.lockKeysRevision) view.lockKeysRevision = inputGeneration.load();
+    if (peerDesktopLockKeys) view.syncLockKeys = inputSendActive && lockKeys;
+    if (inputSendActive) view.keyboardRevision = inputGeneration.load();
     sentKeysDown.clear();
     sentButtonsDown.clear();
     lastKeyboardInput = lastMouseInput = {};
@@ -445,7 +455,8 @@ void Session::acquireInput(GameTurnMode turnMode)
     impl->view.capture = CaptureState::acquiring;
     impl->sendControl({{"type", "input"}, {"kind", static_cast<int>(InputKind::acquire)},
                        {"port", port}, {"keys", session_detail::Context::hexField(secret)},
-                       {"systemArrow", true}, {"cursorTurnFences", true}, {"lockKeys", true}, {"mouseBackend", true},
+                       {"systemArrow", true}, {"cursorTurnFences", true}, {"lockKeys", true},
+                       {"desktopLockKeys", true}, {"mouseBackend", true},
                        {"cursorTurn", turnMode == GameTurnMode::controllerCurve},
                        {"rawTurn", turnMode == GameTurnMode::raw}});
 }
@@ -471,8 +482,9 @@ void Session::sendInput(InputEvent event, RawMouseSample raw)
     if (!state.inputSendActive) return;
     // The GUI can still be processing a key from the previous desktop when input resumes.
     const bool key = event.kind == InputKind::keyDown || event.kind == InputKind::keyUp;
+    if (event.kind == InputKind::lockKeys && !state.view.syncLockKeys) return;
     if ((key || event.kind == InputKind::lockKeys) && event.modeGeneration
-        && event.modeGeneration != state.view.lockKeysRevision) return;
+        && event.modeGeneration != state.view.keyboardRevision) return;
     event.modeGeneration = state.inputGeneration;
     if (state.input.send(event, raw)) {
         if (event.kind == InputKind::lockKeys) return;

@@ -6,6 +6,7 @@ target_sources(kivovik_core
     PRIVATE FILE_SET implementation_modules TYPE CXX_MODULES FILES
         session_state.cpp
         video/regional_rectangles.cpp
+        video/screen_settings.cpp
         control/reconnect_plan.cpp
         control/session_identity.cpp
         control/session_listener.cpp

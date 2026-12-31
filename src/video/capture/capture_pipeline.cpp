@@ -38,7 +38,7 @@ static DuplicationTarget captureTargetFor(const CapturePipelineOptions& options,
 struct CapturePipeline::Impl {
     explicit Impl(CapturePipelineOptions options)
         : options_(std::move(options)),
-          monitor_(options_.desktopSource ? MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY) : nullptr),
+          monitor_(options_.desktopSource ? captureMonitor() : nullptr),
           target_(captureTargetFor(options_, monitor_)),
           gpu_(target_.adapter.get()), shader_(gpu_, fullChroma(), options_.encoder.regionalChroma),
           wake_(std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr))),
@@ -51,7 +51,7 @@ struct CapturePipeline::Impl {
             throw std::invalid_argument("Invalid 4:4:4 hardware pipeline settings");
         winrt::check_bool(static_cast<bool>(*wake_));
         if (options_.desktopSource == CaptureBackend::dxgi && !target_.output)
-            throw std::runtime_error("DXGI duplication is unavailable for the primary display");
+            throw std::runtime_error("DXGI duplication is unavailable for the selected display");
         encodeThread_ = std::jthread([this](std::stop_token stop) {
             const std::stop_callback notify(stop, [this] { encode_.stop(); });
             runStage("encode", [&] { encode_.run(); });

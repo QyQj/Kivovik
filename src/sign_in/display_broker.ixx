@@ -62,33 +62,72 @@ private:
 
     bool run(LayoutStep command, LayoutStep result, std::chrono::milliseconds timeout)
     {
-        plan.step = command;
+        if (command == LayoutStep::suspend) {
+            auto expected = LayoutStep::active;
+            if (!plan.step.compare_exchange_strong(expected, command)) return false;
+        } else plan.step = command;
         const auto until = std::chrono::steady_clock::now() + timeout;
         while (plan.step == command && std::chrono::steady_clock::now() < until) {
-            if (command == LayoutStep::apply && cancelled()) return false;
+            if (command != LayoutStep::restore && command != LayoutStep::verify && cancelled()) return false;
             std::this_thread::sleep_for(20ms);
         }
         return plan.step == result;
     }
 
-    void activate(std::optional<VirtualDisplayDevice>& device)
+    void report(std::array<char, 512>& buffer, const std::exception& error) const
+    {
+        const std::string_view reason(plan.step == LayoutStep::failed && plan.error.front()
+            ? plan.error.data() : error.what());
+        buffer = {};
+        std::copy_n(reason.data(), std::min(reason.size(), buffer.size() - 1), buffer.data());
+    }
+
+    void applyChanges(display::Devices& devices, const VirtualLayout& layout)
+    {
+        plan.instances = display::prepareDevices(devices, layout);
+        if (cancelled()) return;
+        plan.layout = layout;
+        if (!run(LayoutStep::reconfigure, LayoutStep::suspended, 9s))
+            throw std::runtime_error("未能应用新的虚拟屏布局。");
+        if (cancelled()) return;
+        if (!display::releaseDevices(devices, layout) || !run(LayoutStep::resume, LayoutStep::active, 3s))
+            throw std::runtime_error("无法确认虚拟屏已移除或新布局仍然有效。");
+    }
+
+    void reconfigure(display::Devices& devices)
+    {
+        // Do not overwrite non-atomic mode or instance fields during a desktop check.
+        if (!run(LayoutStep::suspend, LayoutStep::suspended, 3s))
+            throw std::runtime_error("未能暂停虚拟屏布局检查。");
+        if (cancelled()) return;
+        const auto previous = plan.layout;
+        request.updateError = {};
+        try {
+            applyChanges(devices, request.layout);
+        } catch (const std::exception& error) {
+            if (cancelled()) return;
+            // A timed-out desktop may still be using the requested layout.
+            if (plan.step != LayoutStep::failed && plan.step != LayoutStep::suspended) throw;
+            report(request.updateError, error);
+            request.layout = previous;
+            applyChanges(devices, previous);
+        }
+    }
+
+    void activate(display::Devices& devices)
     {
         plan.session = connection.session.load();
-        plan.size = request.size;
-        plan.mode = request.mode;
+        plan.layout = request.layout;
         plan.checked = 0;
         plan.error = {};
-        if (!validVirtualDisplay(plan.size, plan.mode) || !bootEnabled() || !displayConsole(plan.session))
+        if (!validVirtualLayout(plan.layout) || !bootEnabled() || !displayConsole(plan.session))
             throw std::runtime_error("虚拟屏需要可用的本地控制台。");
         if (!run(LayoutStep::save, LayoutStep::saved, 3s))
             throw std::runtime_error("无法保存原显示器布局。");
         if (cancelled()) return;
         plan.saved = true;
-        device.emplace(plan.size, plan.mode);
+        plan.instances = display::prepareDevices(devices, plan.layout);
         if (cancelled()) return;
-        const auto& id = device->instanceId();
-        if (id.empty() || id.size() >= plan.instance.size()) throw std::runtime_error("无效的虚拟显示设备。");
-        *std::ranges::copy(id, plan.instance.begin()).out = 0;
         if (!run(LayoutStep::apply, LayoutStep::active, 9s))
             throw std::runtime_error("无法应用虚拟屏布局。");
         if (cancelled()) return;
@@ -100,7 +139,12 @@ private:
                 connection.closing = true;
                 throw std::runtime_error("活动桌面或虚拟屏布局已改变。");
             }
-            request.checked = checked;
+            if (request.status == host::DisplayStatus::updating) {
+                reconfigure(devices);
+                if (cancelled()) return;
+                request.checked = plan.checked.load();
+                request.status = host::DisplayStatus::running;
+            } else request.checked = checked;
             std::this_thread::sleep_for(30ms);
         }
     }
@@ -108,15 +152,14 @@ private:
     void serve()
     {
         request.status = host::DisplayStatus::starting;
-        std::optional<VirtualDisplayDevice> device;
+        display::Devices devices;
         bool failed = false;
         try {
-            if (!cancelled()) activate(device);
+            if (!cancelled()) activate(devices);
         } catch (const std::exception& error) {
             failed = true;
-            const std::string_view reason(plan.step == LayoutStep::failed && plan.error.front()
-                ? plan.error.data() : error.what());
-            std::copy_n(reason.data(), std::min(reason.size(), request.error.size() - 1), request.error.data());
+            if (request.status == host::DisplayStatus::updating && !cancelled()) connection.closing = true;
+            report(request.error, error);
         }
 
         if (plan.saved) {
@@ -124,7 +167,7 @@ private:
             // Re-enable physical outputs first. Even on timeout, detach the device
             // and check the actual topology after Windows has processed removal.
             run(LayoutStep::restore, LayoutStep::reverted, 3s);
-            const bool removed = !device || device->remove();
+            const bool removed = display::releaseDevices(devices);
             if (!run(LayoutStep::verify, LayoutStep::verified, 4s) || !removed) {
                 constexpr std::string_view message = "无法确认原屏幕已恢复或虚拟设备已移除，已停止共享。";
                 request.error = {};

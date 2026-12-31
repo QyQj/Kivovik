@@ -1,20 +1,21 @@
-# Run with the output directory of drivers/windows/virtual_hid/Build.ps1. No elevation or trust changes.
+# Run with the corresponding driver build output. No elevation or trust changes.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Build)
+param([Parameter(Mandatory)][string]$Build, [ValidateSet('Hid','Display')][string]$Kind = 'Hid')
 $ErrorActionPreference = 'Stop'
+$subject = if ($Kind -eq 'Hid') { 'HID' } else { 'Display' }
 Add-Type -AssemblyName System.Security
 $buildDir = (Resolve-Path -LiteralPath $Build).Path
 $package = Join-Path $buildDir 'package'
 $original = [Security.Cryptography.Pkcs.SignedCms]::new()
-$original.Decode([IO.File]::ReadAllBytes("$package\KivovikHid.cat"))
+$original.Decode([IO.File]::ReadAllBytes("$package\Kivovik$Kind.cat"))
 if ($original.SignerInfos.Count -or $original.ContentInfo.ContentType.Value -ne '1.3.6.1.4.1.311.10.1') {
     throw 'Expected an unsigned WDK catalog.'
 }
 
 $test = (New-Item -ItemType Directory -Path "$buildDir\signer $([Guid]::NewGuid().ToString('N'))").FullName
-$signer = "$test\KivovikHidSign.exe"
-$inf = "$test\KivovikHid.inf"
-$dll = "$test\KivovikHid.dll"
+$signer = "$test\Kivovik${Kind}Sign.exe"
+$inf = "$test\Kivovik$Kind.inf"
+$dll = "$test\Kivovik$Kind.dll"
 
 function Confirm-Rejected {
     $ErrorActionPreference = 'Continue'
@@ -35,7 +36,7 @@ function Get-SigningIdentity {
     }
     $cert = $cms.SignerInfos[0].Certificate
     if (!$cert -or $cert.HasPrivateKey -or [Convert]::ToBase64String($cert.RawData) -cne $result[0] -or
-        $cert.Subject -cne $cert.Issuer -or $cert.Subject -cnotmatch '^CN=Kivovik Local HID [a-f0-9]{32}$' -or
+        $cert.Subject -cne $cert.Issuer -or $cert.Subject -cnotmatch "^CN=Kivovik Local $subject [a-f0-9]{32}$" -or
         $cert.NotBefore -gt [DateTime]::Now -or $cert.NotAfter -le [DateTime]::Now) {
         throw 'Expected only the one-time public certificate.'
     }
@@ -55,11 +56,11 @@ function Get-SigningIdentity {
 }
 
 try {
-    Copy-Item -LiteralPath "$buildDir\KivovikHidSign.exe" -Destination $signer
-    Copy-Item -LiteralPath "$package\KivovikHid.dll" -Destination $dll
+    Copy-Item -LiteralPath "$buildDir\Kivovik${Kind}Sign.exe" -Destination $signer
+    Copy-Item -LiteralPath "$package\Kivovik$Kind.dll" -Destination $dll
     Confirm-Rejected
-    Copy-Item -LiteralPath "$package\KivovikHid.inf" -Destination $inf
-    Confirm-Rejected "$package\KivovikHid.cat"
+    Copy-Item -LiteralPath "$package\Kivovik$Kind.inf" -Destination $inf
+    Confirm-Rejected "$package\Kivovik$Kind.cat"
     $first = Get-SigningIdentity
     $second = Get-SigningIdentity
     if ($first.Subject -eq $second.Subject -or $first.GetPublicKeyString() -eq $second.GetPublicKeyString()) {
@@ -73,7 +74,7 @@ try {
         Copy-Item -LiteralPath "$package\$([IO.Path]::GetFileName($file))" -Destination $file -Force
     }
     if (@(Get-ChildItem -LiteralPath $test -Force).Count -ne 3) { throw 'Unexpected output in the staging directory.' }
-    Write-Output 'Local HID signer tests passed.'
+    Write-Output "Local $Kind signer tests passed."
 } finally {
     foreach ($file in $signer, $inf, $dll) {
         if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }

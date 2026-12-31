@@ -18,6 +18,7 @@ export class PointerPublication {
 public:
     std::atomic_bool reportsInput{};
     std::atomic_bool refreshDevices{true};
+    std::atomic_bool supportsLockKeys{}; // Formerly zero-filled padding in older exchanges.
     std::atomic_uint32_t inputEpoch{};
 
     void publish(const std::optional<PointerState>& value)

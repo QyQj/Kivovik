@@ -10,6 +10,7 @@ import kivovik.session;
 import kivovik.session_display;
 import :stream_log;
 import :capture_worker;
+import :screen_settings;
 import std;
 
 namespace kivovik {
@@ -17,6 +18,11 @@ namespace kivovik {
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+
+constexpr bool virtualOutputChanged(const VideoSettings& current, const VideoSettings& next)
+{
+    return current.layout() != next.layout();
+}
 
 constexpr Clock::time_point captureDeadline(Clock::time_point scheduled, Clock::time_point pickedAt, Clock::duration period)
 {
@@ -203,10 +209,48 @@ private:
     int emptyCaptures = 0;
     int imagesWithoutOutput = 0;
 
-    void discardVirtualOutput()
+    void rejectSettings(const VideoSettings& requested, std::string error, bool refreshCapabilities = false)
     {
-        auto* worker = &captureWorker;
-        QMetaObject::invokeMethod(worker, [worker] { worker->discardVirtualOutput(); }, Qt::QueuedConnection);
+        const auto& current = session->status().videoSettings;
+        if (current.hasVirtualOutputs() && !requested.hasVirtualOutputs()) {
+            session->disconnect();
+            return;
+        }
+        if (screenChanged(current, requested)) {
+            // The display can change before the first usable frame, even when the controller has paused.
+            capturing = true;
+            pipelineOutputReady = false;
+            captureStarted = Clock::now();
+            QMetaObject::invokeMethod(&captureWorker, [this, epoch = captureEpoch, current, refreshCapabilities, error = std::move(error)]() mutable {
+                const bool restored = captureWorker.restoreScreenSettings(current);
+                QMetaObject::invokeMethod(this, [this, epoch, restored, refreshCapabilities, error = std::move(error)]() mutable {
+                    if (epoch != captureEpoch) return;
+                    capturing = false;
+                    if (!restored) {
+                        session->disconnect();
+                        return;
+                    }
+                    session->resolveVideoSettings(false, std::move(error));
+                    if (refreshCapabilities) prepareCapabilities(Clock::now());
+                }, Qt::QueuedConnection);
+            }, Qt::QueuedConnection);
+            return;
+        }
+        session->resolveVideoSettings(false, std::move(error));
+    }
+
+    bool rejectUnsupportedDisplayChange(VideoCapabilities& caps)
+    {
+        const auto requested = session->requestedVideoSettings();
+        if (!requested || !screenChanged(session->status().videoSettings, *requested)) return false;
+        session_detail::retainPhysicalScreens(caps, session->status(), requested);
+        if (supportedVideoSettings(caps, *requested)) return false;
+        // Publishing the new desktop would otherwise reject the request before the old layout is confirmed.
+        prepared.reset();
+        settingsDeadline = {};
+        refreshAfterRejectedSettings = undeliveredStreamStart = true;
+        rejectSettings(*requested, "Windows 桌面已切换。", true);
+        return true;
     }
 
     void sendPendingFrame(Clock::time_point now)
@@ -214,7 +258,10 @@ private:
         if (!pendingFrame || !session->needsDesktopFrame()) return;
         auto [frame, requested, error, signIn] = std::move(*pendingFrame);
         pendingFrame.reset();
-        if (signIn != session->status().signInDesktop) {
+        const auto pending = session->requestedVideoSettings();
+        const auto& current = session->status().videoSettings;
+        if (signIn != session->status().signInDesktop || (pending != requested
+            && screenChanged(pending ? *pending : current, requested ? *requested : current))) {
             refreshAfterRejectedSettings = undeliveredStreamStart = true;
             nextCapture = now;
             return;
@@ -226,28 +273,31 @@ private:
             }
             const bool modeMatches = requested->preference == EncoderPreference::automatic
                 || ((requested->preference == EncoderPreference::hardware) == (frame.encoder == VideoEncoder::hardware));
-            const auto& current = session->status().videoSettings;
             const DisplayResolution source{frame.sourceWidth ? frame.sourceWidth : frame.width,
                                            frame.sourceHeight ? frame.sourceHeight : frame.height};
-            const bool resolutionMatches = requested->virtualDisplay ? evenVideoSize(requested->display) == source
-                : requested->display == current.display || requested->display == DisplayResolution{} || requested->display == source;
+            const auto& caps = session->status().videoCapabilities;
+            const bool loginPrimary = signIn && requested->virtualDisplay && caps && !selectedVirtualPrimary(*caps, *requested);
+            const bool resolutionMatches = loginPrimary || (requested->virtualDisplay ? evenVideoSize(requested->display) == source
+                : requested->display == current.display || requested->display == DisplayResolution{} || requested->display == source);
+            if (screenChanged(current, *requested) && !frame.bytes.empty()) {
+                if (!frame.keyFrame) {
+                    refreshAfterRejectedSettings = true;
+                    return;
+                }
+                frame.streamStart = true;
+            }
             const bool applied = !frame.bytes.empty()
                 && frame.frameRate == requested->frameRate && frame.codec == requested->codec
                 && frame.chroma444 == requested->chroma444 && frame.native444 == requested->native444
                 && modeMatches && resolutionMatches;
-            if (!applied && current.virtualDisplay && !requested->virtualDisplay) {
-                session->disconnect();
-                return;
-            }
-            if (!applied && requested->virtualDisplay && !current.virtualDisplay)
-                discardVirtualOutput();
-            session->resolveVideoSettings(applied, error);
             settingsDeadline = {};
             if (!applied) {
-                refreshAfterRejectedSettings = !frame.bytes.empty();
+                refreshAfterRejectedSettings = !frame.bytes.empty() || screenChanged(current, *requested);
                 undeliveredStreamStart |= frame.streamStart;
+                rejectSettings(*requested, std::move(error));
                 return;
             }
+            session->resolveVideoSettings(true, error);
         }
 
         captureError = std::move(error);
@@ -306,7 +356,8 @@ private:
             pendingFrame.reset();
             prepared.reset();
             nextCapture = {};
-            settingsDeadline = {};
+            const auto requested = session->requestedVideoSettings();
+            if (!requested || !virtualOutputChanged(session->status().videoSettings, *requested)) settingsDeadline = {};
             refreshAfterRejectedSettings = undeliveredStreamStart = true;
             prepareCapabilities(Clock::now());
         }
@@ -373,14 +424,9 @@ private:
             settingsDeadline = {};
             if (const auto requested = session->requestedVideoSettings()) {
                 pendingFrame.reset();
-                if (!requested->virtualDisplay && session->status().videoSettings.virtualDisplay) {
-                    session->disconnect();
-                    return;
-                }
-                if (requested->virtualDisplay && !session->status().videoSettings.virtualDisplay)
-                    discardVirtualOutput();
-                session->resolveVideoSettings(false, "等待新画面超时。");
                 refreshAfterRejectedSettings = true;
+                rejectSettings(*requested, "等待新画面超时。");
+                return;
             }
         }
         sendPendingFrame(now);
@@ -401,6 +447,7 @@ private:
         if (prepared) {
             // Only desktopStart supplies the current display's decoder mask and trace ID.
             if (!session->status().videoCapabilities && !session->needsInitialCapabilities()) return;
+            if (rejectUnsupportedDisplayChange(prepared->caps)) return;
             if (prepared->caps.signInOnly && !prepared->caps.softwareCodecs && !prepared->caps.hardwareCodecs) {
                 session->reportSignInError(prepared->error);
                 prepared.reset();
@@ -427,11 +474,12 @@ private:
             && settingsDeadline == Clock::time_point{};
         if (!requested) settingsDeadline = {};
         const auto settings = requested.value_or(session->status().videoSettings);
-        const bool outputOnly = pipelineOutputReady && !requested && (!captureReady || now < nextCapture);
+        const bool outputOnly = pipelineOutputReady && !requested && !refreshAfterRejectedSettings
+            && (!captureReady || now < nextCapture);
         if (!outputOnly && (!captureReady || now < nextCapture)) return;
         auto rate = outputOnly ? VideoCaptureRate{.outputOnly = true} : session->prepareCaptureRate(settings);
         if (requested && settingsDeadline == Clock::time_point{})
-            settingsDeadline = now + (requested->virtualDisplay != session->status().videoSettings.virtualDisplay ? 20s : 5s);
+            settingsDeadline = now + (virtualOutputChanged(session->status().videoSettings, *requested) ? 30s : 5s);
         rate.retryHardware = retryHardware;
         const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(rate.budget.captureInterval);
         const auto scheduledCapture = nextCapture;
@@ -478,7 +526,10 @@ private:
                 if (epoch != captureEpoch) return;
                 capturing = false;
                 pipelineStats = stats;
-                if (resumed) session->publishVideoCapabilities(std::move(*resumed));
+                if (resumed) {
+                    if (rejectUnsupportedDisplayChange(*resumed)) return;
+                    session->publishVideoCapabilities(std::move(*resumed));
+                }
                 if (signIn && !requested && frame) session->reportSignInError(error);
                 if (signIn && !session->status().videoEncrypted) {
                     nextCapture = Clock::now() + 500ms;

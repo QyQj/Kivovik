@@ -6,6 +6,7 @@ ToolBar {
     id: bar
     required property bool released
     required property TitleBarActions quickActions
+    required property ScreenTabs screenTabs
     readonly property real otherControlsWidth: leftPadding + rightPadding + 2 * actions.spacing
                                                + menuButton.implicitWidth + resumeButton.implicitWidth
     signal resumeRequested()
@@ -20,23 +21,33 @@ ToolBar {
         topRightRadius: 0
     }
     implicitWidth: actions.implicitWidth + leftPadding + rightPadding
-    implicitHeight: actions.implicitHeight + topPadding + bottomPadding
-    RowLayout {
-        id: actions
+    implicitHeight: rows.implicitHeight + topPadding + bottomPadding
+    ColumnLayout {
+        id: rows
         anchors.fill: parent
-        spacing: 4
-        LayoutItemProxy { target: bar.quickActions }
-        ToolButton {
-            id: menuButton
-            text: qsTr("控制中心")
-            onClicked: bar.menuRequested(menuButton)
+        spacing: 0
+        RowLayout {
+            id: actions
+            Layout.fillWidth: true
+            spacing: 4
+            LayoutItemProxy { target: bar.quickActions }
+            ToolButton {
+                id: menuButton
+                text: qsTr("控制中心")
+                onClicked: bar.menuRequested(menuButton)
+            }
+            ToolButton {
+                id: resumeButton
+                objectName: "resumeInput"
+                text: qsTr("继续接管")
+                visible: bar.released
+                onClicked: bar.resumeRequested()
+            }
         }
-        ToolButton {
-            id: resumeButton
-            objectName: "resumeInput"
-            text: qsTr("继续接管")
-            visible: bar.released
-            onClicked: bar.resumeRequested()
+        LayoutItemProxy {
+            target: bar.screenTabs
+            visible: bar.screenTabs.available
+            Layout.fillWidth: true
         }
     }
 }

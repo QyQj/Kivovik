@@ -48,7 +48,11 @@ public:
     std::optional<EncodedVideoFrame> capture(VideoSettings settings, const VideoCaptureRate& rate,
                                               bool encrypted, std::optional<CapturePickup>& pickup)
     {
-        if (active() && !encrypted) throw std::runtime_error("Windows 登录画面需要加密视频。");
+        if (active()) {
+            if (!encrypted) throw std::runtime_error("Windows 登录画面需要加密视频。");
+            // The lock screen is verified on the primary monitor only. Resume the user's tab after unlock.
+            settings.screen = {};
+        }
         return client.capture(settings, rate, pickup);
     }
 

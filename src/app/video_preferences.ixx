@@ -6,6 +6,7 @@ module;
 export module kivovik.video_preferences;
 
 import kivovik.session;
+import kivovik.screen_tabs;
 import std;
 
 namespace kivovik {
@@ -52,11 +53,13 @@ export QVariantMap videoOptionsFor(const SessionStatus& view)
     }
 
     const auto mode = settings.virtualDisplay.value_or(VirtualDisplayMode{});
-    const bool supportsOddSize = settings.preference != EncoderPreference::hardware && view.videoCapabilities
-        && (view.videoCapabilities->softwareCodecs & codecBit(settings.codec));
-    return {{"signInDesktop", view.signInDesktop}, {"canUseVirtualDisplay", view.videoCapabilities && view.videoCapabilities->canUseVirtualDisplay},
+    const ScreenTabs tabs(view);
+    return {{"screens", tabs.rows()}, {"canChangeResolution", tabs.canChangeResolution()},
+            {"canConfigureVirtual", tabs.canConfigureVirtual()}, {"removeNeedsSoftware", tabs.removeNeedsSoftware()},
+            {"virtualCount", int(std::ranges::count_if(settings.layout(), &VirtualScreen::enabled))},
+            {"signInDesktop", view.signInDesktop}, {"canUseVirtualDisplay", view.videoCapabilities && view.videoCapabilities->canUseVirtualDisplay},
             {"virtualDisplay", settings.virtualDisplay.has_value()}, {"privacy", mode.privacy},
-            {"supportsOddSize", supportsOddSize},
+            {"supportsOddSize", tabs.supportsOddSize},
             {"width", settings.display.width}, {"height", settings.display.height},
             {"refreshMilliHz", mode.refreshMilliHz}, {"bitsPerChannel", mode.bitsPerChannel}, {"hdr", mode.hdr},
             {"resolutions", std::move(resolutions)}, {"codecs", std::move(codecs)},
@@ -145,7 +148,8 @@ export void writeVideoPreferences(QSettings& preferences, const VideoSettings& b
     if (change == VideoPreferenceChange::automaticCodec) preferences.remove("video/codec");
     if (settings.preference != before.preference)
         preferences.setValue("video/encoder", static_cast<int>(settings.preference));
-    if (!settings.virtualDisplay && !before.virtualDisplay && settings.display != before.display)
+    if (!settings.hasVirtualOutputs() && !before.hasVirtualOutputs()
+        && settings.screen == before.screen && settings.display != before.display)
         preferences.setValue("video/resolution", QSize(settings.display.width, settings.display.height));
 }
 

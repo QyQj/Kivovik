@@ -223,9 +223,11 @@ void checkSessionLifecycle()
     a.chooseMode(MouseMode::desktop);
     capture(a, b);
     require(a.status().mouseBackend == InputBackend::unknown, "Wait for a movement before showing a backend");
-    require(a.status().lockKeysRevision && a.status().lockKeysRevision == b.status().lockKeysRevision,
+    require(a.status().syncLockKeys && b.status().syncLockKeys && a.status().keyboardRevision
+            && a.status().keyboardRevision == b.status().keyboardRevision,
             "Negotiate lock states for this capture");
-    a.sendInput({InputKind::lockKeys, 0, 0, a.status().lockKeysRevision + 1});
+    a.sendInput({InputKind::lockKeys, 0, 0, a.status().keyboardRevision + 1});
+    a.sendInput({InputKind::keyDown, 0x3a, 0, a.status().keyboardRevision + 1});
     a.sendInput({InputKind::absoluteMove, 32000, 40000});
     a.sendInput({InputKind::buttonDown, std::to_underlying(MouseButton::right)});
     waitFor(a, b, [&] { return inputSnapshot(applied).size() == 2; }, "Replay absolute position followed by button press");
@@ -252,7 +254,8 @@ void checkSessionLifecycle()
             "Refresh the movement backend without changing game mode");
     a.releaseInput();
     waitFor(a, b, [&] { return a.status().capture == CaptureState::released; }, "Host acknowledges local release");
-    require(!a.status().lockKeysRevision && !b.status().lockKeysRevision, "Clear lock state support on both endpoints");
+    require(!a.status().syncLockKeys && !b.status().syncLockKeys && !a.status().keyboardRevision
+            && !b.status().keyboardRevision, "Clear lock state support on both endpoints");
     require(a.status().mouseBackend == InputBackend::unknown, "Release clears the reported mouse backend");
     require(lastAppliedIs(8, InputKind::keyUp), "Release held key on pause");
 
@@ -352,7 +355,7 @@ void checkInputRejection()
     static_assert(PointerModeDetector::initial(MouseMode::game, true) == MouseMode::desktop);
 
     std::vector<InputKind> submitted;
-    std::promise<void> dragEnded, turnApplied, rawApplied;
+    std::promise<void> dragEnded, turnApplied, rawApplied, afterLock;
     Session controller(L"rejection-controller");
     Session host(L"rejection-host", [&](InputEvent event) {
         submitted.push_back(event.kind);
@@ -425,5 +428,21 @@ void checkInputRejection()
     require(submitted.size() == 13 && submitted[10] == InputKind::buttonDown
             && submitted[11] == InputKind::rawTurn && submitted[12] == InputKind::buttonUp,
             "Deliver one raw movement between the right button edges");
+
+    host.setSignInInput([&](InputEvent event, MouseInjection& result) -> std::optional<bool> {
+        if (event.kind == InputKind::keyDown) afterLock.set_value();
+        if (event.kind != InputKind::lockKeys) return std::nullopt;
+        result.skipped = event.x == 1;
+        return result.skipped;
+    }, {});
+    capture(controller, host);
+    controller.sendInput({InputKind::lockKeys, 1});
+    controller.sendInput({InputKind::keyDown, 0x1e});
+    require(afterLock.get_future().wait_for(1s) == std::future_status::ready,
+            "An unconfirmed lock toggle does not block the next key");
+    controller.sendInput({InputKind::lockKeys, 2});
+    waitFor(controller, host, [&] { return controller.status().capture == CaptureState::released; },
+            "Reject a failed lock write and release the grant");
+    require(submitted.back() == InputKind::keyUp, "Release the key held across a lock write failure");
 }
 }

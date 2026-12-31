@@ -7,46 +7,22 @@ module;
 module kivovik.video:display_topology;
 
 import kivovik.video;
+import kivovik.display_control;
 import std;
 
 namespace kivovik {
 namespace {
 using Path = DISPLAYCONFIG_PATH_INFO;
 
+template<class Endpoint>
+bool sameEndpoint(const Endpoint& a, const Endpoint& b)
+{
+    return a.id == b.id && a.adapterId.HighPart == b.adapterId.HighPart && a.adapterId.LowPart == b.adapterId.LowPart;
+}
+
 bool sameTarget(const Path& a, const Path& b)
 {
-    return a.targetInfo.id == b.targetInfo.id && a.targetInfo.adapterId.HighPart == b.targetInfo.adapterId.HighPart
-        && a.targetInfo.adapterId.LowPart == b.targetInfo.adapterId.LowPart;
-}
-
-bool ownedInterface(const wchar_t* path, const std::wstring& instance, bool monitor)
-{
-    wchar_t actual[MAX_DEVICE_ID_LEN]{};
-    DEVPROPTYPE type{};
-    ULONG bytes = sizeof(actual);
-    if (CM_Get_Device_Interface_PropertyW(path, &DEVPKEY_Device_InstanceId, &type,
-            reinterpret_cast<PBYTE>(actual), &bytes, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING)
-        return false;
-    if (monitor) {
-        DEVINST node{}, parent{};
-        if (CM_Locate_DevNodeW(&node, actual, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS
-            || CM_Get_Parent(&parent, node, 0) != CR_SUCCESS
-            || CM_Get_Device_IDW(parent, actual, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) return false;
-    }
-    return _wcsicmp(actual, instance.c_str()) == 0;
-}
-
-bool onDevice(const Path& path, const std::wstring& instance)
-{
-    const auto& target = path.targetInfo;
-    DISPLAYCONFIG_TARGET_DEVICE_NAME monitor{};
-    monitor.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(monitor), target.adapterId, target.id};
-    if (DisplayConfigGetDeviceInfo(&monitor.header) == ERROR_SUCCESS && monitor.monitorDevicePath[0])
-        return ownedInterface(monitor.monitorDevicePath, instance, true);
-    DISPLAYCONFIG_ADAPTER_NAME adapter{};
-    adapter.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, sizeof(adapter), target.adapterId, 0};
-    return DisplayConfigGetDeviceInfo(&adapter.header) == ERROR_SUCCESS
-        && ownedInterface(adapter.adapterDevicePath, instance, false);
+    return sameEndpoint(a.targetInfo, b.targetInfo);
 }
 
 bool sameRate(DISPLAYCONFIG_RATIONAL a, DISPLAYCONFIG_RATIONAL b)
@@ -114,31 +90,86 @@ public:
         throw std::runtime_error(std::format("Windows 无法读取显示器配置 (错误 {})。请在本地控制台会话操作。", status));
     }
 
-    std::optional<DISPLAYCONFIG_PATH_INFO> findDevice(const std::wstring& id) const
+    static ScreenId sourceId(const DISPLAYCONFIG_PATH_INFO& path)
+    {
+        const auto& source = path.sourceInfo;
+        return {source.adapterId.LowPart, static_cast<std::uint32_t>(source.adapterId.HighPart), source.id};
+    }
+
+    static std::wstring instanceId(const DISPLAYCONFIG_PATH_INFO& path)
+    {
+        const auto& target = path.targetInfo;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME monitor{};
+        monitor.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(monitor), target.adapterId, target.id};
+        if (DisplayConfigGetDeviceInfo(&monitor.header) != ERROR_SUCCESS || !monitor.monitorDevicePath[0]) return {};
+        wchar_t actual[MAX_DEVICE_ID_LEN]{};
+        DEVPROPTYPE type{};
+        ULONG bytes = sizeof(actual);
+        if (CM_Get_Device_Interface_PropertyW(monitor.monitorDevicePath, &DEVPKEY_Device_InstanceId, &type,
+                reinterpret_cast<PBYTE>(actual), &bytes, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING
+            || actual[MAX_DEVICE_ID_LEN - 1]) return {};
+        return actual;
+    }
+
+    bool sourceInUse(const DISPLAYCONFIG_PATH_INFO& path) const
+    {
+        return std::ranges::any_of(paths, [&](const auto& current) {
+            return (current.flags & DISPLAYCONFIG_PATH_ACTIVE) && !sameTarget(current, path)
+                && sameEndpoint(current.sourceInfo, path.sourceInfo);
+        });
+    }
+
+    std::optional<DISPLAYCONFIG_PATH_INFO> pathForTarget(const DISPLAYCONFIG_PATH_TARGET_INFO& target,
+                                                        const DisplayTopology* original = nullptr) const
+    {
+        std::optional<DISPLAYCONFIG_PATH_INFO> available;
+        for (const auto& path : paths) {
+            if (!path.targetInfo.targetAvailable || !sameEndpoint(path.targetInfo, target)) continue;
+            // A sibling hidden by privacy still needs its original source when re-enabled.
+            if (sourceInUse(path) || (original && original->sourceInUse(path))) continue;
+            if (path.flags & DISPLAYCONFIG_PATH_ACTIVE) return path;
+            if (!available) available = path;
+        }
+        return available;
+    }
+
+    std::optional<DISPLAYCONFIG_PATH_INFO> findDevice(const std::wstring& monitorId) const
     {
         // Indirect display drivers may report HDMI. Never infer ownership from a connector or a friendly name.
-        for (const bool active : {true, false})
-            for (const auto& path : paths)
-                if (bool(path.flags & DISPLAYCONFIG_PATH_ACTIVE) == active && path.targetInfo.targetAvailable
-                    && onDevice(path, id)) return path;
+        if (monitorId.empty()) return {};
+        for (const auto& path : paths)
+            if (path.targetInfo.targetAvailable && !_wcsicmp(instanceId(path).c_str(), monitorId.c_str()))
+                return pathForTarget(path.targetInfo);
         return {};
     }
 
     void makePrimary(DISPLAYCONFIG_PATH_INFO path, DisplayResolution size, int milliHz)
     {
-        LONG left = 0;
+        POINTL edge{};
         for (const auto& info : modes) {
-            if (info.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) left = std::min(left, info.sourceMode.position.x);
+            if (info.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+            const auto& source = info.sourceMode;
+            const auto [x, y] = source.position;
+            const bool adjacent = y < size.height && y + LONG(source.height) > 0;
+            if (x < edge.x || (x == edge.x && adjacent)) edge = {x, adjacent ? 0 : y};
         }
-        // Move the existing desktop as a unit, preserving clone groups and relative positions.
+        // A short virtual primary may miss every leftmost panel vertically.
+        // Move the existing desktop as a unit so at least one panel touches its right edge.
         for (auto& info : modes) {
-            if (info.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-                info.sourceMode.position.x += size.width - left;
+            if (info.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+            info.sourceMode.position.x += size.width - edge.x;
+            info.sourceMode.position.y -= edge.y;
         }
+        addOutput(path, size, milliHz, {});
+    }
+
+    void addOutput(DISPLAYCONFIG_PATH_INFO path, DisplayResolution size, int milliHz, POINTL position)
+    {
         DISPLAYCONFIG_MODE_INFO source{};
         source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
         source.adapterId = path.sourceInfo.adapterId;
         source.id = path.sourceInfo.id;
+        source.sourceMode.position = position;
         source.sourceMode.width = size.width;
         source.sourceMode.height = size.height;
         source.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
@@ -160,12 +191,18 @@ public:
                 | (flexible ? SDC_ALLOW_CHANGES : 0));
     }
 
-    void apply()
+    void specifySignal(DisplayResolution size, VirtualDisplayMode mode)
     {
-        auto result = set(SDC_VALIDATE, true);
-        if (result == ERROR_SUCCESS) result = set(SDC_APPLY, true);
-        if (result != ERROR_SUCCESS)
-            throw std::runtime_error(std::format("Windows 无法应用虚拟屏布局 (错误 {})。", result));
+        auto& target = paths.front().targetInfo;
+        target.modeInfoIdx = static_cast<UINT32>(modes.size());
+        auto& timing = modes.emplace_back();
+        timing.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+        timing.adapterId = target.adapterId;
+        timing.id = target.id;
+        const display_control::Mode request{unsigned(size.width), unsigned(size.height), unsigned(mode.refreshMilliHz),
+                                            unsigned(mode.bitsPerChannel), unsigned(mode.hdr)};
+        timing.targetMode.targetVideoSignalInfo = display_control::signal<DISPLAYCONFIG_VIDEO_SIGNAL_INFO>(
+            request, true, DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE);
     }
 
     DISPLAYCONFIG_RATIONAL refreshRate(const DISPLAYCONFIG_PATH_INFO& path) const
@@ -178,7 +215,8 @@ public:
         return path.targetInfo.refreshRate;
     }
 
-    bool matches(const DISPLAYCONFIG_PATH_INFO& expected, DisplayResolution size, VirtualDisplayMode mode) const
+    bool matches(const DISPLAYCONFIG_PATH_INFO& expected, DisplayResolution size, VirtualDisplayMode mode,
+                 bool requireSignal = false) const
     {
         if (mode.privacy && paths.size() != 1) return false;
         for (const auto& path : paths) {
@@ -187,9 +225,11 @@ public:
             const auto& info = modes[path.sourceInfo.modeInfoIdx];
             const auto& source = info.sourceMode;
             const auto hz = refreshRate(path);
-            if (info.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE || source.position.x || source.position.y
+            if (info.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                || (mode.privacy && (source.position.x || source.position.y))
                 || source.width != size.width || source.height != size.height
                 || !sameRate(hz, {static_cast<UINT32>(mode.refreshMilliHz), 1000})) return false;
+            if (requireSignal && path.targetInfo.modeInfoIdx >= modes.size()) return false;
             if (path.targetInfo.modeInfoIdx < modes.size()) {
                 const auto& target = modes[path.targetInfo.modeInfoIdx];
                 if (target.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) return false;
@@ -212,7 +252,8 @@ public:
         if (paths.size() != other.paths.size()) return false;
         for (const auto& original : other.paths) {
             const auto it = std::ranges::find_if(paths, [&](const auto& path) { return sameTarget(path, original); });
-            if (it == paths.end() || it->sourceInfo.modeInfoIdx >= modes.size()
+            if (it == paths.end() || sourceId(*it) != sourceId(original)
+                || it->sourceInfo.modeInfoIdx >= modes.size()
                 || original.sourceInfo.modeInfoIdx >= other.modes.size()) return false;
             const auto& a = modes[it->sourceInfo.modeInfoIdx].sourceMode;
             const auto& b = other.modes[original.sourceInfo.modeInfoIdx].sourceMode;

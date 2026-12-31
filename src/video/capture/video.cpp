@@ -29,6 +29,7 @@ struct DesktopVideo::Impl {
 
     PrimaryDisplay display;
     std::optional<VirtualOutput> virtualOutput;
+    bool displayRestoreFailed{};
     HDC target = nullptr;
     HBITMAP bitmap = nullptr;
     HGDIOBJ previous = nullptr;
@@ -60,7 +61,11 @@ struct DesktopVideo::Impl {
     PipelineRecovery pipelineRecovery;
     std::optional<VideoRecovery> pipelineRefreshPending;
 
-    ~Impl() { releaseBitmap(); }
+    ~Impl()
+    {
+        releaseBitmap();
+        if (settings.selectedScreen() != ScreenId{}) selectDesktopMonitor(0);
+    }
 
     void releaseBitmap()
     {
@@ -103,7 +108,7 @@ struct DesktopVideo::Impl {
         const auto [width, height] = evenVideoSize({size.width(), size.height()});
         const QSize output(width, height);
         if (!validDisplaySize(size.width(), size.height()))
-            throw std::runtime_error("The primary display size is outside the supported video dimensions");
+            throw std::runtime_error("The selected display size is outside the supported video dimensions");
         const HDC screen = GetDC(nullptr);
         if (!screen) return false;
         const auto releaseScreen = qScopeGuard([&] { ReleaseDC(nullptr, screen); });
@@ -189,40 +194,63 @@ struct DesktopVideo::Impl {
         newImage = false;
     }
 
+    void restoreVirtualOutput()
+    {
+        if (!virtualOutput) return;
+        displayRestoreFailed = !virtualOutput->restore();
+        virtualOutput.reset();
+        if (displayRestoreFailed) throw std::runtime_error("Windows 未能恢复原显示器布局。");
+    }
+
     void switchDisplay(const VideoSettings& next)
     {
-        if (!next.virtualDisplay && !virtualOutput) {
-            display.change(next.display);
-            return;
-        }
-        if (next.virtualDisplay && virtualOutput)
-            throw std::runtime_error("请先恢复实体屏，再修改虚拟屏参数。");
-
+        // A same-size switch also invalidates buffered pixels, cursor data and codec references.
         suspendCapture();
-        if (next.virtualDisplay) {
-            display.change({});
+        softwareFallback->store(false);
+        if (!next.hasVirtualOutputs()) {
+            restoreVirtualOutput();
             try {
-                virtualOutput.emplace(next.display, *next.virtualDisplay);
-                virtualOutput->activate();
+                display.change(next.display);
+                display::selectScreen(next.selectedScreen());
             } catch (...) {
-                virtualOutput.reset();
-                display.change(settings.display);
+                if (!settings.hasVirtualOutputs() && settings.display != next.display) {
+                    display.change(settings.display);
+                    display::selectScreen(settings.selectedScreen());
+                }
                 throw;
             }
-        } else {
-            const bool restored = virtualOutput->restore();
-            virtualOutput.reset();
-            if (!restored) throw std::runtime_error("Windows 未能恢复原显示器布局。");
-            display.change(next.display);
+            return;
+        }
+
+        const bool creating = !virtualOutput;
+        try {
+            if (creating) {
+                display.change({});
+                virtualOutput.emplace(next.layout());
+                virtualOutput->activate();
+            } else if (settings.layout() != next.layout()) {
+                virtualOutput->update(next.layout());
+            }
+            display::selectScreen(next.selectedScreen());
+        } catch (...) {
+            if (creating) {
+                restoreVirtualOutput();
+                display.change(settings.display);
+            } else if (settings.layout() != next.layout()) {
+                virtualOutput->update(settings.layout());
+            }
+            display::selectScreen(settings.selectedScreen());
+            throw;
         }
     }
 
     void setSettings(VideoSettings next)
     {
+        if (displayRestoreFailed) throw std::runtime_error("无法确认原显示器布局，已停止共享。");
         if (next.preference == EncoderPreference::automatic && !(hardwareCodecs & codecBit(next.codec)))
             next.preference = EncoderPreference::software;
         if (settings == next) return;
-        const bool displayChanged = settings.virtualDisplay != next.virtualDisplay || settings.display != next.display;
+        const bool displayChanged = screenChanged(settings, next) || settings.display != next.display;
         if (displayChanged) switchDisplay(next);
 
         const bool restoreCursor = pipeline && !settings.localCursor && next.localCursor
@@ -412,6 +440,7 @@ struct DesktopVideo::Impl {
         pickup.reset();
         error.clear();
         newImage = false;
+        if (displayRestoreFailed) throw std::runtime_error("无法确认原显示器布局，已停止共享。");
         if (rate.retryHardware && settings.preference == EncoderPreference::automatic) {
             restartEncoder();
             softwareFallback->store(false);
@@ -419,9 +448,16 @@ struct DesktopVideo::Impl {
             pipelineRecovery = {};
         }
         if (rate.outputOnly && !pipeline) return {};
-        if (tryGraphics && !pipeline && !graphics && settings.preference != EncoderPreference::hardware
-            && ((GetSystemMetrics(SM_CXSCREEN) | GetSystemMetrics(SM_CYSCREEN)) & 1))
-            tryGraphics = false;
+        // After a rejected change, never restart capture on an unconfirmed desktop.
+        if (virtualOutput && !pipeline && !graphics && !encoder && !virtualOutput->active(settings.layout()))
+            throw std::runtime_error("无法确认当前虚拟屏布局，已暂停采集。");
+        if (tryGraphics && !pipeline && !graphics && settings.preference != EncoderPreference::hardware) {
+            if (const auto layout = desktopGeometry(); layout && ((layout->shared.width() | layout->shared.height()) & 1))
+                tryGraphics = false;
+            else if (settings.capture == CaptureBackend::dxgi && settings.selectedScreen() != ScreenId{}
+                     && !duplicationTarget(captureMonitor()).output)
+                tryGraphics = false;
+        }
         if ((tryGraphics || pipelineRecovery.retrying())
             && useCapturePipeline(settings, path) && pipelineRecovery.ready(Clock::now())) {
             if (!pipeline && (graphics || encoder)) {
@@ -528,14 +564,17 @@ void DesktopVideo::refreshDisplayModes(VideoCapabilities& caps) const
 {
     caps.display = impl->display.resolution();
     caps.resolutions = impl->display.resolutions();
+    caps.screens = display::physicalScreens();
 }
 
 CaptureSetupTiming DesktopVideo::takeSetupTiming() { return std::exchange(impl->setup, {}); }
 bool DesktopVideo::capturedNewImage() const { return impl->newImage; }
 
+bool DesktopVideo::displayRestoreFailed() const noexcept { return impl->displayRestoreFailed; }
+
 bool DesktopVideo::virtualDisplayIntact() const
 {
-    return impl->virtualOutput && impl->virtualOutput->active();
+    return impl->virtualOutput && impl->virtualOutput->active(impl->settings.layout());
 }
 
 std::optional<CapturePipelineStats> DesktopVideo::pipelineStats() const

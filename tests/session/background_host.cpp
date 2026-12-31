@@ -14,6 +14,7 @@ using namespace std::chrono_literals;
 
 void checkBackgroundHost()
 {
+    constexpr ScreenId mainScreen{0xffff'fffdu, 1, 0}, secondScreen{0xffff'fffdu, 1, 1};
     std::atomic<int> moves = 0;
     std::atomic<bool> delayCapture = false;
     std::atomic<bool> oversizedFrame = false;
@@ -63,7 +64,8 @@ void checkBackgroundHost()
                                  key, encoder, false, settings.codec, 1200, false, settings.frameRate};
     }, {.display = {2560, 1440}, .resolutions = {{2560, 1440}, {1600, 900}, {1280, 720}},
         .hardwareCodecs = allVideoCodecs, .softwareCodecs = codecBit(VideoCodec::h264) | codecBit(VideoCodec::hevc),
-        .canUseDxgi = true, .canUseVirtualDisplay = true, .canSelectEncodeSkipping = true});
+        .canUseDxgi = true, .canUseVirtualDisplay = true, .canSelectEncodeSkipping = true,
+        .screens = {{mainScreen, {2560, 1440}, 60000, true}, {secondScreen, {2560, 1440}, 59940, false}}});
     SessionService controller(L"background-controller");
     const auto port = freePort();
     host.call([&](Session& current) {
@@ -262,6 +264,51 @@ void checkBackgroundHost()
                 && host.snapshot().status.videoSettings == selected;
         }, message);
     };
+    require(capabilities.screens.size() == 2 && capabilities.screens[1].id == secondScreen
+            && capabilities.screens[1].refreshMilliHz == 59940, "Retain distinct sources with the same dimensions");
+    auto tabs = controller.snapshot().status.videoSettings;
+    const auto switchScreen = [&](ScreenId target) {
+        tabs.selectScreen(target);
+        const auto previous = controller.snapshot().status.screenFirstFrame;
+        applyAndObserve(tabs, [](const auto& frame) { return frame.keyFrame && frame.streamStart; },
+                        "A confirmed tab change starts an independent stream on the existing connection");
+        const auto confirmed = controller.snapshot().status;
+        require(confirmed.screenFirstFrame && confirmed.screenFirstFrame != previous && confirmed.traceId == initial.traceId,
+                "Associate the first frame with its screen without reconnecting");
+    };
+    switchScreen(secondScreen);
+    tabs.outputs[0] = {{2560, 1440}, {144000, 10, true}, secondScreen};
+    switchScreen(ScreenId::virtualScreen(0));
+    tabs.outputs[7] = {{1920, 1080}, {120000}};
+    switchScreen(ScreenId::virtualScreen(7));
+    auto mismatchTabs = tabs;
+    mismatchTabs.outputs[7].size = {1280, 720};
+    mismatchTabs.selectScreen(tabs.screen);
+    controller.call([&](Session& current) { current.requestVideoSettings(mismatchTabs); });
+    wait([&] {
+        const auto snapshot = controller.snapshot(true);
+        return !snapshot.status.videoSettingsPending && !snapshot.status.videoSettingsMessage.empty()
+            && snapshot.status.videoSettings == tabs && host.snapshot().status.videoSettings == tabs
+            && snapshot.frame && snapshot.frame->width == tabs.display.width;
+    }, "A failed resize restores the active tab and leaves the replaced physical screen intact");
+    switchScreen(mainScreen);
+    require(!tabs.virtualDisplay && tabs.hasVirtualOutputs() && !selectVideoPreferences(tabs, capabilities).hasVirtualOutputs(),
+            "Physical capture retains other outputs only within the active session");
+    auto invalid = tabs;
+    invalid.selectScreen(secondScreen);
+    require(!supportedVideoSettings(capabilities, invalid), "Reject capture of a replaced physical source");
+    invalid.selectScreen({1, 1, 7});
+    require(!supportedVideoSettings(capabilities, invalid), "Reject an unadvertised source");
+    invalid = tabs;
+    invalid.outputs[7].replaces = secondScreen;
+    require(!supportedVideoSettings(capabilities, invalid), "Reject two replacements for one source");
+    invalid = tabs;
+    invalid.outputs[7].mode.privacy = true;
+    require(!supportedVideoSettings(capabilities, invalid), "Never expose sibling outputs in privacy mode");
+    tabs.outputs[0] = {};
+    switchScreen(secondScreen);
+    tabs.outputs[7] = {};
+    switchScreen({});
     const auto beforeSkipping = controller.snapshot().status.videoSettings;
     auto ordered = beforeSkipping;
     ordered.allowEncodeSkipping = false;
@@ -272,11 +319,25 @@ void checkBackgroundHost()
     }, "Confirm encoder backpressure on a static desktop without waiting for a picture");
     applyAndObserve(beforeSkipping, [](const auto&) { return true; }, "Resume motion with encoder replacement enabled");
     odd.preference = EncoderPreference::software;
-    for (const auto& selected : {virtualSettings, VideoSettings{}, odd, VideoSettings{}}) {
+    auto resized = virtualSettings;
+    resized.display = {1920, 1080};
+    for (const auto& selected : {virtualSettings, resized, odd, VideoSettings{}}) {
         const auto size = selected.virtualDisplay ? evenVideoSize(selected.display) : capabilities.display;
         applyAndObserve(selected, [&](const auto& frame) {
             return frame.streamStart && frame.width == size.width && frame.height == size.height;
-        }, "Confirm the virtual mode and restore the physical output over loopback");
+        }, "Confirm the initial, updated or restored output over loopback");
+        if (selected == virtualSettings) {
+            auto mismatch = selected;
+            mismatch.display = {1280, 720}; // This source deliberately returns 2560x1440 for this request.
+            mismatch.virtualDisplay->privacy = false;
+            controller.call([&](Session& current) { current.requestVideoSettings(mismatch); });
+            wait([&] {
+                const auto snapshot = controller.snapshot(true);
+                return !snapshot.status.videoSettingsPending && !snapshot.status.videoSettingsMessage.empty()
+                    && snapshot.status.videoSettings == selected && host.snapshot().status.videoSettings == selected
+                    && snapshot.frame && snapshot.frame->width == selected.display.width;
+            }, "A rejected live resize retains the confirmed private display and resumes its frames");
+        }
     }
 
     controller.call([](Session& current) {

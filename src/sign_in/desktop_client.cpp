@@ -17,7 +17,9 @@ using namespace std::chrono_literals;
 using namespace kivovik::host;
 using Clock = std::chrono::steady_clock;
 
+static_assert(offsetof(DesktopData, playbackError) == offsetof(DesktopData, accepted) + 4);
 static_assert(offsetof(PipelineFrameTiming, submitLock) == 72);
+static_assert(sizeof(PointerPublication) == 104 && offsetof(PointerPublication, inputEpoch) == 96);
 static_assert(sizeof(MouseInjection) == 40 && offsetof(MouseInjection, skipped) == 36
     && offsetof(MouseInjection, backend) == 37);
 
@@ -33,6 +35,7 @@ struct DesktopClient::Impl {
     std::optional<QWinEventNotifier> output;
     std::function<void()> outputReady;
     std::optional<VideoCapabilities> offer;
+    std::optional<ScreenId> selected;
     SessionEncoders known;
     std::optional<CapturePipelineStats> stats;
     bool newImage{};
@@ -45,6 +48,7 @@ struct DesktopClient::Impl {
         offeredDesktop.reset();
         offeredTray.reset();
         offer.reset();
+        selected.reset();
         stats.reset();
         newImage = false;
     }
@@ -91,12 +95,35 @@ struct DesktopClient::Impl {
         }
         output.reset();
         capture = source;
+        selected.reset();
         stats.reset();
         newImage = false;
+        if (!capture) return;
         output.emplace(capture->event(Signal::output));
         QObject::connect(&*output, &QWinEventNotifier::activated, &*output, [this] {
             if (outputReady && capture && !capture->state().closing) outputReady();
         });
+    }
+
+    void selectScreen(ScreenId screen)
+    {
+        if (selected == screen) return;
+        selected.reset();
+        auto& desktop = offeredDesktop->state();
+        desktop.presented = false;
+        if (!desktop.user) desktop.visibleTarget = DesktopTarget::none;
+        if (auto* channel = offeredDesktop->pointers()) ++channel->inputEpoch;
+        for (const auto& source : {offeredDesktop, offeredTray}) {
+            if (!source) continue;
+            auto& data = source->state();
+            if (!data.supportsScreens) {
+                if (screen != ScreenId{}) throw std::runtime_error("当前桌面进程不支持切换屏幕。");
+                continue;
+            }
+            std::memcpy(data.modes.data(), &screen, sizeof(screen));
+            request(source, {Operation::selectScreen});
+        }
+        selected = screen;
     }
 
     std::shared_ptr<DesktopExchange> activeTray(const std::shared_ptr<DesktopExchange>& desktop) const
@@ -173,6 +200,13 @@ struct DesktopClient::Impl {
         caps.signInOnly = signIn;
         const auto& modes = system.modes;
         caps.resolutions.assign(modes.begin(), modes.begin() + reply.payloadSize);
+        if (system.supportsScreens && (!user || user->state().supportsScreens)) {
+            const auto count = request(active, {Operation::screens}).payloadSize;
+            if (count > maxPhysicalScreens) throw std::runtime_error("桌面屏幕列表无效。");
+            caps.screens.resize(count);
+            if (count) std::memcpy(caps.screens.data(), modes.data(), count * sizeof(ScreenInfo));
+        }
+        selected.reset();
         offer = caps;
         offeredDesktop = active;
         offeredTray = user;
@@ -218,7 +252,12 @@ bool DesktopClient::required()
 bool DesktopClient::managed() const { return bool(impl->link); }
 bool DesktopClient::active() const { return impl->locked; }
 std::uint32_t DesktopClient::generation() const { return impl->epoch.load(); }
-void DesktopClient::reset() { impl->close(); }
+void DesktopClient::reset()
+{
+    // Unlock can reuse a live DXGI exchange even as its desktop generation changes.
+    impl->select({});
+    impl->close();
+}
 bool DesktopClient::capturedNewImage() const { return impl->newImage; }
 std::optional<CapturePipelineStats> DesktopClient::pipelineStats() const { return impl->stats; }
 VideoCapabilities DesktopClient::capabilities(std::string& diagnostics) { return impl->capabilities(&diagnostics); }
@@ -227,6 +266,20 @@ void DesktopClient::suspend()
 {
     const auto close = qScopeGuard([&] { impl->close(); });
     if (impl->capture) impl->request(impl->capture, {Operation::suspend});
+}
+
+static bool workerSupportsLockKeys(const DesktopExchange& exchange)
+{
+    const auto& data = exchange.state();
+    const auto* channel = exchange.pointers();
+    return channel && channel->supportsLockKeys && data.user && data.target == DesktopTarget::user
+        && data.presented && !data.closing;
+}
+
+bool DesktopClient::supportsLockKeys() const
+{
+    const auto exchange = impl->current.load();
+    return exchange && workerSupportsLockKeys(*exchange);
 }
 
 std::optional<bool> DesktopClient::input(InputEvent event, MouseInjection& injection)
@@ -239,6 +292,7 @@ std::optional<bool> DesktopClient::input(InputEvent event, MouseInjection& injec
     // its new generation. Discard that input, without revoking control.
     if (!exchange || !exchange->state().presented || exchange->state().closing) return managed() || release;
     auto& data = exchange->state();
+    if (event.kind == InputKind::lockKeys && !workerSupportsLockKeys(*exchange)) return true;
     data.inputTarget = data.visibleTarget.load();
     if (!data.user && data.inputTarget == DesktopTarget::none) return true;
     data.input = event;
@@ -339,10 +393,11 @@ std::optional<EncodedVideoFrame> DesktopClient::capture(VideoSettings settings, 
         if (rate.outputOnly) return {};
         impl->capabilities();
     }
-    if (rate.outputOnly && !impl->capture) return {};
+    if (rate.outputOnly && (!impl->capture || impl->selected != settings.screen)) return {};
     if (!rate.outputOnly) {
         const bool useTray = settings.capture == CaptureBackend::wgc && impl->offeredTray && impl->offer->canUseWgc;
         impl->select(useTray ? impl->offeredTray : impl->offeredDesktop);
+        impl->selectScreen(settings.screen);
         impl->outputReady = rate.outputReady;
     }
     const bool tray = impl->capture != impl->offeredDesktop;

@@ -4,6 +4,7 @@ target_sources(kivovik_core
         connection_metrics.ixx
         files/paste_directory.ixx
         rate_guidance.ixx
+        screen_tabs.ixx
         video_preferences.ixx
         display/amd_sync.ixx
         display/codec_load.ixx

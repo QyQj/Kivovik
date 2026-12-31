@@ -131,7 +131,7 @@ public:
                 return {};
             }
         } else if (source) {
-            startingStream |= encoderParametersChanged(sourceSettings, settings);
+            startingStream |= encoderParametersChanged(sourceSettings, settings) || screenChanged(sourceSettings, settings);
             sourceSettings = settings;
             if (!rate.outputOnly) settings.bitrate = rate.bitrate;
             rate.recovery = recovery;
@@ -146,8 +146,8 @@ public:
             if (!rate.outputOnly) {
                 settings.bitrate = rate.bitrate;
                 desktop->setSettings(settings);
-                if (settings.virtualDisplay && !displayTimer.isActive()) displayTimer.start(std::chrono::milliseconds(250));
-                if (!settings.virtualDisplay && !(sessionDisplay && sessionDisplay->attached())) displayTimer.stop();
+                if (settings.hasVirtualOutputs() && !displayTimer.isActive()) displayTimer.start(std::chrono::milliseconds(250));
+                if (!settings.hasVirtualOutputs() && !(sessionDisplay && sessionDisplay->attached())) displayTimer.stop();
                 if (recovery && !desktop->requestIndependentRefresh(*recovery)) desktop->restartEncoder();
             }
             frame = desktop->capture(pickup, error, std::move(rate));
@@ -181,30 +181,33 @@ public:
         return frame;
     }
 
-    void discardVirtualOutput()
+    bool restoreScreenSettings(const VideoSettings& previous)
     {
-        if (!displayTimer.isActive()) return;
-        discardDesktop();
-        if (sessionDisplay && sessionDisplay->attached()) {
-            try {
-                restoreOutput();
-            } catch (const std::exception& error) {
-                qWarning("Could not restore session display: %s", error.what());
-                if (displayLost) displayLost();
+        if (source) return true;
+        try {
+            startingStream = true;
+            if (sessionDisplay) {
+                if (previous.hasVirtualOutputs() && !sessionDisplay->attached()) return false;
+                auto settings = previous;
+                prepareOutput(settings);
+                return previous.hasVirtualOutputs() ? sessionDisplay->matches(previous) : !sessionDisplay->attached();
             }
+            if (!desktop || desktop->displayRestoreFailed()) return false;
+            desktop->setSettings(previous);
+            if (previous.hasVirtualOutputs()) return desktop->virtualDisplayIntact();
+            displayTimer.stop();
+            return true;
+        } catch (const std::exception& error) {
+            qWarning("Could not restore the confirmed display settings: %s", error.what());
+            return false;
         }
-    }
-
-    void discardDesktop()
-    {
-        displayTimer.stop();
-        desktop.reset();
-        startingStream = true;
     }
 
     void reset()
     {
-        discardDesktop();
+        displayTimer.stop();
+        desktop.reset();
+        startingStream = true;
         desktopSource.reset();
         sessionDisplay.reset();
         loginCapabilities = false;
@@ -236,21 +239,22 @@ private:
     void prepareOutput(VideoSettings& settings)
     {
         if (!sessionDisplay) return;
-        if (sessionDisplay->attached() && !settings.virtualDisplay) {
+        if (sessionDisplay->attached() && !settings.hasVirtualOutputs()) {
             restoreOutput();
             return;
         }
-        if (!settings.virtualDisplay) return;
-        if (!sessionDisplay->attached() && !displayTimer.isActive()) {
+        if (!settings.hasVirtualOutputs()) return;
+        if (!sessionDisplay->matches(settings)) {
+            if (displayTimer.isActive() && !sessionDisplay->active())
+                throw std::runtime_error("虚拟屏已失效。");
             desktopSource.client.suspend();
+            startingStream = true;
             sessionDisplay->activate(settings);
             displayTimer.start(std::chrono::milliseconds(250));
-            startingStream = true;
         }
-        if (!sessionDisplay->matches(settings))
-            throw std::runtime_error("虚拟屏已改变，请先恢复原屏幕。");
         // The display owner already applied this mode. The capture process must
         // never request a second monitor or take ownership of the system layout.
+        settings.outputs = {};
         settings.display = {};
         settings.virtualDisplay.reset();
     }

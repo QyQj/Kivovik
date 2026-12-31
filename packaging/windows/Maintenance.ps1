@@ -1,25 +1,23 @@
 ﻿#Requires -RunAsAdministrator
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare','Stop','Resume','Remove','Keep','Driver','Hid','MigrateDisplay','Migrate','Firewall','ClientAccess')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Prepare','Stop','Resume','Remove','Keep','Display','Hid','Migrate','Firewall','ClientAccess')][string]$Action,
     [Parameter(Mandatory)][string]$InstallDir,
     [string]$Previous,
-    [string]$Source,
     [version]$PackageVersion,
     [string]$DisplayVersion,
-    [switch]$CheckDisplayDriver,
-    [switch]$UpgradeDriver,
-    [switch]$UsePrivatePath,
+    [switch]$LocalSign,
+    [switch]$ManagedOnly,
     [switch]$AllowFirewall,
     [ValidateSet('logon','stop-logon')][string]$LogonChange,
-    [switch]$KeepDriver,
-    [switch]$LocalHidSign,
+    [switch]$KeepDisplayPackage,
     [switch]$KeepHidPackage
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $homeDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
-$serviceDir = Join-Path ([Environment]::GetFolderPath('CommonProgramFiles')) 'Kivovik'
-$legacyDir = if ($Previous) { [IO.Path]::GetFullPath($Previous).TrimEnd('\') } else { "$env:ProgramFiles\Kivovik.Startup" }
+$legacyServiceDir = Join-Path ([Environment]::GetFolderPath('CommonProgramFiles')) 'Kivovik'
+$splitInstall = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Kivovik', 'ServiceDirectory', $null) -eq $legacyServiceDir
+$legacyDir = if ($Previous) { [IO.Path]::GetFullPath($Previous).TrimEnd('\') } else { $homeDir }
 $upgrade = $Action -in 'Prepare','Stop','Migrate','Resume' -and $legacyDir -ne $homeDir -and
     (Test-Path -LiteralPath "$legacyDir\Kivovik.exe")
 $bootSubkey = 'SOFTWARE\KivovikService'
@@ -38,11 +36,12 @@ function Assert-InstallPath {
         throw '请选择本地固定磁盘上的独立安装目录。'
     }
     $data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Kivovik'
-    if ($upgrade -and ($legacyDir -eq $serviceDir -or $legacyDir.StartsWith("$serviceDir\",'OrdinalIgnoreCase') -or
-        $serviceDir.StartsWith("$legacyDir\",'OrdinalIgnoreCase'))) {
+    if ($upgrade -and ($legacyDir -eq $legacyServiceDir -or $legacyDir.StartsWith("$legacyServiceDir\",'OrdinalIgnoreCase') -or
+        $legacyServiceDir.StartsWith("$legacyDir\",'OrdinalIgnoreCase'))) {
         throw '旧版程序目录与系统组件目录重叠，请先移除旧版并保留设置。'
     }
-    foreach ($other in @($data,$serviceDir) + @(if ($upgrade) { $legacyDir })) {
+    $clientData = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Kivovik'
+    foreach ($other in @($data,$clientData,$legacyServiceDir) + @(if ($upgrade) { $legacyDir })) {
         if ($homeDir -eq $other -or $homeDir.StartsWith("$other\",'OrdinalIgnoreCase') -or
             $other.StartsWith("$homeDir\",'OrdinalIgnoreCase')) { throw '安装目录不能与系统组件、数据或旧版目录重叠。' }
     }
@@ -57,8 +56,7 @@ function Assert-InstallPath {
         # A registered installation can be repaired even if the client is missing.
         return
     }
-    $unexpected = Get-ChildItem -LiteralPath $homeDir -Force |
-        Where-Object Name -NotIn 'VirtualDisplay','Kivovik.ini','logs' | Select-Object -First 1
+    $unexpected = Get-ChildItem -LiteralPath $homeDir -Force | Select-Object -First 1
     if ($unexpected) { throw '所选目录包含其他文件，请选择空目录或原 Kivovik 安装目录。' }
 }
 function Initialize-InstallDirectory([string]$Path) {
@@ -82,12 +80,12 @@ function Get-ManagedServices {
         $service = Get-CimInstance Win32_Service -Filter "Name='$name'"
         if (!$service) { continue }
         $account = if ($name -eq 'KivovikService') { 'NT SERVICE\KivovikService' } else { 'LocalSystem' }
-        $paths = @(Get-ServiceCommand $serviceDir $name)
-        # An aborted setup may restore the old listener only before the new runtime was deployed.
+        $paths = @(Get-ServiceCommand $homeDir $name)
+        # On cancellation the previous service can still own the listener until its replacement is installed.
         if ($Action -in 'Prepare','Stop','Migrate','ClientAccess' -or
-            ($Action -eq 'Resume' -and !(Test-Path -LiteralPath "$serviceDir\KivovikService.exe"))) {
-            $paths += Get-ServiceCommand $homeDir $name
-            if ($upgrade) { $paths += Get-ServiceCommand $legacyDir $name }
+            ($Action -eq 'Resume' -and !(Test-Path -LiteralPath "$homeDir\KivovikService.exe"))) {
+            if ($splitInstall) { $paths += Get-ServiceCommand $legacyServiceDir $name }
+            elseif ($upgrade) { $paths += Get-ServiceCommand $legacyDir $name }
         }
         if ($service.StartName -ne $account -or $service.PathName -notin $paths) {
             throw "服务 $name 的启动路径或帐户不属于本次安装，请先检查服务配置。"
@@ -97,22 +95,10 @@ function Get-ManagedServices {
 }
 function Update-ServiceDirectory($Services) {
     foreach ($service in $Services) {
-        $command = Get-ServiceCommand $serviceDir $service.Name
+        $command = Get-ServiceCommand $homeDir $service.Name
         if ($service.PathName -eq $command) { continue }
         $result = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{ PathName = $command }
         if ($result.ReturnValue) { throw "无法更新 $($service.Name) 的服务路径。($($result.ReturnValue))" }
-    }
-}
-function Remove-LegacyComponents([string]$Directory) {
-    # An old Inno uninstaller identifies the scripts and service files in this layout.
-    $uninstall = Join-Path $Directory 'unins000.exe'
-    if (!(Test-Path -LiteralPath $uninstall -PathType Leaf) -or
-        ([string](Get-Item -LiteralPath $uninstall).VersionInfo.ProductName).Trim() -ne 'Kivovik') { return }
-    foreach ($name in 'KivovikService.exe','KivovikWorker.exe','KivovikStream.exe',
-        'Maintenance.ps1','Firewall.ps1','VirtualDisplay.ps1','VirtualHid.ps1','VirtualHidTrust.ps1',
-        'unins000.msg','unins000.dat','unins000.exe') {
-        $path = Join-Path $Directory $name
-        if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
     }
 }
 function Install-InputRelay($Services) {
@@ -127,37 +113,12 @@ function Install-InputRelay($Services) {
     }
     $sid = [Security.Principal.SecurityIdentifier]::new([string]$owner).Value
     if (!$existing) {
-        New-Service -Name KivovikInput -DisplayName 'Kivovik 虚拟键鼠' -StartupType Manual -BinaryPathName (Get-ServiceCommand $serviceDir KivovikInput) | Out-Null
+        New-Service -Name KivovikInput -DisplayName 'Kivovik 虚拟键鼠' -StartupType Manual -BinaryPathName (Get-ServiceCommand $homeDir KivovikInput) | Out-Null
     }
     New-ItemProperty -LiteralPath $key -Name Owner -Value $sid -PropertyType String -Force | Out-Null
     # Only the selected account can start and query this one-shot process.
     & "$env:SystemRoot\System32\sc.exe" sdset KivovikInput "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;$sid)"
     if ($LASTEXITCODE) { throw '无法设置虚拟键鼠服务权限。' }
-}
-function Get-LogonFolder {
-    $scheduler = New-Object -ComObject Schedule.Service
-    $scheduler.Connect()
-    $folder = $scheduler.GetFolder('\')
-    foreach ($task in $folder.GetTasks(1)) {
-        if ($task.Name -ne 'Kivovik - Desktop') { continue }
-        $actions = $task.Definition.Actions
-        $paths = @("$homeDir\Kivovik.exe")
-        if ($upgrade -or ($Action -eq 'ClientAccess' -and $Previous)) { $paths += "$legacyDir\Kivovik.exe" }
-        if ($actions.Count -ne 1 -or $actions.Item(1).Path -notin $paths -or
-            $actions.Item(1).Arguments -ne '--after-sign-in') {
-            throw '“Kivovik - Desktop”登录任务指向其他程序，请先检查任务计划程序。'
-        }
-        if ($Action -eq 'Prepare') {
-            $principal = $task.Definition.Principal.UserId
-            if ($principal -notmatch '^S-1-') {
-                $principal = [Security.Principal.NTAccount]::new($principal).Translate([Security.Principal.SecurityIdentifier]).Value
-            }
-            if ($principal -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
-                throw '请使用原托盘自启帐户升级，以便迁移该用户的登录任务。'
-            }
-        }
-        return $folder
-    }
 }
 function ConvertTo-ClientOwner($Value) {
     if ($Value -isnot [string] -or [string]::IsNullOrWhiteSpace($Value)) {
@@ -167,9 +128,8 @@ function ConvertTo-ClientOwner($Value) {
     catch [ArgumentException] { throw '开机访问配置中的 Windows 帐户标识无效，请先修复开机设置。' }
 }
 function Assert-ClientAccess {
-    $configured = if (Test-Path -LiteralPath $bootKey) {
-        $settings = Get-ItemProperty -LiteralPath $bootKey
-        ConvertTo-ClientOwner $settings.Owner
+    if (Test-Path -LiteralPath $bootKey) {
+        [void](ConvertTo-ClientOwner (Get-ItemProperty -LiteralPath $bootKey).Owner)
     }
     if (!$LogonChange) { return }
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -177,9 +137,6 @@ function Assert-ClientAccess {
     $shell = Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" | Select-Object -First 1
     if (!$shell -or (Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid).Sid -ne $owner) {
         throw '请在当前登录帐户下使用同一帐户的管理员权限更改托盘自启。'
-    }
-    if ($configured -and $null -eq $settings.Unattended -and $configured.Value -ne $owner) {
-        throw '请使用原管理帐户迁移旧版开机设置。'
     }
 }
 function Set-LogonStart([bool]$Enable, [switch]$CheckOnly) {
@@ -201,25 +158,7 @@ function Set-LogonStart([bool]$Enable, [switch]$CheckOnly) {
     if (!(Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey | Out-Null }
     New-ItemProperty -LiteralPath $runKey -Name Kivovik -Value $trayCommand -PropertyType String -Force | Out-Null
 }
-function Disable-LegacyListener {
-    if (!(Test-Path -LiteralPath $bootKey)) { return }
-    $settings = Get-ItemProperty -LiteralPath $bootKey
-    if ($null -eq $settings.Unattended -and $null -ne $settings.Enabled) {
-        $service = Get-ManagedServices | Where-Object Name -eq 'KivovikService'
-        if ($service) { Set-Service -Name KivovikService -StartupType Disabled }
-        foreach ($group in 'peers','identity') {
-            $path = Join-Path $bootKey $group
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
-        }
-        New-ItemProperty -LiteralPath $bootKey -Name Unattended -Value 0 -PropertyType DWord -Force | Out-Null
-        if ($settings.Enabled -eq 1) { Write-Output 'LegacyListenerDisabled' }
-    }
-    foreach ($name in 'LogonEnabled','Enabled') {
-        if ($null -ne $settings.$name) { Remove-ItemProperty -LiteralPath $bootKey -Name $name }
-    }
-}
 function Update-ClientAccess {
-    $folder = Get-LogonFolder
     $rights = [Security.AccessControl.RegistryRights]::QueryValues -bor
         [Security.AccessControl.RegistryRights]::ReadPermissions -bor
         [Security.AccessControl.RegistryRights]::ChangePermissions
@@ -237,8 +176,38 @@ function Update-ClientAccess {
         } finally { $key.Dispose() }
     }
     if ($LogonChange) { Set-LogonStart ($LogonChange -eq 'logon') }
-    if ($folder) { $folder.DeleteTask('Kivovik - Desktop',0) }
-    Disable-LegacyListener
+    # The new profile is independent. Never restart a listener with the previous identity.
+    if ($splitInstall -and (Test-Path -LiteralPath $bootKey)) {
+        $settings = Get-ItemProperty -LiteralPath $bootKey
+        if ($settings.Unattended -eq 1) {
+            if (Get-Service -Name KivovikService -ErrorAction SilentlyContinue) {
+                Set-Service -Name KivovikService -StartupType Disabled
+            }
+            Set-ItemProperty -LiteralPath $bootKey -Name Unattended -Value 0
+            Write-Output 'LegacyListenerDisabled'
+        }
+        if ($settings.SetupRestoreOwner) { Remove-ItemProperty -LiteralPath $bootKey -Name SetupRestoreOwner }
+    }
+}
+function Update-HostRestore($Services) {
+    if (!(Test-Path -LiteralPath $bootKey)) { return }
+    $settings = Get-ItemProperty -LiteralPath $bootKey
+    if ($settings.Unattended -isnot [int]) { return }
+    if ($settings.Unattended -eq 0 -and $null -ne $settings.SetupRestoreOwner) {
+        Remove-ItemProperty -LiteralPath $bootKey -Name SetupRestoreOwner
+    }
+    if ($settings.Unattended -ne 1) { return }
+    $owner = (ConvertTo-ClientOwner $settings.Owner).Value
+    if ($Action -eq 'Stop') {
+        if ($Services | Where-Object { $_.Name -eq 'KivovikService' -and $_.State -eq 'Running' }) {
+            # Persist before stopping. Only this run may resume on cancellation before migration.
+            New-ItemProperty -LiteralPath $bootKey -Name SetupRestoreOwner -Value $owner -PropertyType String -Force | Out-Null
+            Write-Output 'HostRunning'
+        }
+    } elseif ($Action -eq 'Resume' -and $settings.SetupRestoreOwner -is [string] -and $settings.SetupRestoreOwner -eq $owner) {
+        Resume-HostService $Services
+        Remove-ItemProperty -LiteralPath $bootKey -Name SetupRestoreOwner
+    }
 }
 function Resume-HostService($Services) {
     $service = $Services | Where-Object Name -eq 'KivovikService'
@@ -290,9 +259,8 @@ function Write-UpgradeTargets($Services) {
         }
     }
     $listener = $Services | Where-Object { $_.Name -eq 'KivovikService' -and $_.State -eq 'Running' }
-    if ($listener -and $listener.ProcessId -and $listener.PathName -in @(
-        (Get-ServiceCommand $directory KivovikService), (Get-ServiceCommand $serviceDir KivovikService)
-    )) {
+    $listenerDir = if ($splitInstall) { $legacyServiceDir } else { $directory }
+    if ($listener -and $listener.ProcessId -and $listener.PathName -eq (Get-ServiceCommand $listenerDir KivovikService)) {
         Write-Output "UpgradeService=$($listener.ProcessId)"
     }
 }
@@ -325,42 +293,31 @@ function Remove-EmptyDirectory([string]$Path) {
     if (!(Get-ChildItem -LiteralPath $Path -Force)) { [IO.Directory]::Delete($Path) }
 }
 function Remove-ClientData {
-    $ini = "$homeDir\Kivovik.ini"
-    if (Test-Path -LiteralPath $ini -PathType Leaf) { Remove-Item -LiteralPath $ini -Force }
-    Remove-Logs "$homeDir\logs"
-    foreach ($name in 'Kivovik','EjyRDP') {
-        $folder = Join-Path ([Environment]::GetFolderPath('ApplicationData')) $name
-        if (!(Test-Path -LiteralPath $folder)) { continue }
-        Assert-Directory $folder
-        $profileFile = Join-Path $folder 'default.ini'
-        if (Test-Path -LiteralPath $profileFile -PathType Leaf) { Remove-Item -LiteralPath $profileFile -Force }
-        Remove-EmptyDirectory $folder
-    }
     $root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Kivovik'
-    foreach ($folder in $root,"$root\Kivovik","$root\Kivovik\cache") {
-        if (!(Test-Path -LiteralPath $folder)) { break }
-        Assert-Directory $folder
+    if (!(Test-Path -LiteralPath $root)) { return }
+    Assert-Directory $root
+    foreach ($ini in 'Kivovik.ini','default.ini') {
+        $file = Join-Path $root $ini
+        if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
     }
-    $ini = "$root\Kivovik\Kivovik.ini"
-    if (Test-Path -LiteralPath $ini -PathType Leaf) { Remove-Item -LiteralPath $ini -Force }
-    Remove-Logs "$root\Kivovik\logs"
-    $cache = "$root\Kivovik\cache"
+    Remove-Logs "$root\logs"
+    $cache = "$root\cache"
     if (Test-Path -LiteralPath $cache) {
+        Assert-Directory $cache
         foreach ($file in Get-ChildItem -LiteralPath $cache -Force -File) {
             if ($file.Name -match '^(video-encoders\.cache|qtpipelinecache-[\w-]+)$') {
                 Remove-Item -LiteralPath $file.FullName -Force
             }
         }
+        Remove-EmptyDirectory $cache
     }
-    foreach ($folder in $cache,"$root\Kivovik",$root) {
-        if (Test-Path -LiteralPath $folder) { Remove-EmptyDirectory $folder }
-    }
+    Remove-EmptyDirectory $root
 }
 function Remove-Logs([string]$Path) {
     if (!(Test-Path -LiteralPath $Path)) { return }
     Assert-Directory $Path
     foreach ($file in Get-ChildItem -LiteralPath $Path -File -Force) {
-        if ($file.Name -match '^(host|controller)(-udp)?\.jsonl(\.\d+)?$') {
+        if ($file.Name -match '^((service|stream)-)?(host|controller)(-udp|-mouse|-mouse-wire)?\.jsonl(\.\d+)?$') {
             Remove-Item -LiteralPath $file.FullName -Force
         }
     }
@@ -400,9 +357,8 @@ if (!(& { $cleanup })) {
         -Settings $settings -User 'SYSTEM' -RunLevel Highest -ErrorAction Stop | Out-Null
     exit 3010
 }
-function Remove-Host($Services,$Folder) {
+function Remove-Host($Services) {
     Set-LogonStart $false
-    if ($Folder) { $Folder.DeleteTask('Kivovik - Desktop',0) }
     foreach ($service in $Services) {
         & "$env:SystemRoot\System32\sc.exe" delete $service.Name
         if ($LASTEXITCODE) { throw "无法移除服务 $($service.Name)（错误代码 $LASTEXITCODE）。" }
@@ -423,7 +379,8 @@ try {
     if ($Action -eq 'Prepare') {
         Assert-InstallPath
         Initialize-InstallDirectory $homeDir
-        if (Test-Path -LiteralPath $serviceDir) { Assert-Directory $serviceDir }
+        if ($splitInstall -and (Test-Path -LiteralPath $legacyServiceDir)) { Assert-Directory $legacyServiceDir }
+        if (Test-Path -LiteralPath "$homeDir\Uninstall") { Assert-Directory "$homeDir\Uninstall" }
     }
     if ($Action -in 'Prepare','ClientAccess') {
         Assert-ClientAccess
@@ -433,44 +390,32 @@ try {
     if ($Action -ne 'Prepare' -and (Test-Path -LiteralPath $homeDir)) { Assert-Directory $homeDir }
     if ($Action -eq 'ClientAccess') {
         Update-ServiceDirectory @(Get-ManagedServices)
-        if ($Previous -and $homeDir -eq $legacyDir) { Remove-LegacyComponents $homeDir }
         Update-ClientAccess
         exit 0
     }
     if ($Action -eq 'Firewall') {
-        & "$PSScriptRoot\Firewall.ps1" -InstallDir $serviceDir -Enabled $AllowFirewall.IsPresent
+        & "$PSScriptRoot\Firewall.ps1" -InstallDir $homeDir -Enabled $AllowFirewall.IsPresent
         exit 0
     }
-    if ($Action -in 'Driver','MigrateDisplay') {
-        . "$PSScriptRoot\VirtualDisplay.ps1"
-        $existingRoot = Test-Path -LiteralPath $displayRoot
-        try {
-            if ($Action -eq 'MigrateDisplay') { Move-DisplayConfiguration }
-            else { Install-DisplayDriver $Source -Upgrade:$UpgradeDriver -SwitchPath:$UsePrivatePath }
-        } finally {
-            if (!$existingRoot -and (Test-Path -LiteralPath $displayRoot)) { Remove-EmptyDirectory $displayRoot }
-        }
-        exit 0
+    if ($Action -in 'Hid','Display','Remove','Keep') {
+        . "$PSScriptRoot\VirtualDriverTrust.ps1"
+        . "$PSScriptRoot\VirtualDriver.ps1"
     }
     $services = @(Get-ManagedServices)
-    if ($Action -eq 'Hid') {
-        . "$PSScriptRoot\VirtualHidTrust.ps1"
-        . "$PSScriptRoot\VirtualHid.ps1"
-        if ($LocalHidSign) {
-            $payload = Join-Path $serviceDir 'KivovikHid'
-            try { Install-VirtualHid -Source $payload -LocalSign }
-            finally { Remove-VirtualHidCatalog -Source $payload }
-        } else {
-            Install-VirtualHid -Source $Source
+    if ($Action -in 'Hid','Display') {
+        $payload = Join-Path $PSScriptRoot "Kivovik$Action"
+        try {
+            Install-VirtualDriver -Kind $Action -Source $payload -LocalSign:$LocalSign -ManagedOnly:$ManagedOnly
+        } finally {
+            if ($LocalSign) { Remove-VirtualDriverCatalog -Kind $Action -Source $payload }
         }
-        Install-InputRelay $services
+        if ($Action -eq 'Hid') { Install-InputRelay $services }
         exit 0
     }
     if ($Action -eq 'Resume') {
-        Resume-HostService $services
+        Update-HostRestore $services
         exit 0
     }
-    $folder = Get-LogonFolder
     if ($upgrade -and $Action -in 'Prepare','Migrate') {
         . "$PSScriptRoot\Upgrade.ps1"
         if ($Action -eq 'Prepare') {
@@ -483,43 +428,22 @@ try {
     }
     if ($Action -eq 'Migrate') { throw '旧版程序目录在安装过程中已更改。' }
     if ($Action -eq 'Prepare') {
-        if ($CheckDisplayDriver) {
-            . "$PSScriptRoot\VirtualDisplay.ps1"
-            try { Write-DisplayStatus }
-            catch { Write-Output "DisplayUnavailable=$($_.Exception.Message)" }
-        }
-        # Check any previous extraction before Setup writes into it or stops a live host.
-        if ($LocalHidSign -and (Test-Path -LiteralPath "$serviceDir\KivovikHid")) {
-            . "$PSScriptRoot\VirtualHidTrust.ps1"
-            Assert-VirtualHidProtection "$serviceDir\KivovikHid" -Directory
-            foreach ($item in Get-ChildItem -LiteralPath "$serviceDir\KivovikHid" -Force) {
-                Assert-VirtualHidProtection $item.FullName
-            }
-        }
         Write-UpgradeTargets $services
         exit 0
     }
-    if ($Action -eq 'Stop' -and ($services | Where-Object {
-        $_.Name -eq 'KivovikService' -and $_.State -eq 'Running'
-    })) { Write-Output 'HostRunning' }
+    if ($Action -eq 'Stop') { Update-HostRestore $services }
     Stop-HostProcesses $services
     if ($Action -in 'Remove','Keep') {
-        . "$PSScriptRoot\VirtualDisplay.ps1"
-        & "$PSScriptRoot\Firewall.ps1" -InstallDir $serviceDir -Enabled $false
-        . "$PSScriptRoot\VirtualHidTrust.ps1"
-        . "$PSScriptRoot\VirtualHid.ps1"
-        Remove-VirtualHid -KeepPackage:$KeepHidPackage
-        Remove-DisplayDriver -KeepPackage:$KeepDriver
-        Remove-Host $services $folder
+        & "$PSScriptRoot\Firewall.ps1" -InstallDir $homeDir -Enabled $false
+        Remove-VirtualDriver -Kind Hid -KeepPackage:$KeepHidPackage
+        Remove-VirtualDriver -Kind Display -KeepPackage:$KeepDisplayPackage
+        Remove-Host $services
         if ($Action -eq 'Remove') { Remove-ClientData }
-        $local = "$env:SystemRoot\ServiceProfiles\KivovikService\AppData\Local"
-        foreach ($name in 'KivovikService','KivovikStream') {
-            $data = Join-Path $local $name
-            if (Test-Path -LiteralPath $data) {
-                Assert-Directory $data
-                Remove-Logs "$data\logs"
-                Remove-EmptyDirectory $data
-            }
+        $data = "$env:SystemRoot\ServiceProfiles\KivovikService\AppData\Local\Kivovik"
+        if (Test-Path -LiteralPath $data) {
+            Assert-Directory $data
+            Remove-Logs "$data\logs"
+            Remove-EmptyDirectory $data
         }
         Remove-ServiceProfile
     }

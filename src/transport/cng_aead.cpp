@@ -87,12 +87,12 @@ SessionKeys deriveSessionKeys(std::span<const std::byte> masterKey)
 
     SessionKeys keys;
     // 这些标签是 EjyStream 密钥派生的输入，两端必须逐字节一致。
-    expand("ejyrdp-v2-video-h2c", keys.videoH2C);
-    expand("ejyrdp-v2-video-c2h", keys.videoC2H);
-    expand("ejyrdp-v2-input-c2h", keys.inputC2H);
-    expand("ejyrdp-v2-input-h2c", keys.inputH2C);
-    expand("ejyrdp-v2-audio-h2c", keys.audioH2C);
-    expand("ejyrdp-v2-audio-c2h", keys.audioC2H);
+    expand("kivovik-v2-video-h2c", keys.videoH2C);
+    expand("kivovik-v2-video-c2h", keys.videoC2H);
+    expand("kivovik-v2-input-c2h", keys.inputC2H);
+    expand("kivovik-v2-input-h2c", keys.inputH2C);
+    expand("kivovik-v2-audio-h2c", keys.audioH2C);
+    expand("kivovik-v2-audio-c2h", keys.audioC2H);
     return keys;
 }
 

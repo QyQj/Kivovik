@@ -1,0 +1,9 @@
+#ifdef KIVOVIK_DISPLAY
+1 RCDATA "package\\KivovikDisplay.inf"
+2 RCDATA "package\\KivovikDisplay.dll"
+3 RCDATA "package\\kivovikdisplay.cat"
+#else
+1 RCDATA "package\\KivovikHid.inf"
+2 RCDATA "package\\KivovikHid.dll"
+3 RCDATA "package\\kivovikhid.cat"
+#endif

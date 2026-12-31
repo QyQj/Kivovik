@@ -41,18 +41,25 @@ void playInput(std::stop_token stop, DesktopExchange& exchange)
     auto& data = exchange.state();
     InputDesktop desktop(data);
     Playback playback;
-    if (auto* channel = exchange.pointers()) channel->reportsInput = true;
+    auto* channel = exchange.pointers();
+    if (channel) {
+        channel->reportsInput = true;
+        channel->supportsLockKeys = desktop.onUserDesktop();
+    }
     auto previous = DesktopTarget::none;
     std::uint32_t inputEpoch = 0;
     while (!stop.stop_requested() && !data.closing) {
         const bool input = exchange.wait(Signal::input, 40);
-        const bool inactive = exchange.pointers() && !data.survey;
+        const bool inactive = channel && !data.survey;
         if (previous == DesktopTarget::user && (inactive || !data.presented || !desktop.stillActive()
             || !playback.activeDesktop())) {
             playback.releaseAll();
             previous = DesktopTarget::none;
         }
-        if (!input) continue;
+        if (!input) {
+            if (channel) channel->supportsLockKeys = desktop.onUserDesktop();
+            continue;
+        }
         const auto id = data.inputId.load();
         if (data.closing || id == data.appliedId) continue;
         auto event = data.input;
@@ -60,12 +67,13 @@ void playInput(std::stop_token stop, DesktopExchange& exchange)
         if (event.kind == InputKind::cursorDelta) turn = GameTurnMode::controllerCurve;
         if (event.kind == InputKind::rawTurn) turn = GameTurnMode::raw;
         if (turn) event.kind = InputKind::relativeMove;
-        const auto target = desktop.inputTarget();
-        const bool switching = !data.presented || (data.user
+        const bool locks = event.kind == InputKind::lockKeys;
+        const auto target = desktop.inputTarget(locks);
+        const bool switching = !data.presented || (locks && (!channel || !data.user)) || (data.user
             ? inactive || target != DesktopTarget::user || data.target != DesktopTarget::user
             : !signInInputReady(target, data.inputTarget, data.target, data.visibleTarget));
         // Ignore stale packets without revoking the controller's input grant.
-        const auto nextEpoch = exchange.pointers() ? exchange.pointers()->inputEpoch.load() : 0;
+        const auto nextEpoch = channel ? channel->inputEpoch.load() : 0;
         if (!switching && (target != previous || nextEpoch != inputEpoch)) {
             playback.releaseAll();
             playback.bindDesktop(data.user && data.survey ? desktopGeometry() : std::nullopt);
@@ -73,8 +81,9 @@ void playInput(std::stop_token stop, DesktopExchange& exchange)
             inputEpoch = nextEpoch;
         }
         SetLastError(ERROR_SUCCESS);
-        const bool applied = !switching && playback.apply(event, data.user ? turn : std::nullopt);
-        data.accepted = switching || applied;
+        const bool skip = switching || (locks && !playback.supportsLockKeys());
+        const bool applied = !skip && playback.apply(event, data.user ? turn : std::nullopt);
+        data.accepted = skip || applied;
         if (!data.accepted) {
             const auto error = GetLastError();
             if (!desktop.stillActive() || data.closing || !data.presented) data.accepted = true;

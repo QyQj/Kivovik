@@ -1,7 +1,6 @@
 module;
-#include <QDir>
+#include <QFileInfo>
 #include <QSettings>
-#include <QTemporaryDir>
 
 module kivovik.tests;
 
@@ -9,10 +8,68 @@ import std;
 import kivovik.settings;
 import kivovik.session;
 import kivovik.video_preferences;
+import kivovik.screen_tabs;
 
 namespace kivovik::tests {
 
 namespace {
+void checkScreenTabs(QSettings& ini)
+{
+    SessionStatus view;
+    auto& caps = view.videoCapabilities.emplace();
+    caps.canUseDxgi = caps.canUseVirtualDisplay = true;
+    const ScreenId primary{1, 0, 0}, second{1, 0, 1};
+    caps.screens = {{primary, {1920, 1080}, 60'000, true}, {second, {1920, 1080}, 144'000, false}};
+    auto& settings = view.videoSettings;
+    auto rows = ScreenTabs(view).rows();
+    require(rows.size() == 2 && rows[0].toMap()["current"].toBool(), "Default to the physical primary");
+    settings.display = {1280, 720};
+    const auto selected = ScreenTabs(view).select(2, -1);
+    writeVideoPreferences(ini, settings, selected, VideoPreferenceChange::settings);
+    require(!ini.contains("video/resolution") && selected.screen == second && selected.display == DisplayResolution{},
+        "Switch monitors without changing the saved resolution");
+    settings = selected;
+    settings = ScreenTabs(view).replace();
+    require(settings.virtualDisplay && settings.outputs[0].replaces == second && settings.virtualDisplay->refreshMilliHz == 144'000
+            && supportedVideoSettings(caps, settings), "Replace only the selected monitor");
+    rows = ScreenTabs(view).rows();
+    require(rows.size() == 2 && rows[1].toMap()["current"].toBool() && rows[1].toMap()["slot"].toInt() == 0,
+            "Keep the replacement in its physical tab");
+    view.signInDesktop = true;
+    require(!ScreenTabs(view).canConfigureVirtual() && ScreenTabs(view).select(1, -1) == settings
+            && ScreenTabs(view).configure({2560, 1440}, {120'000}, true) == settings,
+            "Do not route sign-in changes to a secondary output");
+    view.signInDesktop = false;
+    settings = ScreenTabs(view).configure({2560, 1440}, {120'000}, true);
+    require(settings.screen.slot() == 1 && settings.outputs[0].replaces == second
+            && ScreenTabs(view).rows().size() == 3, "Add an independent virtual screen");
+    settings = ScreenTabs(view).select(2, 0);
+    settings = ScreenTabs(view).configure({3840, 2160}, {144'000, 10, true}, false);
+    require(settings.outputs[0].replaces == second && settings.outputs[0].mode.hdr
+            && settings.outputs[1].size == DisplayResolution{2560, 1440}, "Edit just the selected output");
+    settings = ScreenTabs(view).remove();
+    require(settings.screen == second && !settings.virtualDisplay && settings.outputs[1].enabled()
+            && !ScreenTabs(view).canChangeResolution(), "Restore one physical monitor while keeping another output");
+    settings = ScreenTabs(view).select(1, -1);
+    settings = ScreenTabs(view).replace();
+    settings = ScreenTabs(view).select(0, 1);
+    settings = ScreenTabs(view).remove();
+    require(settings.screen.slot() == 0 && settings.outputs[0].replaces == primary
+            && supportedVideoSettings(caps, settings), "Return to the replacement when the physical primary is disabled");
+    view.signInDesktop = true;
+    require(ScreenTabs(view).canConfigureVirtual(), "Allow the single virtual primary to be edited on sign-in");
+    view.signInDesktop = false;
+    settings = ScreenTabs(view).configure({1921, 1080}, {60'000}, false);
+    settings = ScreenTabs(view).configure({2560, 1440}, {60'000}, true);
+    caps.hardwareCodecs = codecBit(settings.codec);
+    settings.preference = EncoderPreference::hardware;
+    require(videoOptionsFor(view)["removeNeedsSoftware"].toBool() && !supportedVideoSettings(caps, ScreenTabs(view).remove()),
+            "Warn before removing the extension when the primary needs software encoding");
+    settings.preference = EncoderPreference::software;
+    require(!ScreenTabs(view).removeNeedsSoftware() && supportedVideoSettings(caps, ScreenTabs(view).remove()),
+            "Allow returning to the odd-sized primary with software encoding");
+}
+
 void checkVideoPreferences(QSettings& ini)
 {
     constexpr auto h264 = codecBit(VideoCodec::h264);
@@ -134,77 +191,47 @@ void checkVideoPreferences(QSettings& ini)
 
 void checkSettings()
 {
-    const QTemporaryDir portable(QDir::current().filePath("kivovik-preferences-XXXXXX"));
-    require(portable.isValid(), "Create an isolated portable directory");
-    QSettings previous(portable.filePath("EjyRDP.ini"), QSettings::IniFormat);
-    previous.setValue("input/gameMouseSpeedPercent", 125);
-    previous.sync();
     {
-        auto preferences = openClientPreferences(portable.path());
-        require(preferences.fileName() == portable.filePath("Kivovik.ini")
-                && preferences.value("input/gameMouseSpeedPercent").toInt() == 125, "Import portable preferences");
+        auto preferences = openClientPreferences();
+        const auto profile = openDeviceProfile("default").fileName();
+        require(profile.endsWith("/Kivovik/default.ini")
+                && preferences.fileName() == QFileInfo(profile).path() + "/Kivovik.ini",
+                "Keep preferences and device identity in one user directory");
         require(readGameTurnMode(preferences) == GameTurnMode::raw, "Default to raw relative turns");
         for (int value = 0; value <= 3; ++value) {
             preferences.setValue("input/gameTurnMode", value);
-            const auto expected = value == 0 || value == 2 ? GameTurnMode::controllerCurve : GameTurnMode::raw;
+            const auto expected = value == 2 ? GameTurnMode::controllerCurve : GameTurnMode::raw;
             require(readGameTurnMode(preferences) == expected
-                    && preferences.value("input/gameTurnMode").toInt() == std::to_underlying(expected),
-                    "Migrate retired turns and preserve both explicit choices");
-        }
-        for (const bool cursor : {false, true}) {
-            preferences.remove("input/gameTurnMode");
-            preferences.setValue("input/cursorTurn", cursor);
-            require(readGameTurnMode(preferences) == (cursor ? GameTurnMode::controllerCurve : GameTurnMode::raw),
-                    "Import the original cursor preference");
+                    && preferences.value("input/gameTurnMode").toInt() == value,
+                    "Ignore retired modes without rewriting preferences");
         }
         preferences.setValue("input/gameMouseSpeedPercent", 80);
+        checkScreenTabs(preferences);
         checkVideoPreferences(preferences);
     }
-    require(openClientPreferences(portable.path()).value("input/gameMouseSpeedPercent").toInt() == 80
-            && previous.value("input/gameMouseSpeedPercent").toInt() == 125, "Respect new settings and preserve the old file");
+    require(openClientPreferences().value("input/gameMouseSpeedPercent").toInt() == 80,
+            "Reopen preferences from the same user directory");
 
-    const auto userDirectory = portable.filePath("profile");
-    {
-        auto settings = openClientPreferences(portable.path(), userDirectory);
-        require(settings.fileName() == userDirectory + "/Kivovik.ini"
-                && settings.value("input/gameMouseSpeedPercent").toInt() == 80,
-                "Import installed preferences into a writable per-user directory");
-        settings.setValue("input/gameMouseSpeedPercent", 95);
-        settings.sync();
-    }
-    require(openClientPreferences(portable.path(), userDirectory).value("input/gameMouseSpeedPercent").toInt() == 95
-            && openClientPreferences(portable.path()).value("input/gameMouseSpeedPercent").toInt() == 80,
-            "Keep user preferences across upgrades without writing to Program Files");
-
-    QSettings legacy(QSettings::IniFormat, QSettings::UserScope, "EjyRDP", "upgrade");
-    const auto peer = Session(L"upgrade-peer").deviceId();
+    auto profile = openDeviceProfile("settings-host");
+    const auto peer = Session(L"settings-peer").deviceId();
     const auto group = "peers/" + QString::fromStdString(peer) + "/";
-    legacy.setValue(group + "name", "Desktop");
-    legacy.setValue(group + "allowDesktopControl", true);
-    legacy.sync();
+    profile.setValue(group + "name", "Desktop");
+    profile.setValue(group + "allowDesktopControl", true);
+    profile.sync();
     std::string id;
     {
-        Session upgraded(L"upgrade");
-        id = upgraded.deviceId();
-        const auto peers = upgraded.trustedDevices();
+        Session host(L"settings-host");
+        id = host.deviceId();
+        const auto peers = host.trustedDevices();
         require(peers.size() == 1 && peers.front().id == peer && peers.front().allowsControl,
-                "Retain a paired desktop on upgrade");
-        upgraded.revoke(peer);
+                "Read a paired desktop from the active profile");
+        host.revoke(peer);
     }
-    Session reopened(L"upgrade");
-    require(reopened.deviceId() == id, "Retain the local identity after upgrading a shared profile");
+    Session reopened(L"settings-host");
+    require(reopened.deviceId() == id, "Retain the local identity when reopening the profile");
     const auto devices = reopened.trustedDevices();
     require(devices.size() == 1 && devices.front().id == peer && !devices.front().allowsControl
-            && !legacy.value(group + "allowDesktopControl", true).toBool(),
+            && !profile.value(group + "allowDesktopControl", true).toBool(),
             "Revoke access in both the original and reopened profile");
-
-    QSettings current(QSettings::IniFormat, QSettings::UserScope, "Kivovik", "fresh");
-    require(openDeviceProfile("fresh").fileName() == current.fileName(), "Create new profiles under Kivovik");
-    current.setValue("peers/other/name", "Other");
-    current.sync();
-    QSettings old(QSettings::IniFormat, QSettings::UserScope, "EjyRDP", "fresh");
-    old.setValue("peers/peer/name", "Desktop");
-    old.sync();
-    require(openDeviceProfile("fresh").fileName() == current.fileName(), "Prefer an existing Kivovik profile");
 }
 }

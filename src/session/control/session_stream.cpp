@@ -264,8 +264,9 @@ void session_detail::Context::updateStream()
         if (!transport) return;
     }
     state.audioActive = view.audioActive;
-    if (view.videoSettings.virtualDisplay && !sessionDisplay->active()
-        && !(requestedVideo && !requestedVideo->virtualDisplay))
+    // A pending mode change keeps the session alive while the capture thread waits for verification.
+    if (view.videoSettings.hasVirtualOutputs() && !sessionDisplay->active(true)
+        && !(requestedVideo && !requestedVideo->hasVirtualOutputs()))
         endByUser(L"虚拟屏布局已失效，已停止共享。");
 }
 }

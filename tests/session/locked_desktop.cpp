@@ -22,9 +22,24 @@ void checkDisplayHandoff()
     require(!plan.canCapture(true), "Do not capture during layout changes");
     plan.complete(apply, active);
     require(plan.canCapture(true) && !plan.canCapture(false), "A new desktop must validate the active output itself");
+    plan.step = suspend;
+    plan.complete(active, active);
+    require(plan.step == suspend && !plan.canCapture(true), "An old check cannot resume capture during a mode change");
+    plan.complete(suspend, suspended);
+    require(!plan.canCapture(true), "Keep capture suspended while the broker updates the same device");
+    plan.step = reconfigure;
+    require(!plan.canCapture(true), "Block capture while a new virtual layout is being applied");
+    plan.complete(reconfigure, suspended);
+    require(!plan.canCapture(true), "Releasing detached screens must finish before capturing a changed layout");
+    plan.step = resume;
+    require(!plan.canCapture(true), "Check the remaining screens after device removal");
+    plan.complete(resume, active);
+    require(plan.canCapture(true) && !plan.canCapture(false), "Only a verified desktop may resume capture");
     plan.step = restore;
     plan.complete(apply, active);
-    require(plan.recovering() && !plan.canCapture(true), "Late activation cannot undo a pending restore");
+    plan.complete(reconfigure, suspended);
+    plan.complete(resume, active);
+    require(plan.recovering() && !plan.canCapture(true), "A late mode change cannot undo a pending restore");
     plan.complete(restore, reverted);
     require(!plan.canCapture(true), "Wait for device removal before accepting physical frames");
     plan.step = verify;
@@ -81,7 +96,7 @@ void checkLockedDesktop()
         && !host::signInInputReady(user, user, user, user)
         && !host::signInInputReady(none, none, none, none), "Reject stale and unverified sign-in input");
     bool locked = true;
-    Session host(L"locked-host", {}, AuthorizationPolicy::explicitApproval);
+    Session host(L"locked-host", [](InputEvent) { return true; }, AuthorizationPolicy::explicitApproval);
     Session controller(L"locked-controller");
     const auto port = freePort();
     host.setSignInInput({}, [&] { return locked; });
@@ -95,9 +110,12 @@ void checkLockedDesktop()
     locked = false;
     connectAndAuthorize(controller, host, port, true);
     waitFor(controller, host, [&] { return host.needsDesktopFrame(); }, "Start the authorized desktop");
-    host.publishVideoCapabilities({.display = {1920, 1080}, .canUseVirtualDisplay = true});
+    constexpr ScreenId secondary{42, 0, 1};
+    host.publishVideoCapabilities({.display = {1920, 1080}, .canUseVirtualDisplay = true,
+        .screens = {{{42, 0, 0}, {1920, 1080}, 60000, true}, {secondary, {1920, 1080}, 60000, false}}});
     waitFor(controller, host, [&] { return controller.status().videoCapabilities.has_value(); }, "Receive display modes");
     capture(controller, host);
+    require(controller.status().syncLockKeys && host.status().syncLockKeys, "Sync locks on the user desktop");
     controller.requestVideoEncryption(false);
     waitFor(controller, host, [&] { return !controller.status().videoEncrypted && !host.status().videoEncrypted; },
             "The unlocked desktop may select plain video");
@@ -133,6 +151,12 @@ void checkLockedDesktop()
     require(!controller.startFiles({}) && !controller.sendClipboard(controller.status().clipboardSession,
             {ClipboardFormat::text, "locked"}) && !host.sendClipboard(host.status().clipboardSession,
             {ClipboardFormat::text, "locked"}), "Suspend file and clipboard traffic on both endpoints");
+    controller.requestVideoSettings({.capture = CaptureBackend::wgc, .screen = secondary});
+    require(controller.status().videoSettingsPending, "Submit a stale secondary tab selection during lock");
+    waitFor(controller, host, [&] { return !controller.status().videoSettingsPending; },
+            "Reject secondary capture on a locked desktop");
+    require(!host.requestedVideoSettings() && controller.status().videoSettings.screen == ScreenId{}
+            && !controller.status().videoSettingsMessage.empty(), "Only the verified primary may show the lock screen");
     controller.requestVideoSettings({.display = {2026, 1140}, .capture = CaptureBackend::wgc, .virtualDisplay = VirtualDisplayMode{}});
     waitFor(controller, host, [&] {
         return host.requestedVideoSettings() && host.requestedVideoSettings()->virtualDisplay;
@@ -143,6 +167,24 @@ void checkLockedDesktop()
     require(!controller.status().videoSettings.virtualDisplay
             && controller.status().videoSettingsMessage.find(L"No local console") != std::wstring::npos,
             "Do not claim a virtual output after Windows rejected the layout");
+    auto replacement = controller.status().videoSettings;
+    replacement.outputs[0] = {{2560, 1440}, {120000}, {42, 0, 0}};
+    replacement.selectScreen(ScreenId::virtualScreen(0));
+    controller.requestVideoSettings(replacement);
+    waitFor(controller, host, [&] { return host.requestedVideoSettings() == replacement; },
+            "Allow the virtual replacement of the verified primary");
+    host.resolveVideoSettings(true);
+    waitFor(controller, host, [&] { return controller.status().videoSettings == replacement; },
+            "Confirm the primary replacement before refreshing the login desktop");
+    host.publishVideoCapabilities({.display = replacement.display, .resolutions = {replacement.display},
+        .canUseVirtualDisplay = true, .signInOnly = true,
+        .screens = {{secondary, {1920, 1080}, 60000, false}}});
+    waitFor(controller, host, [&] { return controller.status().videoCapabilities->signInOnly; },
+            "Refresh capabilities with the physical primary disabled");
+    const auto& retained = *controller.status().videoCapabilities;
+    require(retained.screens.size() == 2 && retained.screens.front().id == replacement.outputs[0].replaces
+            && retained.display == DisplayResolution{1920, 1080} && retained.resolutions.empty(),
+            "Restoring the physical primary must use its identity and modes, not those of its replacement");
     controller.disconnect();
     waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "End the locked session");
 
@@ -150,6 +192,9 @@ void checkLockedDesktop()
     controller.connect({"127.0.0.1", port}, host.deviceId(), {.codec = VideoCodec::hevc, .frameRate = 45});
     waitFor(controller, host, [&] { return host.needsDesktopFrame() && controller.status().signInDesktop; },
             "A previously authorized device can reconnect while locked");
+    capture(controller, host);
+    require(!controller.status().syncLockKeys && !host.status().syncLockKeys,
+            "Use key edges on the login desktop even if the backend supports lock targets");
     const auto trace = controller.status().traceId;
     host.publishVideoCapabilities({.display = {1920, 1080}, .softwareCodecs = allVideoCodecs,
                                    .canRenderLocalCursor = false, .canSelectVideoEncryption = false,
@@ -163,14 +208,29 @@ void checkLockedDesktop()
     host.resolveVideoSettings(true);
     waitFor(controller, host, [&] { return controller.status().videoSettings.frameRate == 45; },
             "Confirm video settings while locked");
-    const VideoSettings privateScreen{.bitrate = 8'000'000, .display = {2026, 1140}, .codec = VideoCodec::av1,
+    const VideoSettings initialScreen{.bitrate = 8'000'000, .display = {2026, 1140}, .codec = VideoCodec::av1,
                                       .frameRate = 72, .virtualDisplay = VirtualDisplayMode{73'500, 10, true, true}};
-    controller.requestVideoSettings(privateScreen);
+    controller.requestVideoSettings(initialScreen);
     waitFor(controller, host, [&] { return host.requestedVideoSettings().has_value(); },
             "Change the frame rate without leaving the login screen");
     host.resolveVideoSettings(true);
-    waitFor(controller, host, [&] { return controller.status().videoSettings == privateScreen; },
+    waitFor(controller, host, [&] { return controller.status().videoSettings == initialScreen; },
             "Confirm the negotiated codec and privacy output on the login desktop");
+    auto privateScreen = initialScreen;
+    privateScreen.display = {2560, 1440};
+    privateScreen.virtualDisplay = VirtualDisplayMode{59'940, 8, false, true};
+    for (const bool accepted : {false, true}) {
+        controller.requestVideoSettings(privateScreen);
+        waitFor(controller, host, [&] { return host.requestedVideoSettings() == privateScreen; },
+                "Submit a replacement mode without restoring physical screens");
+        require(controller.status().videoSettings == initialScreen && host.status().videoSettings == initialScreen,
+                "Keep sharing the confirmed private mode until the replacement is verified");
+        host.resolveVideoSettings(accepted);
+        waitFor(controller, host, [&] { return !controller.status().videoSettingsPending; }, "Resolve the live mode change");
+        const auto& expected = accepted ? privateScreen : initialScreen;
+        require(controller.status().videoSettings == expected && host.status().videoSettings == expected,
+                "Only an accepted change replaces the original private mode");
+    }
     host.reportSignInError("Waiting");
     waitFor(controller, host, [&] { return !controller.status().signInError.empty(); }, "Track a new login attempt");
     locked = false;
@@ -186,6 +246,12 @@ void checkLockedDesktop()
     require(controller.status().traceId == trace && !host.requestedVideoSettings()
         && !controller.status().videoSettingsPending && controller.status().videoSettings == privateScreen
         && host.status().videoSettings == privateScreen, "Retain the existing privacy output and codec across sign-in");
+    auto interrupted = privateScreen;
+    interrupted.localCursor = true;
+    interrupted.virtualDisplay->privacy = false;
+    controller.requestVideoSettings(interrupted);
+    waitFor(controller, host, [&] { return host.requestedVideoSettings() == interrupted; },
+            "Start a private display change before the capture desktop switches");
     locked = true;
     waitFor(controller, host, [&] { return controller.status().signInDesktop; }, "Lock the same session a second time");
     host.publishVideoCapabilities({.display = privateScreen.display, .softwareCodecs = allVideoCodecs,
@@ -194,8 +260,9 @@ void checkLockedDesktop()
     waitFor(controller, host, [&] { return controller.status().videoCapabilities->signInOnly; },
             "Refresh the available modes on every lock");
     require(!controller.status().videoCapabilities->canSelectVideoEncryption
-            && controller.status().videoSettings == privateScreen && !host.requestedVideoSettings(),
-            "Preserve AV1 and privacy while the login desktop forces encryption");
+            && controller.status().videoSettings == privateScreen && !host.requestedVideoSettings()
+            && host.status().videoSettings == privateScreen && !controller.status().videoSettingsPending,
+            "Reject the unsupported cursor change and retain the confirmed private mode on both endpoints");
     locked = false;
     waitFor(controller, host, [&] { return !controller.status().signInDesktop; }, "Unlock the same session a second time");
     host.publishVideoCapabilities({.display = privateScreen.display, .resolutions = {{2048, 1120}},

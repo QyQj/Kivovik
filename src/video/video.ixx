@@ -2,6 +2,7 @@ export module kivovik.video;
 
 import std;
 export import kivovik.congestion;
+export import kivovik.desktop_geometry;
 export import :encoder_backend;
 export import :decoder_backend;
 
@@ -54,12 +55,37 @@ struct VirtualDisplayMode {
     bool operator==(const VirtualDisplayMode&) const = default;
 };
 
+inline constexpr std::size_t maxPhysicalScreens = 16;
+
+struct ScreenInfo {
+    ScreenId id;
+    DisplayResolution size;
+    int refreshMilliHz{};
+    bool primary{};
+
+    bool operator==(const ScreenInfo&) const = default;
+};
+
+struct VirtualScreen {
+    DisplayResolution size;
+    VirtualDisplayMode mode;
+    ScreenId replaces;
+    bool primary{};
+
+    constexpr bool enabled() const { return size != DisplayResolution{}; }
+    bool operator==(const VirtualScreen&) const = default;
+};
+
+using VirtualLayout = std::array<VirtualScreen, 8>;
+
 namespace display {
+using Instances = std::array<std::array<wchar_t, 200>, 8>;
+std::vector<ScreenInfo> physicalScreens();
+void selectScreen(ScreenId id);
 void saveLayout(std::span<std::byte> snapshot);
-void activateOutput(std::span<const std::byte> snapshot, const std::wstring& instance,
-                    DisplayResolution size, VirtualDisplayMode mode);
-bool outputActive(std::span<const std::byte> snapshot, const std::wstring& instance,
-                  DisplayResolution size, VirtualDisplayMode mode);
+void activateOutput(std::span<const std::byte> snapshot, const Instances& instances,
+                    const VirtualLayout& layout, bool updating);
+bool outputActive(std::span<const std::byte> snapshot, const Instances& instances, const VirtualLayout& layout);
 void restoreLayout(std::span<const std::byte> snapshot);
 bool verifyLayout(std::span<const std::byte> snapshot);
 }
@@ -83,6 +109,7 @@ struct VideoCapabilities {
     bool signInOnly = false;
     bool canUseWgc = true;
     bool canSelectEncodeSkipping = false;
+    std::vector<ScreenInfo> screens;
 
     constexpr CaptureBackend selectCapture(CaptureBackend requested) const
     {
@@ -121,6 +148,35 @@ struct VideoSettings {
 
     std::optional<VirtualDisplayMode> virtualDisplay;
     bool allowEncodeSkipping = true;
+    ScreenId screen;
+    VirtualLayout outputs{};
+
+    constexpr bool hasVirtualOutputs() const
+    {
+        return virtualDisplay || std::ranges::any_of(outputs, &VirtualScreen::enabled);
+    }
+
+    constexpr ScreenId selectedScreen() const
+    {
+        return virtualDisplay && screen == ScreenId{} ? ScreenId::virtualScreen(0) : screen;
+    }
+
+    constexpr VirtualLayout layout() const
+    {
+        // Single-output peers only describe their selected virtual primary.
+        if (virtualDisplay && screen == ScreenId{})
+            return {VirtualScreen{display, *virtualDisplay, {}, true}};
+        return outputs;
+    }
+
+    constexpr void selectScreen(ScreenId id)
+    {
+        screen = id;
+        const auto slot = id.slot();
+        display = slot < 0 ? DisplayResolution{} : outputs[slot].size;
+        if (slot < 0) virtualDisplay.reset();
+        else virtualDisplay = outputs[slot].mode;
+    }
 
     constexpr void selectChromaPath(const VideoCapabilities& caps)
     {
@@ -129,13 +185,18 @@ struct VideoSettings {
     bool operator==(const VideoSettings&) const = default;
 };
 
-constexpr bool encoderFormatChanged(VideoSettings current, VideoSettings next)
+constexpr bool screenChanged(const VideoSettings& current, const VideoSettings& next)
+{
+    return current.selectedScreen() != next.selectedScreen() || current.layout() != next.layout();
+}
+
+constexpr bool encoderFormatChanged(const VideoSettings& current, const VideoSettings& next)
 {
     return current.frameRate != next.frameRate || current.codec != next.codec || current.chroma444 != next.chroma444
         || current.native444 != next.native444;
 }
 
-constexpr bool encoderParametersChanged(VideoSettings current, VideoSettings next)
+constexpr bool encoderParametersChanged(const VideoSettings& current, const VideoSettings& next)
 {
     return current.bitrate != next.bitrate || encoderFormatChanged(current, next);
 }
@@ -163,7 +224,28 @@ constexpr bool validVirtualDisplay(DisplayResolution size, VirtualDisplayMode mo
         && (mode.bitsPerChannel == 10 || (mode.bitsPerChannel == 8 && !mode.hdr));
 }
 
-constexpr bool validVideoSettings(VideoSettings settings, unsigned minimumBitrate = minVideoBitrate)
+constexpr bool validVirtualLayout(const VirtualLayout& layout)
+{
+    bool primary = false;
+    bool privacy = false;
+    int count = 0;
+    for (const auto& output : layout) {
+        if (!output.enabled()) {
+            if (output != VirtualScreen{}) return false;
+            continue;
+        }
+        if (!validVirtualDisplay(output.size, output.mode)) return false;
+        if (output.replaces != ScreenId{} && (!output.replaces.physical() || output.primary
+            || std::ranges::count(layout, output.replaces, &VirtualScreen::replaces) != 1)) return false;
+        if (output.primary && primary) return false;
+        primary |= output.primary;
+        privacy |= output.mode.privacy;
+        ++count;
+    }
+    return !privacy || count == 1;
+}
+
+constexpr bool validVideoSettings(const VideoSettings& settings, unsigned minimumBitrate = minVideoBitrate)
 {
     return settings.frameRate >= minDesktopFrameRate && settings.frameRate <= maxDesktopFrameRate
         && settings.bitrate >= minimumBitrate && settings.bitrate <= maxVideoBitrate
@@ -176,15 +258,55 @@ constexpr bool validVideoSettings(VideoSettings settings, unsigned minimumBitrat
         && (!settings.native444 || (settings.chroma444 && (native444Formats & codecBit(settings.codec))));
 }
 
-inline bool supportedVideoSettings(const VideoCapabilities& capabilities, VideoSettings settings)
+inline ScreenId activePrimaryScreen(std::span<const ScreenInfo> screens, const VirtualLayout& layout)
 {
-    if (!validVideoSettings(settings) || settings.capture != capabilities.selectCapture(settings.capture)
+    const auto primary = std::ranges::find(screens, true, &ScreenInfo::primary);
+    auto current = primary == screens.end() ? ScreenId{} : primary->id;
+    for (int slot = 0; slot < int(layout.size()); ++slot) {
+        const auto& output = layout[slot];
+        if (output.primary || output.mode.privacy) return ScreenId::virtualScreen(slot);
+        if (current.physical() && output.replaces == current) current = ScreenId::virtualScreen(slot);
+    }
+    return current;
+}
+
+inline bool selectedVirtualPrimary(const VideoCapabilities& caps, const VideoSettings& settings)
+{
+    return settings.virtualDisplay && settings.selectedScreen() == activePrimaryScreen(caps.screens, settings.layout());
+}
+
+inline bool supportedScreens(const VideoCapabilities& caps, const VideoSettings& settings)
+{
+    if (settings.hasVirtualOutputs() && !caps.canUseVirtualDisplay) return false;
+    const auto id = settings.screen;
+    if (id == ScreenId{}) return settings.outputs == VirtualLayout{};
+    if (caps.screens.empty() || !validVirtualLayout(settings.outputs)) return false;
+
+    const auto listed = [&](ScreenId screen) { return std::ranges::contains(caps.screens, screen, &ScreenInfo::id); };
+    for (int slot = 0; slot < int(settings.outputs.size()); ++slot) {
+        const auto& output = settings.outputs[slot];
+        if (output.replaces.physical() && (!listed(output.replaces) || output.replaces == id)) return false;
+        if (output.mode.privacy && slot != id.slot()) return false;
+    }
+    if (id.physical()) {
+        const auto current = std::ranges::find(caps.screens, id, &ScreenInfo::id);
+        return current != caps.screens.end() && !settings.virtualDisplay
+            && (settings.display == DisplayResolution{} || (current->primary && !settings.hasVirtualOutputs()));
+    }
+    if (id.slot() < 0) return false;
+    const auto& selected = settings.outputs[id.slot()];
+    return selected.enabled() && settings.display == selected.size && settings.virtualDisplay == selected.mode;
+}
+
+inline bool supportedVideoSettings(const VideoCapabilities& capabilities, const VideoSettings& settings)
+{
+    if (!validVideoSettings(settings) || !supportedScreens(capabilities, settings)
+        || settings.capture != capabilities.selectCapture(settings.capture)
         || (settings.roiEnabled && !capabilities.supportsAmfRoi(settings.codec))
         || (!capabilities.canSelectEncodeSkipping && !settings.allowEncodeSkipping)
         || (!capabilities.canSelectFrameRate && settings.frameRate != defaultDesktopFrameRate)
         || (!capabilities.canRenderLocalCursor && settings.localCursor)) return false;
     if (settings.virtualDisplay) {
-        if (!capabilities.canUseVirtualDisplay) return false;
         if (settings.display != evenVideoSize(settings.display) && (settings.preference == EncoderPreference::hardware
             || !(capabilities.softwareCodecs & codecBit(settings.codec)))) return false;
     }
@@ -217,6 +339,10 @@ inline VideoSettings selectVideoPreferences(VideoSettings settings, const VideoC
     settings.localCursor &= caps.canRenderLocalCursor;
     settings.capture = caps.selectCapture(settings.capture);
     // Only an explicit request during an authorized session may change the display topology.
+    if (!keepVirtualDisplay && settings.screen != ScreenId{}) {
+        settings.outputs = {};
+        settings.selectScreen({});
+    }
     if (settings.virtualDisplay ? !keepVirtualDisplay
                                 : (settings.display != caps.display && !std::ranges::contains(caps.resolutions, settings.display))) {
         settings.virtualDisplay.reset();
@@ -506,6 +632,7 @@ public:
     void refreshDisplayModes(VideoCapabilities& capabilities) const;
     bool capturedNewImage() const;
     bool virtualDisplayIntact() const;
+    bool displayRestoreFailed() const noexcept;
     void suspendCapture();
     std::optional<CapturePipelineStats> pipelineStats() const;
     CaptureSetupTiming takeSetupTiming();

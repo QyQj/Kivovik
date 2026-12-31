@@ -1,177 +1,260 @@
 module;
 #include <windows.h>
 #include <cfgmgr32.h>
-#include <swdevice.h>
-#include <shlobj.h>
 #include <initguid.h>
 #include <devpkey.h>
 #include <QLoggingCategory>
-#include <QSaveFile>
 #include <QScopeGuard>
+#include <QVersionNumber>
 
 module kivovik.virtual_device;
 
+import kivovik.display_control;
 import kivovik.video;
 import std;
 
 namespace kivovik {
 namespace {
-using namespace std::chrono_literals;
-constexpr auto settingsKey = L"SOFTWARE\\MikeTheTech\\VirtualDisplayDriver";
-
-std::wstring privateDriverDirectory()
+std::wstring adapterPath(std::wstring* id = nullptr)
 {
-    PWSTR path = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &path))) return {};
-    const auto release = qScopeGuard([&] { CoTaskMemFree(path); });
-    return std::wstring(path) + L"\\Kivovik\\VirtualDisplay";
+    auto guid = display_control::interfaceId<GUID>;
+    constexpr auto present = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        ULONG count{};
+        if (CM_Get_Device_Interface_List_SizeW(&count, &guid, nullptr, present) != CR_SUCCESS || count < 2)
+            return {};
+        std::wstring path(count, L'\0');
+        const auto result = CM_Get_Device_Interface_ListW(&guid, nullptr, path.data(), count, present);
+        if (result == CR_BUFFER_SMALL) continue;
+        if (result != CR_SUCCESS || !path.front()) return {};
+        // The installer manages one adapter. Never choose arbitrarily between multiple interfaces.
+        const auto length = std::wcslen(path.c_str());
+        if (length + 1 >= count || path[length + 1]) return {};
+        path.resize(length);
+
+        wchar_t instance[MAX_DEVICE_ID_LEN]{};
+        DEVPROPTYPE type{};
+        ULONG bytes = sizeof(instance);
+        if (CM_Get_Device_Interface_PropertyW(path.c_str(), &DEVPKEY_Device_InstanceId, &type,
+                reinterpret_cast<PBYTE>(instance), &bytes, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING)
+            return {};
+        DEVINST node{};
+        ULONG flags{}, problem{};
+        if (CM_Locate_DevNodeW(&node, instance, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS
+            || CM_Get_DevNode_Status(&flags, &problem, node, 0) != CR_SUCCESS
+            || !(flags & DN_STARTED) || (flags & DN_HAS_PROBLEM)) return {};
+        wchar_t hardware[512]{};
+        bytes = sizeof(hardware);
+        if (CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_HardwareIds, &type,
+                reinterpret_cast<PBYTE>(hardware), &bytes, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING_LIST
+            || _wcsicmp(hardware, L"ROOT\\KivovikDisplay")) return {};
+        if (id) *id = instance;
+        return path;
+    }
+    return {};
 }
 
-bool driverOverflowsClock(DEVINST node, DisplayResolution size, int milliHz)
+enum class MonitorState { absent, pending, started };
+
+std::wstring monitorPrefix(unsigned slot)
 {
-    // MttVDD 26.12.3 computes width * height * reduced Hz numerator in UINT before division.
-    // Check the bound driver rather than restricting requests for other versions.
-    const auto numerator = milliHz / std::gcd(milliHz, 1000);
-    if (std::uint64_t(size.width) * size.height * numerator <= std::numeric_limits<UINT>::max()) return false;
+    return std::format(L"DISPLAY\\KIV{:04X}\\", slot + 1);
+}
+
+MonitorState monitorState(std::wstring& adapterId, std::wstring_view prefix, std::wstring* startedId = nullptr)
+{
+    DEVINST adapter{}, child{};
+    auto result = CM_Locate_DevNodeW(&adapter, adapterId.data(), CM_LOCATE_DEVNODE_NORMAL);
+    if (result == CR_SUCCESS) result = CM_Get_Child(&child, adapter, 0);
+    while (result == CR_SUCCESS) {
+        wchar_t name[MAX_DEVICE_ID_LEN]{};
+        if (CM_Get_Device_IDW(child, name, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) return MonitorState::pending;
+        if (!_wcsnicmp(name, prefix.data(), prefix.size())) {
+            ULONG flags{}, problem{};
+            if (CM_Get_DevNode_Status(&flags, &problem, child, 0) != CR_SUCCESS
+                || !(flags & DN_STARTED) || (flags & DN_HAS_PROBLEM)) return MonitorState::pending;
+            if (startedId) *startedId = name;
+            return MonitorState::started;
+        }
+        result = CM_Get_Sibling(&child, child, 0);
+    }
+    return result == CR_NO_SUCH_DEVNODE ? MonitorState::absent : MonitorState::pending;
+}
+
+constexpr display_control::Mode driverMode(DisplayResolution size, VirtualDisplayMode mode)
+{
+    return {unsigned(size.width), unsigned(size.height), unsigned(mode.refreshMilliHz),
+            unsigned(mode.bitsPerChannel), unsigned(mode.hdr)};
+}
+static_assert(driverMode({1920, 1080}, {.refreshMilliHz = 59940}).refreshMilliHz == 59940);
+
+bool supportsLiveUpdates(std::wstring& adapterId)
+{
+    // Version 1.1 accepts the same IOCTL but unplugs the monitor before applying it.
+    DEVINST adapter{};
     wchar_t version[64]{};
-    DEVPROPTYPE type{};
     ULONG bytes = sizeof(version);
-    return CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_DriverVersion, &type,
+    DEVPROPTYPE type{};
+    return CM_Locate_DevNodeW(&adapter, adapterId.data(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+        && CM_Get_DevNode_PropertyW(adapter, &DEVPKEY_Device_DriverVersion, &type,
                reinterpret_cast<PBYTE>(version), &bytes, 0) == CR_SUCCESS
-        && type == DEVPROP_TYPE_STRING && std::wstring_view(version) == L"26.12.3.103";
+        && type == DEVPROP_TYPE_STRING && QVersionNumber::fromString(QStringView(version)) >= QVersionNumber(1, 2);
 }
 
-void writeDriverSettings(DisplayResolution size, VirtualDisplayMode mode)
+template<class Input>
+DWORD sendRequest(HANDLE adapter, DWORD code, Input input)
 {
-    // MttVDD reads this directory once during device startup. Do not edit an existing user's profile.
-    const auto path = privateDriverDirectory();
-    if (path.empty() || !VirtualDisplayDevice::configured())
-        throw std::runtime_error("请先在被控机为 Kivovik 配置 MttVDD 虚拟显示驱动。");
-    QSaveFile file(QString::fromStdWString(path) + "/vdd_settings.xml");
-    const auto xml = std::format(
-        R"(<?xml version="1.0" encoding="utf-8"?>)"
-        "<vdd_settings><monitors><count>1</count></monitors><gpu><friendlyname>default</friendlyname></gpu>"
-        "<resolutions><resolution><width>{}</width><height>{}</height><refresh_rate>{}.{:03}</refresh_rate>"
-        "</resolution></resolutions><colour><SDR10bit>{}</SDR10bit><HDRPlus>false</HDRPlus>"
-        "<ColourFormat>RGB</ColourFormat></colour><logging><SendLogsThroughPipe>false</SendLogsThroughPipe>"
-        "<logging>false</logging><debuglogging>false</debuglogging></logging></vdd_settings>",
-        size.width, size.height, mode.refreshMilliHz / 1000, mode.refreshMilliHz % 1000, mode.bitsPerChannel == 10);
-    if (!file.open(QIODevice::WriteOnly) || file.write(xml.data(), xml.size()) != qint64(xml.size()) || !file.commit())
-        throw std::runtime_error("无法写入 Kivovik 虚拟屏配置。");
+    const auto ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ready) return GetLastError();
+    const auto close = qScopeGuard([&] { CloseHandle(ready); });
+    const auto deadline = GetTickCount64() + 5000;
+    for (;;) {
+        const auto now = GetTickCount64();
+        if (now >= deadline) return ERROR_TIMEOUT;
+        OVERLAPPED io{.hEvent = ready};
+        DWORD bytes{};
+        if (DeviceIoControl(adapter, code, &input, sizeof(input),
+                            nullptr, 0, &bytes, &io)) return ERROR_SUCCESS;
+        auto error = GetLastError();
+        if (error == ERROR_IO_PENDING) {
+            if (GetOverlappedResultEx(adapter, &io, &bytes, DWORD(deadline - now), FALSE)) return ERROR_SUCCESS;
+            error = GetLastError();
+            if (error == WAIT_TIMEOUT) {
+                CancelIoEx(adapter, &io);
+                // Cancellation can race completion. Keep the request alive until Windows releases it.
+                if (GetOverlappedResult(adapter, &io, &bytes, TRUE)) return ERROR_SUCCESS;
+                return ERROR_TIMEOUT;
+            }
+        }
+        if (error != ERROR_NOT_READY) return error;
+        Sleep(50);
+    }
 }
 }
 
 bool VirtualDisplayDevice::configured()
 {
-    wchar_t path[MAX_PATH]{};
-    DWORD bytes = sizeof(path);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, settingsKey, L"VDDPATH", RRF_RT_REG_SZ, nullptr, path, &bytes) != ERROR_SUCCESS)
-        return false;
-    const auto expected = privateDriverDirectory();
-    if (expected.empty() || _wcsicmp(path, expected.c_str()) != 0) return false;
-    const auto attributes = GetFileAttributesW(expected.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)
-        && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    return !adapterPath().empty();
+}
+
+std::wstring VirtualDisplayDevice::connectedInstance(unsigned slot)
+{
+    std::wstring adapterId, monitorId;
+    if (slot < display_control::maxMonitors && !adapterPath(&adapterId).empty())
+        monitorState(adapterId, monitorPrefix(slot), &monitorId);
+    return monitorId;
 }
 
 struct VirtualDisplayDevice::Impl {
-    HSWDEVICE device = nullptr;
-    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HRESULT result = E_PENDING;
-    wchar_t instance[MAX_DEVICE_ID_LEN]{};
-    std::wstring id;
+    unsigned slot{};
+    std::wstring prefix;
+    HANDLE adapter = INVALID_HANDLE_VALUE;
+    std::wstring adapterId;
+    std::wstring monitorId;
+    std::optional<display_control::Mode> applied;
 
     ~Impl()
     {
-        if (!remove()) qWarning("Windows did not confirm removal of the Kivovik virtual display");
-        if (ready) CloseHandle(ready);
+        if (!remove(GetTickCount64() + 6000)) qWarning("Windows did not confirm removal of the Kivovik virtual display");
     }
 
-    bool remove() noexcept
+    bool remove(std::uint64_t deadlineMs) noexcept
     {
-        if (!device) return true;
-        // SwDeviceClose waits for the callback, but the PnP manager removes the device asynchronously.
-        SwDeviceClose(std::exchange(device, nullptr));
-        if (!instance[0]) return true;
-        const auto until = std::chrono::steady_clock::now() + 6s;
+        if (adapter == INVALID_HANDLE_VALUE) return true;
+        // The open file owns this monitor. Closing it leaves the installed adapter available.
+        if (!CloseHandle(std::exchange(adapter, INVALID_HANDLE_VALUE))) return false;
+        if (!applied) return true;
+        applied.reset();
         do {
-            DEVINST node{};
-            if (CM_Locate_DevNodeW(&node, instance, CM_LOCATE_DEVNODE_NORMAL) == CR_NO_SUCH_DEVNODE)
-                return true;
-            std::this_thread::sleep_for(50ms);
-        } while (std::chrono::steady_clock::now() < until);
+            if (monitorState(adapterId, prefix) == MonitorState::absent) return true;
+            Sleep(50);
+        } while (GetTickCount64() < deadlineMs);
         return false;
     }
 
-    static void CALLBACK created(HSWDEVICE, HRESULT result, void* context, PCWSTR instance)
+    void start(display_control::Mode mode)
     {
-        auto& self = *static_cast<Impl*>(context);
-        self.result = result;
-        if (SUCCEEDED(result) && (!instance || wcscpy_s(self.instance, instance) != 0))
-            self.result = E_INVALIDARG;
-        SetEvent(self.ready);
-    }
-
-    static bool monitorStarted(DEVINST adapter)
-    {
-        // An IddCx adapter can start even when Windows rejects all modes and no monitor arrives.
-        DEVINST child{};
-        if (CM_Get_Child(&child, adapter, 0) != CR_SUCCESS) return false;
-        wchar_t monitor[MAX_DEVICE_ID_LEN]{};
-        ULONG flags{}, problem{};
-        return CM_Get_Device_IDW(child, monitor, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS
-            && std::wstring_view(monitor).starts_with(L"DISPLAY\\")
-            && CM_Get_DevNode_Status(&flags, &problem, child, 0) == CR_SUCCESS && (flags & DN_STARTED);
-    }
-
-    void start(DisplayResolution size, int milliHz)
-    {
-        constexpr wchar_t ids[] = L"MttVDD\0";
-        SW_DEVICE_CREATE_INFO info{};
-        info.cbSize = sizeof(info);
-        info.pszInstanceId = L"RemoteDisplay";
-        info.pszzHardwareIds = ids;
-        info.pszzCompatibleIds = ids;
-        info.CapabilityFlags = SWDeviceCapabilitiesRemovable | SWDeviceCapabilitiesDriverRequired
-            | SWDeviceCapabilitiesSilentInstall;
-        info.pszDeviceDescription = L"Kivovik Virtual Display";
-        if (!ready) throw std::runtime_error("无法等待虚拟显示设备。");
-        const auto status = SwDeviceCreate(L"Kivovik", L"HTREE\\ROOT\\0", &info, 0, nullptr, created, this, &device);
-        if (FAILED(status) || WaitForSingleObject(ready, 5000) != WAIT_OBJECT_0 || FAILED(result))
-            throw std::runtime_error(std::format("无法创建虚拟显示设备 (0x{:08X})。", unsigned(FAILED(status) ? status : result)));
-        id = instance;
-        DEVINST node{};
-        ULONG flags = 0, problem = 0;
-        const auto until = std::chrono::steady_clock::now() + 6s;
+        const auto path = adapterPath(&adapterId);
+        if (path.empty()) throw std::runtime_error("未找到可用的 Kivovik 虚拟屏驱动，请在被控机安装或修复虚拟屏。");
+        adapter = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        const auto error = adapter == INVALID_HANDLE_VALUE ? GetLastError()
+            : slot == 0 ? sendRequest(adapter, display_control::attachMonitor, mode)
+            : sendRequest(adapter, display_control::addMonitor, display_control::MonitorRequest{slot, mode});
+        if (error == ERROR_BUSY || error == ERROR_SHARING_VIOLATION)
+            throw std::runtime_error("Kivovik 虚拟屏正在使用中，请稍后重试。");
+        if (error == ERROR_TIMEOUT) throw std::runtime_error("等待 Kivovik 虚拟屏驱动响应超时。");
+        if (error != ERROR_SUCCESS)
+            throw std::runtime_error(std::format("无法启用 Kivovik 虚拟屏 (Windows 错误 {})。", error));
+        applied = mode;
+        const auto deadline = GetTickCount64() + 6000;
         do {
-            if (CM_Locate_DevNodeW(&node, instance, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
-                && CM_Get_DevNode_Status(&flags, &problem, node, 0) == CR_SUCCESS) {
-                if (flags & DN_STARTED) {
-                    if (driverOverflowsClock(node, size, milliHz))
-                        throw std::runtime_error("MttVDD 26.12.3 无法正确计算该模式的像素时钟。请尝试整数刷新率或降低分辨率。");
-                    if (monitorStarted(node)) return;
-                }
-                // The devnode exists before PnP finishes binding the staged driver.
-                if ((flags & DN_HAS_PROBLEM) && problem != CM_PROB_NOT_CONFIGURED && problem != CM_PROB_REINSTALL)
-                    break;
-            }
-            std::this_thread::sleep_for(80ms);
-        } while (std::chrono::steady_clock::now() < until);
-        if (flags & DN_STARTED)
-            throw std::runtime_error("虚拟显示驱动已启动，但 Windows 未识别显示器。请尝试整数刷新率或降低分辨率。");
-        throw std::runtime_error(std::format("MttVDD 未启动 (设备错误 {})，请检查驱动安装和系统兼容性。", problem));
+            if (monitorState(adapterId, prefix, &monitorId) == MonitorState::started) return;
+            Sleep(80);
+        } while (GetTickCount64() < deadline);
+        throw std::runtime_error("驱动已接受虚拟屏参数，但 Windows 未能启动显示器。请检查显示模式和驱动状态。");
     }
 };
 
-VirtualDisplayDevice::VirtualDisplayDevice(DisplayResolution size, VirtualDisplayMode mode)
+VirtualDisplayDevice::VirtualDisplayDevice(unsigned slot, DisplayResolution size, VirtualDisplayMode mode)
     : impl(std::make_unique<Impl>())
 {
-    if (!validVirtualDisplay(size, mode)) throw std::invalid_argument("虚拟屏参数无效。");
-    writeDriverSettings(size, mode);
-    impl->start(size, mode.refreshMilliHz);
+    if (slot >= display_control::maxMonitors || !validVirtualDisplay(size, mode))
+        throw std::invalid_argument("虚拟屏参数无效。");
+    impl->slot = slot;
+    impl->prefix = monitorPrefix(slot);
+    impl->start(driverMode(size, mode));
 }
 
 VirtualDisplayDevice::~VirtualDisplayDevice() = default;
-bool VirtualDisplayDevice::remove() noexcept { return impl->remove(); }
-const std::wstring& VirtualDisplayDevice::instanceId() const { return impl->id; }
+
+void VirtualDisplayDevice::update(DisplayResolution size, VirtualDisplayMode mode)
+{
+    if (!validVirtualDisplay(size, mode)) throw std::invalid_argument("虚拟屏参数无效。");
+    if (!impl->applied) throw std::runtime_error("虚拟屏已移除。");
+    const auto next = driverMode(size, mode);
+    if (next == *impl->applied) return; // Privacy only changes the desktop layout.
+    if (!supportsLiveUpdates(impl->adapterId))
+        throw std::runtime_error("请在被控机上运行新版安装包，将虚拟屏驱动升级到 1.2.0.0 或更高版本。");
+    const auto error = sendRequest(impl->adapter, display_control::updateMonitor, display_control::MonitorRequest{impl->slot, next});
+    if (error != ERROR_SUCCESS)
+        throw std::runtime_error(std::format("无法更新虚拟屏参数 (Windows 错误 {})。", error));
+    impl->applied = next;
+}
+
+bool VirtualDisplayDevice::remove(std::uint64_t deadlineMs) noexcept { return impl->remove(deadlineMs); }
+const std::wstring& VirtualDisplayDevice::instanceId() const { return impl->monitorId; }
+
+display::Instances display::prepareDevices(Devices& devices, const VirtualLayout& layout)
+{
+    static_assert(std::tuple_size_v<Devices> == display_control::maxMonitors);
+    if (!validVirtualLayout(layout) || std::ranges::none_of(layout, &VirtualScreen::enabled))
+        throw std::invalid_argument("虚拟屏布局无效。");
+    Instances instances{};
+    for (unsigned slot = 0; slot < layout.size(); ++slot) {
+        const auto& output = layout[slot];
+        if (!output.enabled()) continue;
+        auto& device = devices[slot];
+        if (device) device->update(output.size, output.mode);
+        else device.emplace(slot, output.size, output.mode);
+        const auto& id = device->instanceId();
+        if (id.empty() || id.size() >= instances[slot].size()) throw std::runtime_error("无效的虚拟显示设备。");
+        std::ranges::copy(id, instances[slot].begin());
+    }
+    return instances;
+}
+
+bool display::releaseDevices(Devices& devices, const VirtualLayout& retained) noexcept
+{
+    // All eight devices share the broker's single restoration timeout.
+    const auto deadlineMs = GetTickCount64() + 6000;
+    bool removed = true;
+    for (unsigned slot = 0; slot < devices.size(); ++slot) {
+        auto& device = devices[slot];
+        if (!device || retained[slot].enabled()) continue;
+        removed &= device->remove(deadlineMs);
+        device.reset();
+    }
+    return removed;
+}
 }

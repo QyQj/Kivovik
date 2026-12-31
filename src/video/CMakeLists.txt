@@ -61,7 +61,9 @@ target_sources(kivovik_core
         capture/pipeline_recovery.cpp
         capture/primary_display.cpp
         capture/wgc_pipeline_source.cpp
+        display/display_layout.cpp
         display/display_topology.cpp
+        display/driver_control.ixx
         display/virtual_output.cpp
 
         codec/encoding_session.cpp

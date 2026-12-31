@@ -6,6 +6,7 @@
 import std;
 import kivovik.host_ipc;
 import kivovik.session;
+import kivovik.settings;
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
@@ -21,6 +22,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         char program[] = "KivovikStream";
         char* arguments[]{program, nullptr};
         QCoreApplication app(count, arguments);
+        configureUserData();
         QCoreApplication::setLibraryPaths({QCoreApplication::applicationDirPath()});
         const SessionRuntime runtime;
         SessionService stream(AuthorizationPolicy::stream, argv[2]);

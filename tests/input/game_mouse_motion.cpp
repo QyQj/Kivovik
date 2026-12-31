@@ -2,6 +2,7 @@ import std;
 import kivovik.game_mouse_motion;
 import kivovik.game_mouse_turn;
 import kivovik.input;
+import kivovik.video;
 import kivovik.tests;
 
 namespace kivovik::tests {
@@ -60,6 +61,25 @@ void checkCursorTurn()
         checkLayout({bounds, bounds});
     if (const auto local = desktopGeometry()) {
         checkLayout(*local);
+        {
+            DesktopVideo capture;
+            for (const auto& screen : display::physicalScreens()) {
+                capture.setSettings({.screen = screen.id});
+                const auto chosen = desktopGeometry();
+                require(chosen && chosen->monitor == desktopMonitor() && (chosen->monitor == local->monitor) == screen.primary
+                    && chosen->shared.width() == screen.size.width && chosen->shared.height() == screen.size.height,
+                    "Capture and input must agree on the selected Windows source, including equal-sized monitors");
+                checkLayout(*chosen);
+                bool rejected = false;
+                try {
+                    capture.setSettings({.screen = {0, 0, 9}});
+                } catch (const std::runtime_error&) {
+                    rejected = true;
+                }
+                require(rejected && desktopGeometry() == chosen, "A missing output must not silently select the primary");
+            }
+        }
+        require(desktopGeometry() == local, "Closing the stream must clear its input monitor selection");
         std::cout << "Shared " << local->shared.width() << 'x' << local->shared.height()
             << " on virtual desktop " << local->desktop.width() << 'x' << local->desktop.height() << '\n';
     }

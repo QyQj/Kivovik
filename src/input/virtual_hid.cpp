@@ -66,7 +66,7 @@ VirtualHid::~VirtualHid() { disconnect(); }
 void VirtualHid::open()
 {
     if (selected()) return;
-    if (activeUserDesktop() && sign_in::stateOf(sign_in::currentSession()) == sign_in::SessionState::unlocked) {
+    if (onUnlockedDesktop()) {
         auto driver = hid::openDriver();
         if (!driver && GetLastError() == ERROR_ACCESS_DENIED) {
             try {
@@ -93,13 +93,18 @@ bool VirtualHid::activeDesktop() const
     return !selected() || (!failed && activeUserDesktop());
 }
 
-std::optional<int> VirtualHid::readLocks(int windowsState)
+bool VirtualHid::onUnlockedDesktop() const
 {
-    if (!selected()) return windowsState;
+    return !failed && activeUserDesktop()
+        && sign_in::stateOf(sign_in::currentSession()) == sign_in::SessionState::unlocked;
+}
+
+std::optional<int> VirtualHid::readLocks()
+{
+    if (!hasLockState()) return {};
     constexpr unsigned char query[]{hid::query};
-    if (!send(query)) return {};
-    // Before the first LED output Windows is the only source of the toggles.
-    return leds & 0x80 ? lockBits(leds) : windowsState;
+    if (!send(query) || !hasLockState()) return {};
+    return lockBits(leds);
 }
 
 void VirtualHid::disconnect()

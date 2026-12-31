@@ -6,7 +6,7 @@ import kivovik.video;
 
 export namespace kivovik::sign_in {
 enum class LayoutStep : std::uint32_t {
-    idle, save, saved, apply, active, restore, reverted, verify, verified, failed
+    idle, save, saved, apply, active, suspend, suspended, reconfigure, resume, restore, reverted, verify, verified, failed
 };
 
 // One SYSTEM-only mapping per connection. A replacement desktop opens the same
@@ -22,16 +22,15 @@ struct WorkerDisplay {
     std::atomic_uint64_t checked{};
     std::atomic_bool shutdown{};
     std::atomic_bool saved{};
-    DisplayResolution size{};
-    VirtualDisplayMode mode{};
-    std::array<wchar_t, 200> instance{};
+    VirtualLayout layout{};
+    display::Instances instances{};
     std::array<std::byte, 65536> original{};
     std::array<char, 512> error{};
 
     static std::wstring name(std::wstring_view ticket)
     {
         if (!host::validTicket(ticket)) throw std::invalid_argument("无效的显示会话。");
-        return std::format(L"Layout.{}", ticket);
+        return std::format(L"Layout.2.{}", ticket);
     }
 
     bool canCapture(bool validatedHere) const

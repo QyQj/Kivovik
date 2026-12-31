@@ -35,16 +35,17 @@ private:
 
 enum class Desktop : std::uint32_t { waiting, signIn, user };
 enum class EndRequest : std::uint32_t { none, disconnect, upgrade };
-enum class DisplayStatus : std::uint32_t { idle, requested, starting, running, restoring, restored, failed };
+enum class DisplayStatus : std::uint32_t { idle, requested, starting, running, updating, restoring, restored, failed };
 
 struct DisplayRequest {
     static constexpr std::uint64_t handoffTimeoutMs = 5000;
-    DisplayResolution size{};
-    VirtualDisplayMode mode{};
+    VirtualLayout layout{};
     std::atomic_bool release{};
     std::atomic<DisplayStatus> status{};
     std::atomic_uint64_t checked{};
     std::array<char, 512> error{};
+    // A rejected change can leave the previous output active. Its result belongs to that request only.
+    std::array<char, 512> updateError{};
 };
 
 struct Connection {

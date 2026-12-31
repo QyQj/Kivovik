@@ -53,6 +53,11 @@ void checkAutomaticPointerMode()
     reset();
     host::PointerPublication channel;
     require(!channel.read(), "An uninitialized worker pointer is not hidden");
+    channel.reportsInput = true;
+    require(!channel.supportsLockKeys, "Legacy injection reports do not imply worker lock synchronization");
+    channel.supportsLockKeys = true;
+    ++channel.inputEpoch;
+    require(channel.supportsLockKeys && channel.inputEpoch == 1, "The worker capability survives a new input grant");
     channel.publish(p);
     const auto first = channel.read();
     require(first && first->sampled == start && first->visible && first->layout == p.layout && first->sequence,

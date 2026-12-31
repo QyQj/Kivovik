@@ -10,7 +10,7 @@ class SessionDisplay {
 public:
     explicit SessionDisplay(std::shared_ptr<host::ConnectionLink> link);
     bool attached() const;
-    bool active() const;
+    bool active(bool allowUpdate = false) const;
     bool matches(const VideoSettings& settings) const;
     void activate(const VideoSettings& settings);
     void cancel();

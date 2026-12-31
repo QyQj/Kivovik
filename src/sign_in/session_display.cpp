@@ -15,39 +15,50 @@ SessionDisplay::SessionDisplay(std::shared_ptr<host::ConnectionLink> link) : lin
 bool SessionDisplay::attached() const
 {
     const auto status = link_->state().display.status.load();
-    return status == DisplayStatus::running || status == DisplayStatus::restoring;
+    return status == DisplayStatus::running || status == DisplayStatus::updating || status == DisplayStatus::restoring;
 }
 
-bool SessionDisplay::active() const
+bool SessionDisplay::active(bool allowUpdate) const
 {
     const auto& display = link_->state().display;
+    const auto status = display.status.load();
+    if (display.release) return false;
+    if (status == DisplayStatus::updating) return allowUpdate;
     const auto checked = display.checked.load();
-    return checked && !display.release.load() && display.status.load() == DisplayStatus::running
-        && GetTickCount64() - checked < host::DisplayRequest::handoffTimeoutMs;
+    return status == DisplayStatus::running && checked && GetTickCount64() - checked < host::DisplayRequest::handoffTimeoutMs;
 }
 
 bool SessionDisplay::matches(const VideoSettings& settings) const
 {
     const auto& display = link_->state().display;
-    return active() && settings.display == display.size && settings.virtualDisplay == display.mode;
+    return active() && settings.layout() == display.layout;
 }
 
 void SessionDisplay::activate(const VideoSettings& settings)
 {
-    if (cancelled_ || !settings.virtualDisplay || !validVirtualDisplay(settings.display, *settings.virtualDisplay)
-        || !link_->live()) throw std::runtime_error("虚拟屏请求无效。");
+    const auto layout = settings.layout();
+    if (cancelled_ || !settings.hasVirtualOutputs() || !validVirtualLayout(layout) || !link_->live())
+        throw std::runtime_error("虚拟屏请求无效。");
     auto& display = link_->state().display;
-    const auto status = display.status.load();
-    if (status != DisplayStatus::idle && status != DisplayStatus::failed && status != DisplayStatus::restored)
-        throw std::runtime_error("请先恢复当前显示器。");
-    display.release = false;
-    display.size = settings.display;
-    display.mode = *settings.virtualDisplay;
-    display.error = {};
-    display.status = DisplayStatus::requested;
-    const auto until = std::chrono::steady_clock::now() + 24s;
+    auto status = display.status.load();
+    const bool updating = status == DisplayStatus::running;
+    if (updating) {
+        if (!active()) throw std::runtime_error("虚拟屏已失效。");
+    } else {
+        if (status != DisplayStatus::idle && status != DisplayStatus::failed && status != DisplayStatus::restored)
+            throw std::runtime_error("虚拟屏正在切换。");
+        display.release = false;
+        display.error = {};
+    }
+    display.layout = layout;
+    if (!display.status.compare_exchange_strong(status, updating ? DisplayStatus::updating : DisplayStatus::requested))
+        throw std::runtime_error("虚拟屏状态已改变。");
+    const auto until = std::chrono::steady_clock::now() + 27s;
     while (!cancelled_ && !link_->state().closing && std::chrono::steady_clock::now() < until) {
-        if (active()) return;
+        if (active()) {
+            if (updating && display.updateError.front()) throw std::runtime_error(display.updateError.data());
+            return;
+        }
         if (display.status == DisplayStatus::failed) {
             if (display.error.front()) throw std::runtime_error(display.error.data());
             throw std::runtime_error("Windows 无法启动虚拟屏。");

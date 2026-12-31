@@ -38,7 +38,8 @@ public:
         using enum LayoutStep;
         const auto step = plan.step.load();
         if (step != active) validated = false;
-        if (step != save && step != apply && step != active && step != restore && step != verify) return;
+        if (step != save && step != apply && step != active && step != suspend && step != reconfigure
+            && step != resume && step != restore && step != verify) return;
         if (step == active && validated && GetTickCount64() - plan.checked < 100) return;
         if (plan.session != currentSession() || !displayConsole(plan.session)) {
             validated = false;
@@ -61,12 +62,14 @@ public:
                     plan.complete(save, saved);
                     return;
                 }
-                if (step == apply) display::activateOutput(plan.original, plan.instance.data(), plan.size, plan.mode);
-                if (!display::outputActive(plan.original, plan.instance.data(), plan.size, plan.mode))
-                    throw std::runtime_error("虚拟屏、主屏位置或隐私模式已改变。");
+                if (step == apply || step == reconfigure)
+                    display::activateOutput(plan.original, plan.instances, plan.layout, step == reconfigure);
+                if (!display::outputActive(plan.original, plan.instances, plan.layout))
+                    throw std::runtime_error("虚拟屏、显示布局或隐私模式已改变。");
                 plan.checked = GetTickCount64();
-                validated = true;
-                plan.complete(step, active);
+                // The broker must release removed monitors before we validate the final desktop.
+                validated = step != suspend && step != reconfigure;
+                plan.complete(step, validated ? active : suspended);
             }
         } catch (const std::exception& error) {
             validated = false;

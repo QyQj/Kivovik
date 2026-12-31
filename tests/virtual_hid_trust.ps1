@@ -2,20 +2,23 @@
 using namespace System.Security.Cryptography.X509Certificates
 using namespace System.Security.Cryptography.Pkcs
 
+param([ValidateSet('Hid','Display')][string]$Kind = 'Hid')
 $ErrorActionPreference = 'Stop'
+$expectedRecord = "HKLM:\SOFTWARE\Kivovik.Virtual${Kind}Trust"
+$subject = if ($Kind -eq 'Hid') { 'HID' } else { 'Display' }
 if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName System.Security }
-$code = Get-Content -Raw -Encoding UTF8 "$PSScriptRoot\..\packaging\windows\VirtualHidTrust.ps1"
-$code = $code.Replace('$PSScriptRoot\KivovikHid','Test:\KivovikHid').Replace('& "$Source\KivovikHidSign.exe"', 'Invoke-TestSigner')
-$code = $code.Replace('[X509Store]::new','[MockHidStore]::new').Replace('[IO.File]::Open','[MockHidStore]::CreateCatalog')
+$code = Get-Content -Raw -Encoding UTF8 "$PSScriptRoot\..\packaging\windows\VirtualDriverTrust.ps1"
+$code = $code.Replace('$PSScriptRoot\Kivovik$Kind','Test:\Kivovik$Kind').Replace('& "$Source\Kivovik${Kind}Sign.exe"', 'Invoke-TestSigner')
+$code = $code.Replace('[X509Store]::new','[MockDriverStore]::new').Replace('[IO.File]::Open','[MockDriverStore]::CreateCatalog')
 if ($code -match 'X509Store|IO\.File\]|& "\$Source') { throw 'Unmocked system operation' }
 . ([scriptblock]::Create($code))
 
 # Exercise the real CMS and certificate parsing. Keep file, trust store and registry writes in memory.
-class MockHidStore {
+class MockDriverStore {
     [string]$Name
     [bool]$Writable
     [object[]]$Certificates = @()
-    MockHidStore([string]$name, [StoreLocation]$location) {
+    MockDriverStore([string]$name, [StoreLocation]$location) {
         if ($location -ne 'LocalMachine') { throw 'Unexpected store location' }
         $this.Name = $name
     }
@@ -55,10 +58,10 @@ class MockHidStore {
     }
 }
 
-function New-TestSignature([switch]$Ca) {
+function New-TestSignature([switch]$Ca, [string]$Label = $subject) {
     $key = [RSACng]::new(2048)
     try {
-        $request = [CertificateRequest]::new('CN=Kivovik Local HID 11223344556677881122334455667788',
+        $request = [CertificateRequest]::new("CN=Kivovik Local $Label 11223344556677881122334455667788",
             $key,[HashAlgorithmName]::SHA256,[RSASignaturePadding]::Pkcs1)
         $request.CertificateExtensions.Add([X509BasicConstraintsExtension]::new($Ca.IsPresent,$false,0,$true))
         $request.CertificateExtensions.Add([X509KeyUsageExtension]::new('DigitalSignature',$true))
@@ -82,20 +85,20 @@ function New-TestSignature([switch]$Ca) {
 
 function Invoke-TestSigner { $script:LASTEXITCODE = 0; $script:payload }
 function Test-Path($LiteralPath) {
-    if ($LiteralPath -eq $hidTrustRecord) { return $script:registered }
+    if ($LiteralPath -eq $expectedRecord) { return $script:registered }
     if ($LiteralPath -eq $catPath) { return $null -ne $script:cat }
     # The Windows PowerShell provider can keep the empty view from before import.
     return $false
 }
 function Get-Item($LiteralPath, [switch]$Force) {
-    if ($LiteralPath -eq $hidTrustRecord) { return @{ Property=@($ledger.Keys); ValueCount=$ledger.Count; SubKeyCount=0 } }
+    if ($LiteralPath -eq $expectedRecord) { return @{ Property=@($ledger.Keys); ValueCount=$ledger.Count; SubKeyCount=0 } }
     return @{ PSIsContainer=($LiteralPath -eq $root); Attributes=if ($LiteralPath -eq $link) {1024} else {0} }
 }
 function Get-Acl($LiteralPath, $Path) {
-    if ($LiteralPath -eq $hidTrustRecord) { throw 'Unsupported registry ACL lookup on Windows PowerShell 5.1' }
+    if ($LiteralPath -eq $expectedRecord) { throw 'Unsupported registry ACL lookup on Windows PowerShell 5.1' }
     $owner = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
     $everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
-    if ($Path -eq $hidTrustRecord) {
+    if ($Path -eq $expectedRecord) {
         $acl = [Security.AccessControl.RegistrySecurity]::new()
         $acl.AddAccessRule([Security.AccessControl.RegistryAccessRule]::new($everyone,'ReadKey','Allow'))
     } else {
@@ -105,13 +108,16 @@ function Get-Acl($LiteralPath, $Path) {
     $acl.SetOwner($owner)
     return $acl
 }
-function New-Item($Path) { $script:registered = $true }
+function New-Item($Path) {
+    if ($Path -ne $expectedRecord) { throw 'Unexpected certificate record' }
+    $script:registered = $true
+}
 function New-ItemProperty($LiteralPath,$Name,$Value,$PropertyType) { $script:ledger.Add($Name,$Value) }
 function Get-ItemPropertyValue($LiteralPath,$Name) { $ledger[$Name] }
 function Remove-ItemProperty($LiteralPath,$Name) { $script:ledger.Remove($Name) }
 function Remove-Item($LiteralPath, [switch]$Confirm) {
     if ($LiteralPath -eq $catPath) { $script:cat = $null }
-    elseif ($LiteralPath -eq $hidTrustRecord) { $script:registered = $false }
+    elseif ($LiteralPath -eq $expectedRecord) { $script:registered = $false }
     else { throw "Unexpected removal $LiteralPath" }
 }
 function Assert-Refused([scriptblock]$Action, $Expected) {
@@ -120,95 +126,98 @@ function Assert-Refused([scriptblock]$Action, $Expected) {
     throw "Expected refusal $Expected"
 }
 
-$root = 'Test:\KivovikHid'
-$catPath = "$root\KivovikHid.cat"
+$root = "Test:\Kivovik$Kind"
+$catPath = "$root\Kivovik$Kind.cat"
 $ledger = @{}
 $certs = @{}
 $one = New-TestSignature
 $two = New-TestSignature
 $payload = $one
-Assert-Refused { Install-VirtualHidTrust 'Test:\Elsewhere' } '*安装目录*'
+Assert-Refused { Install-VirtualDriverTrust $Kind 'Test:\Elsewhere' } '*临时目录*'
 $link = $root
-Assert-Refused { Install-VirtualHidTrust $root } '*路径无效*'
+Assert-Refused { Install-VirtualDriverTrust $Kind $root } '*路径无效*'
 $link = $null
-$writable = "$root\KivovikHidSign.exe"
-Assert-Refused { Install-VirtualHidTrust $root } '*非管理员*'
+$writable = "$root\Kivovik${Kind}Sign.exe"
+Assert-Refused { Install-VirtualDriverTrust $Kind $root } '*非管理员*'
 $writable = $null
+$otherSubject = if ($Kind -eq 'Hid') { 'Display' } else { 'HID' }
+$payload = New-TestSignature -Label $otherSubject
+Assert-Refused { Install-VirtualDriverTrust $Kind $root } '*用途无效*'
 $payload = New-TestSignature -Ca
-Assert-Refused { Install-VirtualHidTrust $root } '*用途无效*'
+Assert-Refused { Install-VirtualDriverTrust $Kind $root } '*用途无效*'
 $payload = $two[0],$one[1]
-Assert-Refused { Install-VirtualHidTrust $root } '*证书不一致*'
+Assert-Refused { Install-VirtualDriverTrust $Kind $root } '*证书不一致*'
 $broken = [Convert]::FromBase64String($one[1])
 $broken[-1] = $broken[-1] -bxor 1
 $payload = $one[0],[Convert]::ToBase64String($broken)
-Assert-Refused { Install-VirtualHidTrust $root } '*CheckSignature*'
+Assert-Refused { Install-VirtualDriverTrust $Kind $root } '*CheckSignature*'
 if ($certs.Count -or $ledger.Count -or $cat) { throw 'Invalid inputs changed trust' }
 
 $payload = $one
-$foreign = Read-VirtualHidCertificate $one[0]
+$foreign = Read-VirtualDriverCertificate $Kind $one[0]
 $existing = "Cert:\LocalMachine\TrustedPublisher\$($foreign.Thumbprint)"
 $certs[$existing] = $foreign
-Assert-Refused { Install-VirtualHidTrust $root } '*已存在*'
-Remove-VirtualHidTrust
+Assert-Refused { Install-VirtualDriverTrust $Kind $root } '*已存在*'
+Remove-VirtualDriverTrust $Kind
 if ($ledger.Count -or $registered -or $certs.Count -ne 1 -or !$certs.ContainsKey($existing)) { throw 'Claimed an external certificate' }
 $certs.Remove($existing)
 $foreign.Dispose()
 $failStore = 'TrustedPublisher'
-Assert-Refused { Install-VirtualHidTrust $root } '*Insertion failed*'
+Assert-Refused { Install-VirtualDriverTrust $Kind $root } '*Insertion failed*'
 if ($certs.Count -or $ledger.Count -or $registered -or $cat) { throw 'Failed to clean partial installation' }
 $failStore = ''
 $ignoreAdd = 'TrustedPublisher'
-Assert-Refused { Install-VirtualHidTrust $root } '*未能确认*'
+Assert-Refused { Install-VirtualDriverTrust $Kind $root } '*未能确认*'
 if ($certs.Count -or $ledger.Count -or $registered -or $cat) { throw 'Silent insertion failure leaked trust' }
 $ignoreAdd = ''
-$first = Install-VirtualHidTrust $root
+$first = Install-VirtualDriverTrust $Kind $root
 if ($first -cne $one[0] -or $certs.Count -ne 2 -or [Convert]::ToBase64String($cat.ToArray()) -cne $one[1]) {
     throw 'Incorrect first installation'
 }
-Assert-Refused { Install-VirtualHidTrust $root } '*已存在*'
+Assert-Refused { Install-VirtualDriverTrust $Kind $root } '*已存在*'
 if ($ledger.Count -ne 1 -or $certs.Count -ne 2) { throw 'Pre-existing certificate was changed' }
 $changedPublisher = $existing
 foreach ($changedField in 'HasPrivateKey','RawData') {
     $changedValue = if ($changedField -eq 'HasPrivateKey') { $true } else { [Convert]::FromBase64String($two[0]) }
-    Assert-Refused { Remove-VirtualHidTrust } '*归属已改变*'
+    Assert-Refused { Remove-VirtualDriverTrust $Kind } '*归属已改变*'
     if ($ledger.Count -ne 1 -or $certs.Count -ne 2) { throw 'Changed certificate was removed' }
 }
 $changedPublisher = ''
 $ignoreRemoval = $existing
-Assert-Refused { Remove-VirtualHidTrust -Certificate $first } '*未能移除*'
+Assert-Refused { Remove-VirtualDriverTrust $Kind -Certificate $first } '*未能移除*'
 if ($ledger.Count -ne 1 -or $certs.Count -ne 1 -or !$certs.ContainsKey($existing)) {
     throw 'A remaining publisher lost its cleanup record'
 }
 $ignoreRemoval = ''
-Remove-VirtualHidTrust
+Remove-VirtualDriverTrust $Kind
 if ($ledger.Count -or $certs.Count -or $registered) { throw 'Publisher cleanup retry failed' }
-$first = Install-VirtualHidTrust $root
+$first = Install-VirtualDriverTrust $Kind $root
 $payload = $two
-$second = Install-VirtualHidTrust $root
+$second = Install-VirtualDriverTrust $Kind $root
 if ($ledger.Count -ne 2 -or $certs.Count -ne 4) { throw 'Missing upgrade certificates' }
-Remove-VirtualHidTrust -Certificate $second
-Remove-VirtualHidTrust -Certificate $second
+Remove-VirtualDriverTrust $Kind -Certificate $second
+Remove-VirtualDriverTrust $Kind -Certificate $second
 if ($ledger.Count -ne 1 -or $certs.Count -ne 2) { throw 'Removed an earlier certificate with the same subject' }
 
 $id = @($ledger.Keys)[0]
 $ledger[$id] = $second
-Assert-Refused { Remove-VirtualHidTrust } '*证书记录与证书不一致*'
+Assert-Refused { Remove-VirtualDriverTrust $Kind } '*证书记录与证书不一致*'
 $ledger[$id] = $first
-$unrelated = Read-VirtualHidCertificate $second
+$unrelated = Read-VirtualDriverCertificate $Kind $second
 $certs["Cert:\LocalMachine\Root\$($unrelated.Thumbprint)"] = $unrelated
 $failRemoval = "Cert:\LocalMachine\Root\$id"
-Assert-Refused { Remove-VirtualHidTrust } '*Removal failed*'
+Assert-Refused { Remove-VirtualDriverTrust $Kind } '*Removal failed*'
 if ($ledger.Count -ne 1 -or $certs.Count -ne 2) { throw 'Interrupted cleanup lost ownership' }
 $failRemoval = ''
 $ignoreRemoval = "Cert:\LocalMachine\Root\$id"
-Assert-Refused { Remove-VirtualHidTrust } '*未能移除*'
+Assert-Refused { Remove-VirtualDriverTrust $Kind } '*未能移除*'
 if ($ledger.Count -ne 1 -or $certs.Count -ne 2 -or !$registered) { throw 'Silent removal failure lost ownership' }
 $ignoreRemoval = ''
-Remove-VirtualHidTrust
-Remove-VirtualHidTrust
-Remove-VirtualHidCatalog $root
+Remove-VirtualDriverTrust $Kind
+Remove-VirtualDriverTrust $Kind
+Remove-VirtualDriverCatalog $Kind $root
 if ($certs.Count -ne 1 -or $registered -or $ledger.Count -or $cat -or !$certs.ContainsValue($unrelated)) {
     throw 'Did not preserve unrelated certificate on uninstall'
 }
 $unrelated.Dispose()
-Write-Output 'Virtual HID trust tests passed.'
+Write-Output "Virtual $Kind trust tests passed."

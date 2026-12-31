@@ -4,6 +4,7 @@ module;
 #include <timeapi.h>
 #include <QHostAddress>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QSslSocket>
 #include <QUuid>
@@ -12,6 +13,7 @@ module kivovik.session;
 
 import :state;
 import :regional_rectangles;
+import :screen_settings;
 import :reconnect_plan;
 import :identity;
 import :stream_log;
@@ -82,7 +84,8 @@ std::optional<VideoSettings> readVideoSettings(const QJsonObject& message)
             settings.virtualDisplay = VirtualDisplayMode{value.value("refreshMilliHz").toInt(-1),
                 value.value("bitsPerChannel").toInt(-1), value.value("hdr").toBool(), value.value("privacy").toBool()};
         }
-        if (validVideoSettings(settings) && (settings.virtualDisplay || *display == DisplayResolution{}
+        if (session_detail::readScreenSettings(message, settings) && validVideoSettings(settings)
+            && (settings.virtualDisplay || *display == DisplayResolution{}
             || validVideoSize(display->width, display->height))) return settings;
     }
     return {};
@@ -102,6 +105,7 @@ QJsonObject videoSettingsJson(const VideoSettings& settings)
         result.insert("virtualDisplay", QJsonObject{{"refreshMilliHz", mode.refreshMilliHz},
             {"bitsPerChannel", mode.bitsPerChannel}, {"hdr", mode.hdr}, {"privacy", mode.privacy}});
     }
+    session_detail::writeScreenSettings(result, settings);
     return result;
 }
 }
@@ -291,6 +295,7 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
         }
         peerDesktopUpdates = message.value("desktopUpdates").toBool();
         peerDesktopModes = peerDesktopUpdates && message.value("desktopModes").toBool();
+        peerScreenTabs = message.value("screenTabs").toBool();
         keepDesktopInput = inStream() && peerDesktopUpdates && message.value("keepDesktopInput").toBool();
         desktopStarted = true;
         if (view.signInDesktop || inStream()) publishSignIn();
@@ -323,6 +328,7 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
                                 message.value("amfHevcRoi").toBool(), message.value("virtualDisplay").toBool(),
                                 message.value("signInOnly").toBool(), message.value("wgc").toBool(true),
                                 message.value("selectEncodeSkipping").toBool()};
+        if (!readScreenList(message.value("screens"), caps)) return false;
         for (const auto& value : modes) {
             const auto mode = readResolution(value);
             if (!mode || *mode == DisplayResolution{}) return false;
@@ -333,7 +339,7 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
             const bool automatic = message.value("autoCodec").toBool();
             if (!initialVideo || !selected || (automatic && !automaticCodecDecoders)
                 || *selected != selectVideoPreferences(*initialVideo, caps, automatic,
-                                                       view.videoSettings.virtualDisplay.has_value())) return false;
+                                                       view.videoSettings.hasVirtualOutputs() || view.videoSettings.screen.physical())) return false;
             initialNativeOffer = message.value("initialPairedRetry").toBool() && selected->native444
                 ? selected : std::nullopt;
             // Older hosts ignore autoCodecDecoders. Apply the local default once their first settings settle.
@@ -352,6 +358,13 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
         const auto parsed = readVideoSettings(message);
         if (parsed && view.videoCapabilities && supportedVideoSettings(*view.videoCapabilities, *parsed)) {
             const auto& settings = *parsed;
+            if (view.signInDesktop && settings.screen != ScreenId{} && screenChanged(view.videoSettings, settings)
+                && !selectedVirtualPrimary(*view.videoCapabilities, settings)
+                && !(settings.screen == view.videoSettings.screen && view.videoSettings.virtualDisplay
+                    && view.videoSettings.virtualDisplay->privacy && settings.virtualDisplay)) {
+                sendControl({{"type", "videoSettingsResult"}, {"applied", false}, {"error", "登录期间仅可调整虚拟主屏。"}});
+                return true;
+            }
             const bool retryHardware = settings.preference == EncoderPreference::automatic
                 && message.value("retryHardware").toBool();
             const bool initialRetry = message.value("initialPairedRetry").toBool();
@@ -364,6 +377,8 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
             if (settings == view.videoSettings && !retryHardware)
                 sendControl({{"type", "videoSettingsResult"}, {"applied", true}});
             else {
+                if (screenChanged(view.videoSettings, settings) && !view.videoCapabilities->screens.empty())
+                    resetSource();
                 requestedVideo = settings;
                 explicitVideoRequest = !initialRetry;
             }
@@ -376,7 +391,16 @@ bool session_detail::Context::handleVideoControl(const QString& type, const QJso
         && message.value("applied").isBool()) {
         const bool applied = message.value("applied").toBool();
         // Cursor packets follow the host's TLS result, not the later presentation confirmation.
-        if (applied) peerLocalCursor = requestedVideo->localCursor;
+        if (applied) {
+            peerLocalCursor = requestedVideo->localCursor;
+            if (screenChanged(view.videoSettings, *requestedVideo) && view.videoCapabilities
+                && !view.videoCapabilities->screens.empty()) {
+                const auto first = message.value("screenFirstFrame").toInteger();
+                if (first <= 0 || !std::in_range<std::uint32_t>(first)) return false;
+                view.screenFirstFrame = std::uint32_t(first);
+                view.cursor.reset();
+            }
+        }
         if (!applied && retryPaired444()) return true;
         if (!applied && hostUsingUnconfirmedNative) {
             // The host is still sending the native stream that the controller could not display.
@@ -458,6 +482,7 @@ void session_detail::Context::startDesktop()
     start.insert("decodePaired444", static_cast<int>(hardwareDecoders.paired444Codecs & extendedPairedCodecs));
     start.insert("desktopUpdates", true);
     start.insert("desktopModes", true);
+    start.insert("screenTabs", true);
     start.insert("keepDesktopInput", true);
     start.insert("decodeRegional444", true);
     advertisedRegionalRects = hardwareDecoders.paired444Codecs & decoderFormats & session_detail::RegionalRectangles::codecs;
@@ -507,7 +532,7 @@ void Session::setDecoderCapabilities(std::uint32_t formats, HardwareDecoderCapab
     }
     const auto current = impl->view.videoSettings;
     if (current.chroma444 && !supportedVideoSettings(*caps, current)) {
-        auto fallback = selectVideoPreferences(current, *caps);
+        auto fallback = selectVideoPreferences(current, *caps, false, true);
         // A decoder change is not a new connection. Only the user may leave an active private screen.
         fallback.display = current.display;
         fallback.virtualDisplay = current.virtualDisplay;
@@ -526,6 +551,10 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
     const bool resumed = impl->view.videoCapabilities.has_value();
     if (resumed && !impl->peerDesktopModes
         && (!impl->view.videoCapabilities->signInOnly || !impl->peerDesktopUpdates || capabilities.signInOnly)) return;
+    if (!impl->peerScreenTabs || capabilities.screens.size() > maxPhysicalScreens
+        || std::ranges::count(capabilities.screens, true, &ScreenInfo::primary) != 1)
+        capabilities.screens.clear();
+    session_detail::retainPhysicalScreens(capabilities, impl->view, impl->requestedVideo);
     capabilities.signInOnly &= impl->peerDesktopUpdates;
     capabilities.hardwareCodecs &= impl->peerDecoderFormats;
     capabilities.paired444Codecs &= impl->peerDecoder444 & capabilities.hardwareCodecs;
@@ -550,6 +579,7 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
                        {"virtualDisplay", capabilities.canUseVirtualDisplay},
                        {"amfRoi", capabilities.supportsAmfRoi(VideoCodec::h264)},
                        {"amfHevcRoi", capabilities.supportsAmfRoi(VideoCodec::hevc)}};
+    if (!capabilities.screens.empty()) offer.insert("screens", session_detail::screenList(capabilities));
     // A device switch can change capture modes or the available GPU. A manual request which is
     // already in flight still owns its result. Never overwrite it with the original preference.
     if (resumed && impl->requestedVideo && !supportedVideoSettings(capabilities, *impl->requestedVideo))
@@ -564,7 +594,7 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
             capabilities.hardwareDecoders = *impl->automaticCodecDecoders;
             offer.insert("autoCodec", true);
         }
-        const bool retained = impl->view.videoSettings.virtualDisplay.has_value();
+        const bool retained = impl->view.videoSettings.hasVirtualOutputs() || impl->view.videoSettings.screen.physical();
         const auto selected = selectVideoPreferences(*impl->initialVideo, capabilities,
                                                      impl->automaticCodecDecoders.has_value(), retained);
         const auto settings = videoSettingsJson(selected);
@@ -575,6 +605,14 @@ void Session::publishVideoCapabilities(VideoCapabilities capabilities)
             {"requested", videoSettingsJson(*impl->initialVideo)}, {"selected", settings}});
         if (selected != impl->view.videoSettings || (!resumed && retained))
             impl->requestedVideo = selected;
+    }
+    // Preserve the selected mode if the combined screen list and resolution list exceed one control record.
+    if (QJsonDocument(offer).toJson(QJsonDocument::Compact).size() >= maxMessageBytes) {
+        const auto selected = impl->requestedVideo.value_or(impl->view.videoSettings).display;
+        std::erase_if(capabilities.resolutions, [&](auto mode) { return mode != selected; });
+        modes = {};
+        for (const auto mode : capabilities.resolutions) modes.append(resolutionJson(mode));
+        offer.insert("resolutions", modes);
     }
     impl->sendControl(std::move(offer));
     impl->view.videoCapabilities = std::move(capabilities);
@@ -630,7 +668,11 @@ void Session::confirmVideoChroma(VideoCodec codec, bool chroma444, bool native44
 void Session::resolveVideoSettings(bool applied, std::string error)
 {
     if (impl->view.state != SessionState::hosting || !impl->requestedVideo) return;
+    QJsonObject result{{"type", "videoSettingsResult"}, {"applied", applied},
+                       {"error", QString::fromStdString(error).left(512)}};
     if (applied) {
+        if (impl->peerScreenTabs && screenChanged(impl->view.videoSettings, *impl->requestedVideo))
+            result.insert("screenFirstFrame", qint64(std::uint32_t(nextVideoFrameNumber(impl->frameNumber))));
         if (impl->view.videoSettings.localCursor != impl->requestedVideo->localCursor)
             impl->lastCursorHandle = std::numeric_limits<std::uintptr_t>::max();
         impl->view.videoSettings = *impl->requestedVideo;
@@ -643,8 +685,7 @@ void Session::resolveVideoSettings(bool applied, std::string error)
     if (impl->initialVideo && !impl->frameNumber) recordStreamEvent(true, impl->view.traceId,
         {{"event", "startup_settings_result"}, {"applied", applied}, {"settings", videoSettingsJson(*impl->requestedVideo)}});
     impl->requestedVideo.reset();
-    impl->sendControl({{"type", "videoSettingsResult"}, {"applied", applied},
-                       {"error", QString::fromStdString(error).left(512)}});
+    impl->sendControl(std::move(result));
 }
 
 void Session::setVideoPaused(bool paused)

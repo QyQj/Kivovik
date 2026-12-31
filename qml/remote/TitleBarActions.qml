@@ -55,16 +55,18 @@ RowLayout {
     TitleBarButton {
         id: resolutionButton
         objectName: "resolutionButton"
+        readonly property bool loginPrimary: !!actions.options.signInDesktop && !!actions.options.screens?.length
         readonly property var mode: actions.options.resolutions.find(option => option.value === actions.options.display)
         readonly property string modeLabel: mode?.label || actions.options.display || qsTr("—")
         text: {
+            if (loginPrimary) return qsTr("主屏")
             if (mode && mode.width === 0 && mode.height === 0)
                 return qsTr("跟随被控机")
             if (actions.denseValues && mode)
                 return qsTr("%1×%2").arg(mode.width).arg(mode.height)
             return modeLabel
         }
-        hint: actions.options.virtualDisplay
+        hint: loginPrimary ? qsTr("登录期间显示主屏") : actions.options.virtualDisplay
               ? qsTr("%1 · %2 · %3 Hz · %4 %5 位").arg(actions.options.privacy ? qsTr("隐私模式") : qsTr("虚拟屏"))
                   .arg(modeLabel).arg(actions.options.refreshMilliHz / 1000)
                   .arg(actions.options.hdr ? qsTr("HDR") : qsTr("SDR")).arg(actions.options.bitsPerChannel)
@@ -73,6 +75,8 @@ RowLayout {
         compact: actions.hideValues
         dense: actions.denseValues
         enabled: actions.settingsAvailable && actions.options.resolutions.length > 0
+                 && (actions.options.canChangeResolution !== false
+                     || (!!actions.options.virtualDisplay && actions.options.canConfigureVirtual !== false))
         menu: ResolutionMenu { id: resolution; bridge: actions.bridge }
     }
     TitleBarButton {

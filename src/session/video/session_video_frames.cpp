@@ -24,13 +24,6 @@ constexpr unsigned char hardwareFlag = 0x10;
 constexpr unsigned char localCursorFlag = 0x20;
 // v19 retains the 24-byte header. This tag distinguishes gap diagnostics from ordinary prep timing.
 constexpr std::uint32_t sourceGapTag = 0x8000'0000u;
-
-qint64 nextVideoFrameNumber(qint64 number)
-{
-    ++number;
-    if (!static_cast<std::uint32_t>(number)) ++number;
-    return number;
-}
 }
 
 std::optional<EncodedVideoFrame> session_detail::Context::receiveFrame(stream::TransportFrame record)

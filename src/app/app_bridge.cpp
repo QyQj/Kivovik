@@ -5,7 +5,6 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QSettings>
-#include <QStandardPaths>
 #include <QTimer>
 #include <QVariant>
 
@@ -20,6 +19,7 @@ import kivovik.startup;
 import kivovik.desktop_item;
 import kivovik.desktop_presentation;
 import kivovik.video_preferences;
+import kivovik.screen_tabs;
 import kivovik.connection_metrics;
 import kivovik.rate_guidance;
 import kivovik.remote_input;
@@ -89,6 +89,7 @@ class AppBridge : public QObject {
     Q_PROPERTY(bool allowRenderSkipping READ allowRenderSkipping WRITE setAllowRenderSkipping NOTIFY frameSkippingChanged)
     Q_PROPERTY(QVariantMap videoOptions READ videoOptions NOTIFY videoOptionsChanged)
     Q_PROPERTY(bool videoSettingsPending READ videoSettingsPending NOTIFY statusChanged)
+    Q_PROPERTY(bool screenChangePending READ screenChangePending NOTIFY statusChanged)
     Q_PROPERTY(QString videoSettingsNotice READ videoSettingsNotice NOTIFY statusChanged)
 
 public:
@@ -340,7 +341,8 @@ public:
         options.insert("customMbps", customBitrateMbps(preferences, view.videoSettings));
         return options;
     }
-    bool videoSettingsPending() const { return view.videoSettingsPending; }
+    bool videoSettingsPending() const { return view.videoSettingsPending || switchingScreen; }
+    bool screenChangePending() const { return switchingScreen; }
     QString videoSettingsNotice() const { return QString::fromStdWString(view.videoSettingsMessage); }
     QQuickItem* desktopItem() const { return desktop.item(); }
 
@@ -450,7 +452,7 @@ public:
         refreshStatus();
     }
 
-    Q_INVOKABLE void enterSurface() { input.enterSurface(); }
+    Q_INVOKABLE void enterSurface() { if (!switchingScreen) input.enterSurface(); }
     Q_INVOKABLE void release() { input.release(); }
 
     Q_INVOKABLE void observeDisplay(QQuickWindow* window, QQuickItem* area,
@@ -493,22 +495,39 @@ public:
         requestVideoSettings(settings);
     }
 
-    Q_INVOKABLE void changeVirtualDisplay(int width, int height, int refreshMilliHz, int bitsPerChannel,
-                                          bool hdr, bool privacy)
+    Q_INVOKABLE void selectRemoteScreen(int number, int slot)
     {
-        auto settings = view.videoSettings;
-        settings.display = {width, height};
-        settings.virtualDisplay = VirtualDisplayMode{refreshMilliHz, bitsPerChannel, hdr, privacy};
-        if (view.videoCapabilities && supportedVideoSettings(*view.videoCapabilities, settings))
-            requestVideoSettings(settings);
+        requestScreenSettings(ScreenTabs(view).select(number, slot));
+    }
+
+    Q_INVOKABLE void replacePhysicalScreen() { requestScreenSettings(ScreenTabs(view).replace()); }
+    Q_INVOKABLE void removeVirtualDisplay() { requestScreenSettings(ScreenTabs(view).remove()); }
+
+    Q_INVOKABLE void addVirtualDisplay(int width, int height, int refreshMilliHz, int bitsPerChannel,
+                                      bool hdr, bool privacy)
+    {
+        requestScreenSettings(ScreenTabs(view).configure({width, height},
+            {refreshMilliHz, bitsPerChannel, hdr, privacy}, true));
+    }
+
+    Q_INVOKABLE void changeVirtualDisplay(int width, int height, int refreshMilliHz, int bitsPerChannel,
+                                         bool hdr, bool privacy)
+    {
+        requestScreenSettings(ScreenTabs(view).configure({width, height},
+            {refreshMilliHz, bitsPerChannel, hdr, privacy}, false));
     }
 
     Q_INVOKABLE void changeVideoResolution(int width, int height)
     {
         auto settings = view.videoSettings;
-        settings.display = {width, height};
-        settings.virtualDisplay.reset();
-        requestVideoSettings(settings);
+        if (!width && !height && settings.hasVirtualOutputs()) {
+            settings.outputs = {};
+            settings.selectScreen({});
+            requestScreenSettings(settings);
+        } else if (ScreenTabs(view).canChangeResolution()) {
+            settings.display = {width, height};
+            requestVideoSettings(settings);
+        }
     }
 
     Q_INVOKABLE void changeVideoBitrate(int megabitsPerSecond, bool custom)
@@ -644,12 +663,12 @@ private:
     bool previousVideoEncrypted = true;
     std::optional<std::pair<VideoSettings, VideoPreferenceChange>> pendingPreferences;
     bool applyInitialPreferences = false;
+    bool switchingScreen = false;
     const bool loopback = sign_in::bootOwner() && sign_in::localConnectionsOnly();
     bool trayStartup = startup::trayStartupEnabled();
     bool unattended = sign_in::bootOwner() && sign_in::bootEnabled();
     bool installing = false;
-    QSettings preferences = openClientPreferences(QString::fromStdWString(startup::preferencesDirectory()),
-        startup::installedRuntime() ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) : QString{});
+    QSettings preferences = openClientPreferences();
     const QString savedAddress = preferences.value("connection/address").toString();
 
     SessionState videoState = SessionState::idle;
@@ -693,9 +712,19 @@ private:
         return selectEncoderMode(settings, *view.videoCapabilities, savedVideoCodec(preferences));
     }
 
+    void requestScreenSettings(const VideoSettings& settings)
+    {
+        if (!controlAvailable() || videoSettingsPending() || !view.videoCapabilities
+            || settings == view.videoSettings || !supportedVideoSettings(*view.videoCapabilities, settings)) return;
+        release();
+        view = session.call([settings](Session& current) { current.requestVideoSettings(settings); });
+        switchingScreen = view.videoSettingsPending;
+        refreshStatus();
+    }
+
     void requestVideoSettings(VideoSettings settings, VideoPreferenceChange change = VideoPreferenceChange::settings)
     {
-        if (view.videoSettingsPending) return;
+        if (videoSettingsPending()) return;
         if (view.videoCapabilities) settings.selectChromaPath(*view.videoCapabilities);
         if (settings.roiEnabled && !validVideoSettings(settings)) settings.roiEnabled = false;
         const auto before = view.videoSettings;
@@ -809,6 +838,12 @@ private:
             release();
         }
 
+        if (switchingScreen && (!controlAvailable() || !view.videoSettingsPending)) {
+            // The acknowledgement can arrive before the new screen is visible.
+            const auto swapped = std::uint32_t(session.controllerProgress().swappedFrame.load(std::memory_order_relaxed));
+            switchingScreen = controlAvailable() && view.videoSettingsMessage.empty() && view.screenFirstFrame
+                && (!swapped || std::int32_t(swapped - view.screenFirstFrame) < 0);
+        }
         if (!view.videoSettingsPending && pendingPreferences) {
             const auto [before, change] = *std::exchange(pendingPreferences, {});
             if (controlling() && view.videoSettingsMessage.empty() && before != view.videoSettings)
@@ -832,7 +867,7 @@ private:
                              adaptiveAudio(), audioPreference(),
                              recoveryStage(), reconnectAttempts(), recoverySeconds(), desktopLoadingStage(),
                              gameMouse(), mouseBackend(), cursorTurnAvailable(), rawTurnAvailable(), cursorRendering(), inputNotice(),
-                             videoSettingsPending(), videoSettingsNotice()};
+                             videoSettingsPending(), switchingScreen, videoSettingsNotice()};
         if (previousVideoCapabilities != view.videoCapabilities || previousVideoSettings != view.videoSettings
             || previousVideoEncrypted != view.videoEncrypted) {
             previousVideoEncrypted = view.videoEncrypted;
@@ -921,6 +956,7 @@ private:
             refreshStatus();
         }
         if (!resolving) {
+            if (switchingScreen && !view.videoSettingsPending) refreshStatus();
             input.takeInputWhenReady();
             refreshConnectionMetrics();
             presentation.sampleDesktopStats(input.surfaceCursorStyle());
@@ -936,7 +972,7 @@ private:
                 }
                 if (rateGuidance.observe(view))
                     emit rateWarning(view.hostTargetBps / 1e6, qRound(view.videoSettings.bitrate / 1e6));
-                if (!view.videoSettingsPending) {
+                if (!videoSettingsPending()) {
                     if (const auto mbps = rateGuidance.choose(now)) {
                         auto selected = view.videoSettings;
                         selected.bitrate = *mbps * 1'000'000;

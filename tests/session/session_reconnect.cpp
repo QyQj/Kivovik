@@ -233,9 +233,10 @@ void checkSessionReconnect()
     controller.confirmRecoveryFrame(controller.status().traceId, receive());
     require(controller.status().recovery == RecoveryStage::none, "Present the new host before taking input");
     capture(controller, host);
-    require(controller.status().lockKeysRevision != 0, "Renegotiate the lock-key state after upgrade");
+    require(controller.status().syncLockKeys && controller.status().keyboardRevision,
+            "Renegotiate the lock-key state after upgrade");
     locksAtFirstKey = -1;
-    controller.sendInput({InputKind::lockKeys, 3, 0, controller.status().lockKeysRevision});
+    controller.sendInput({InputKind::lockKeys, 3, 0, controller.status().keyboardRevision});
     controller.sendInput({InputKind::keyDown, 0x1e});
     waitFor(controller, host, [&] { return keyHeld.load(); }, "Type immediately after resynchronizing Caps and Num");
     require(locksAtFirstKey == 3, "Apply both toggles before the first letter on the new desktop");
