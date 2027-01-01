@@ -54,10 +54,22 @@ ApplicationWindow {
         }
     }
 
-    Remote.RemoteWindow { objectName: "remoteWindow"; bridge: root.appBridge }
+    Remote.RemoteWindow {
+        id: remote
+        objectName: "remoteWindow"
+        bridge: root.appBridge
+    }
     ConnectionPage {
         anchors.fill: parent
         bridge: root.appBridge
+        objectName: "connectionPage"
         tray: root.systemTray
+        remoteVisible: remote.visible && remote.visibility !== Window.Minimized
+        onDesktopRequested: {
+            if (!root.appBridge.controlling && !root.appBridge.recoveryStage) return
+            if (!remote.visible || remote.visibility === Window.Minimized) remote.showNormal()
+            remote.raise()
+            remote.requestActivate()
+        }
     }
 }

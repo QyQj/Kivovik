@@ -25,6 +25,11 @@ Item {
     QtObject {
         id: bridge
         property bool connected: false
+        property bool connecting: false
+        property string approvalText: ""
+        property string peerId: ""
+        property bool previewAvailable: false
+        property string statusPlacement: "title"
         property bool controlling: false
         property string recoveryStage: ""
         property int reconnectAttempts: 0
@@ -58,7 +63,7 @@ Item {
         property string audioStatus: ""
         property bool adaptiveAudio: false
         property int audioPreference: 1
-        property bool busy: connected || pairing || authorizing
+        property bool busy: connected || connecting || pairing || authorizing
         property bool allowDecodeSkipping: true
         property bool allowRenderSkipping: true
         property bool videoSettingsPending: false
@@ -219,6 +224,10 @@ Item {
         property var remote
         function init() {
             bridge.connected = false
+            bridge.connecting = false
+            bridge.peerId = bridge.approvalText = ""
+            bridge.previewAvailable = false
+            bridge.statusPlacement = "title"
             bridge.controlling = false
             bridge.fileDragAvailable = false
             bridge.files.preview = []
@@ -267,7 +276,14 @@ Item {
             compare(tray.active, true)
             compare(tray.sharing, !controller)
         }
+        function openSettings() {
+            const settings = findChild(main, "settingsButton")
+            verify(!!settings)
+            mouseClick(settings)
+            tryVerify(() => findChild(main, "listenSwitch")?.visible === true)
+        }
         function test_applicationVersion() {
+            openSettings()
             const version = findChild(main, "applicationVersion")
             verify(!!version, "Object exists")
             const original = Qt.application.version
@@ -282,6 +298,7 @@ Item {
             }
         }
         function test_startupOnConnectionPage() {
+            openSettings()
             const control = findChild(main, "startupSwitch")
             const listening = findChild(main, "listenSwitch")
             verify(!!control && !!listening)
@@ -312,6 +329,7 @@ Item {
             bridge.listening = false
         }
         function test_unattendedIndependentOfStartup() {
+            openSettings()
             const control = findChild(main, "startupSwitch")
             const listening = findChild(main, "listenSwitch")
             const unattended = findChild(main, "unattendedSwitch")
@@ -345,6 +363,7 @@ Item {
             compare(unattended.checked, false)
         }
         function test_startupSwitchesAtMinimumWidth() {
+            openSettings()
             verify(waitForRendering(main.contentItem))
             main.width = main.minimumWidth
             tryCompare(main.contentItem, "width", main.minimumWidth)
@@ -356,11 +375,13 @@ Item {
                     const left = item.mapToItem(main.contentItem, 0, 0).x
                     if (left < 0 || left + item.width > main.width) return false
                 }
-                return (startup.y + startup.height <= listening.y || startup.x + startup.width <= listening.x)
-                    && listening.x + listening.width <= unattended.x
+                const rows = [startup, listening, unattended].map(item => item.mapToItem(main.contentItem, 0, 0).y)
+                rows.sort((a, b) => a - b)
+                return rows[1] - rows[0] >= listening.height && rows[2] - rows[1] >= unattended.height
             })
         }
         function test_rejectedListening() {
+            openSettings()
             const control = findChild(main, "listenSwitch")
             verify(!!control, "Object exists")
             bridge.refuseListening = true

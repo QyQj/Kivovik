@@ -27,6 +27,7 @@ public:
     bool ready() const;
     QQuickWindow* window() const;
     bool hasFrame() const;
+    bool hasUserFrame() const;
     bool usesLocalCursor() const;
     QSize sourceSize() const;
     QString loadingStage() const;

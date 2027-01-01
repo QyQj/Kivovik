@@ -139,12 +139,20 @@ qt_add_qml_module(Kivovik
     URI Kivovik
     QML_FILES
         qml/Main.qml
+        qml/MainNavigation.qml
+        qml/DiscoveryPage.qml
+        qml/DeviceDetails.qml
+        qml/DesktopPreview.qml
+        qml/SettingsPage.qml
+        qml/SettingRow.qml
         qml/ConnectionPage.qml
         qml/ConnectionSection.qml
         qml/ConnectionSessionCard.qml
+        qml/ConnectionApprovalDialog.qml
         qml/PairedDeviceRow.qml
         qml/remote/RemoteWindow.qml
         qml/remote/ScreenTabs.qml
+        qml/remote/ConnectionIllustration.qml
         qml/remote/ActivityIcon.qml
         qml/remote/ConnectionStatusBar.qml
         qml/remote/ConnectionAlertButton.qml
@@ -178,6 +186,9 @@ qt_add_qml_module(Kivovik
         qml/remote/TitleBarActions.qml
         qml/remote/RemoteTitleBar.qml
         qml/remote/StreamDebugPanel.qml
+    RESOURCES
+        qml/DeviceMonitor.svg
+        qml/DeviceLaptop.svg
 )
 set_property(TARGET Kivovik PROPERTY CXX_SCAN_FOR_MODULES ON)
 

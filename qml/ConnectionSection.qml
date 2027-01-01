@@ -1,24 +1,17 @@
 import QtQuick
-import QtQuick.Controls
-import QtQuick.Layouts
+import QtQuick.Controls.FluentWinUI3
 
 Frame {
     id: section
     required property string heading
-    default property alias content: body.data
-    padding: 20
+    readonly property bool dark: palette.window.hslLightness < 0.5
+    padding: 16
     Accessible.role: Accessible.Grouping
     Accessible.name: heading
 
-    ColumnLayout {
-        id: body
-        anchors.fill: parent
-        spacing: 16
-        Label {
-            text: section.heading
-            font.pointSize: section.font.pointSize * 1.25
-            font.weight: Font.DemiBold
-            Accessible.ignored: true
-        }
+    background: Rectangle {
+        radius: 8
+        border.color: section.dark ? "#16ffffff" : "#1a151d33"
+        color: section.dark ? "#0dffffff" : "#ceffffff"
     }
 }

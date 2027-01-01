@@ -36,6 +36,7 @@ struct DesktopPresentation::Impl : QObject {
     bool ready() const { return displayReady; }
     QQuickWindow* window() const { return remoteDisplay; }
     bool hasFrame() const { return !desktopItem.frameSize().isEmpty(); }
+    bool hasUserFrame() const { return userFrame && hasFrame(); }
     bool usesLocalCursor() const { return displayedLocalCursor; }
     QSize sourceSize() const { return displayedSourceSize; }
     QString loadingStage() const;
@@ -70,6 +71,8 @@ private:
     quint64 videoEpoch = 0;
     bool videoBusy = false;
     bool remoteMinimized = false;
+    bool signInStream = false;
+    bool userFrame = false;
     bool waitingForKeyFrame = true;
     VideoClock::time_point lastFpsSample{};
     VideoClock::time_point lastDesktopFrame{};
@@ -315,6 +318,7 @@ bool DesktopPresentation::Impl::setMinimized(bool minimized)
 {
     if (remoteMinimized == minimized) return false;
     remoteMinimized = minimized;
+    if (minimized) userFrame = false;
     updateWindowObservation();
     publishCodecLoad(true);
     if (controlling()) {
@@ -369,6 +373,7 @@ void DesktopPresentation::Impl::requestDecoderRefresh(std::string_view reason)
 void DesktopPresentation::Impl::resetVideo()
 {
     currentSurfaceCursor.clear();
+    signInStream = view.signInDesktop;
     updateWindowObservation();
     ++videoEpoch;
     lastIdrRequest = {};
@@ -447,6 +452,8 @@ void DesktopPresentation::Impl::reportFrame(const PresentationTiming& timing, st
 void DesktopPresentation::Impl::decodeDesktop(EncodedVideoFrame frame)
 {
     if (remoteMinimized) return;
+    // After unlock the sign-in image can remain visible until the new stream starts.
+    if (frame.streamStart || view.signInDesktop) signInStream = view.signInDesktop;
     if (frame.streamStart || frame.bytes.empty()) {
         ++videoEpoch;
         videoBusy = false;
@@ -674,7 +681,9 @@ void DesktopPresentation::Impl::presentDesktop(DecodedVideoFrame image, VideoCod
     const bool decoderChanged = displayedHardwareDecode != image.hardwareDecoded || displayedGpuTexture != gpuTexture;
     displayedHardwareDecode = image.hardwareDecoded;
     displayedGpuTexture = gpuTexture;
-    const bool statusChanged = !hasFrame() || displayedLocalCursor != localCursor;
+    const bool nextUserFrame = !view.signInDesktop && !signInStream;
+    const bool statusChanged = !hasFrame() || displayedLocalCursor != localCursor || userFrame != nextUserFrame;
+    userFrame = nextUserFrame;
     displayedLocalCursor = localCursor;
     displayedCodec = codec;
     displayedChroma444 = chroma444;
@@ -839,6 +848,7 @@ void DesktopPresentation::Impl::clearDesktop(const QString& message)
     publishCodecLoad(true);
     displayedLocalCursor = false;
     displayedSourceSize = {};
+    userFrame = false;
     if (hasFrame()) desktopItem.setFrame({});
     setFrameMessage(message);
     if (!videoStats.isEmpty()) {
@@ -862,6 +872,7 @@ bool DesktopPresentation::minimized() const { return impl->minimized(); }
 bool DesktopPresentation::ready() const { return impl->ready(); }
 QQuickWindow* DesktopPresentation::window() const { return impl->window(); }
 bool DesktopPresentation::hasFrame() const { return impl->hasFrame(); }
+bool DesktopPresentation::hasUserFrame() const { return impl->hasUserFrame(); }
 bool DesktopPresentation::usesLocalCursor() const { return impl->usesLocalCursor(); }
 QSize DesktopPresentation::sourceSize() const { return impl->sourceSize(); }
 QString DesktopPresentation::loadingStage() const { return impl->loadingStage(); }

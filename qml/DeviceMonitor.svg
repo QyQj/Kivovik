@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="84" viewBox="0 0 100 84">
+  <defs>
+    <linearGradient id="sea" x2="1" y2="1">
+      <stop stop-color="#63eaff"/><stop offset=".52" stop-color="#1380f7"/><stop offset="1" stop-color="#282bac"/>
+    </linearGradient>
+    <linearGradient id="screenBlue" x1="0" y1="1" x2=".85" y2=".15">
+      <stop stop-color="#2431c1"/><stop offset=".6" stop-color="#3676ff"/><stop offset="1" stop-color="#39cfff"/>
+    </linearGradient>
+    <linearGradient id="silver" x2="0" y2="1">
+      <stop stop-color="#838e9b"/><stop offset="1" stop-color="#d1d7df"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="50" cy="78" rx="34" ry="3" fill="#001446" opacity=".1"/>
+  <path d="M41 58h18l2 16H39Z" fill="url(#silver)"/>
+  <rect x="29" y="73" width="42" height="5" rx="2" fill="#9faab8"/>
+  <rect x="2" y="6" width="96" height="59" rx="5" fill="#30394b"/>
+  <g transform="translate(5 9) scale(1.125)">
+    <path fill="url(#sea)" d="M0 0h80v48H0z"/>
+    <path fill="#bbeaff" d="M0 0h62C25 1 42 44 0 41Z"/>
+    <path fill="url(#screenBlue)" d="M0 47C48 45 19 4 80 4v44H0Z"/>
+    <path d="M8 48C56 39 48 8 80 9v39" fill="url(#sea)"/>
+    <path fill="#0b38c3" opacity=".68" d="M38 48C62 41 57 29 80 22v26Z"/>
+  </g>
+</svg>

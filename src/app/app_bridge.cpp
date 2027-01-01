@@ -37,6 +37,11 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(QString discoveryText READ discoveryText NOTIFY devicesChanged)
     Q_PROPERTY(QString peerName READ peerName NOTIFY statusChanged)
+    Q_PROPERTY(QString peerId READ peerId NOTIFY statusChanged)
+    Q_PROPERTY(bool connecting READ connecting NOTIFY statusChanged)
+    Q_PROPERTY(QString approvalText READ approvalText NOTIFY statusChanged)
+    Q_PROPERTY(bool previewAvailable READ previewAvailable NOTIFY previewAvailableChanged)
+    Q_PROPERTY(QString statusPlacement READ statusPlacement WRITE setStatusPlacement NOTIFY statusPlacementChanged)
     Q_PROPERTY(QString pairingCode READ pairingCode NOTIFY statusChanged)
     Q_PROPERTY(bool listening READ listening NOTIFY statusChanged)
     Q_PROPERTY(bool startupEnabled READ startupEnabled NOTIFY statusChanged)
@@ -98,7 +103,10 @@ public:
             switch (event) {
             case DesktopEvent::frame: break;
             case DesktopEvent::message: emit desktopMessageChanged(); break;
-            case DesktopEvent::stats: emit desktopStatsChanged(); break;
+            case DesktopEvent::stats:
+                updatePreview();
+                emit desktopStatsChanged();
+                break;
             case DesktopEvent::codecLoad: emit codecLoadChanged(); break;
             case DesktopEvent::diagnostics: emit streamDiagnosticChanged(); break;
             case DesktopEvent::status: refreshStatus(); break;
@@ -173,6 +181,13 @@ public:
     }
     QString discoveryText() const { return discoveryMessage; }
     QString peerName() const { return QString::fromStdWString(view.peerName); }
+    QString peerId() const { return QString::fromStdString(view.peerId); }
+    bool connecting() const
+    {
+        return resolving || (!recovering() && (view.state == SessionState::connecting || view.state == SessionState::negotiating));
+    }
+    QString approvalText() const { return pairing() || authorizing() ? QString::fromStdWString(view.message) : QString{}; }
+    bool previewAvailable() const { return previewReady; }
     QString pairingCode() const { return QString::fromStdString(view.pairingCode); }
     bool listening() const { return view.listenEnabled; }
     bool startupEnabled() const { return trayStartup; }
@@ -272,6 +287,19 @@ public:
         syncPreferences();
         emit gameMouseSpeedChanged();
         refreshStatus();
+    }
+    QString statusPlacement() const
+    {
+        const auto placement = preferences.value("window/statusPlacement").toString();
+        return placement == "floating" || placement == "bottom" ? placement : QStringLiteral("title");
+    }
+    void setStatusPlacement(const QString& placement)
+    {
+        if ((placement != "title" && placement != "floating" && placement != "bottom") || placement == statusPlacement()) return;
+        preferences.setValue("window/statusPlacement", placement);
+        syncPreferences();
+        emit statusPlacementChanged();
+        if (preferences.status() != QSettings::NoError) emit statusChanged();
     }
     int shortcutMode() const { return shortcutSetting; }
     void setShortcutMode(int mode)
@@ -399,10 +427,20 @@ public:
     Q_INVOKABLE void connectDevice(QString serviceName)
     {
         if (busy()) return;
-        resolving = discovery.resolve(serviceName.toStdWString());
-        if (resolving) tick.setInterval(15);
-        localMessage = resolving ? QStringLiteral("正在解析附近设备…") : QStringLiteral("无法解析该设备。");
-        refreshStatus();
+        resolveDevice(serviceName.toStdWString(), {});
+    }
+
+    Q_INVOKABLE void connectPairedDevice(const QString& id)
+    {
+        if (busy() || id.isEmpty()) return;
+        const auto devices = discovery.nearby();
+        const auto peer = std::ranges::find(devices, id.toStdString(), &NearbyDevice::deviceId);
+        if (peer == devices.end() || !paired(id)) {
+            localMessage = tr("未发现此配对设备，请检查网络或使用 IPv4 连接。");
+            refreshStatus();
+            return;
+        }
+        resolveDevice(peer->serviceName, peer->deviceId);
     }
 
     Q_INVOKABLE void confirmPairing(bool matches)
@@ -424,6 +462,7 @@ public:
 
     Q_INVOKABLE void forget(QString id)
     {
+        if (resolving && !resolveTarget.empty() && resolveTarget == id.toStdString()) cancelResolve();
         view = session.call([device = id.toStdString()](Session& current) { current.forget(device); });
         if (!view.listenEnabled) discovery.unpublish();
         refreshStatus();
@@ -465,7 +504,9 @@ public:
 
     Q_INVOKABLE void setRemoteMinimized(bool minimized)
     {
-        if (presentation.setMinimized(minimized) && minimized && controlling()) release();
+        if (!presentation.setMinimized(minimized)) return;
+        updatePreview();
+        if (minimized && controlling()) release();
     }
 
     Q_INVOKABLE void changeCursorRendering(bool local)
@@ -629,6 +670,8 @@ public:
 
 signals:
     void statusChanged();
+    void previewAvailableChanged();
+    void statusPlacementChanged();
     void shortcutModeChanged();
     void inputReleased();
     void toggleFullScreenRequested();
@@ -661,6 +704,8 @@ private:
     std::optional<VideoCapabilities> previousVideoCapabilities;
     VideoSettings previousVideoSettings;
     bool previousVideoEncrypted = true;
+    bool previousSignInDesktop = false;
+    std::wstring previousSignInError;
     std::optional<std::pair<VideoSettings, VideoPreferenceChange>> pendingPreferences;
     bool applyInitialPreferences = false;
     bool switchingScreen = false;
@@ -672,10 +717,13 @@ private:
     const QString savedAddress = preferences.value("connection/address").toString();
 
     SessionState videoState = SessionState::idle;
+    std::string videoTraceId;
     RecoveryStage lastRecovery = RecoveryStage::none;
     Discovery discovery{session.computerName(), session.deviceId()};
     QTimer tick;
     bool resolving = false;
+    std::string resolveTarget;
+    bool previewReady = false;
     QVariantList nearbyDevices;
     QVariantList trusted;
     QString localMessage;
@@ -794,10 +842,34 @@ private:
         if (metrics.update(view, std::chrono::steady_clock::now(), presentation.minimized())) emit connectionMetricsChanged();
     }
 
+    void updatePreview()
+    {
+        const bool ready = controlAvailable() && !switchingScreen && !view.peerId.empty() && !view.signInDesktop
+            && view.signInError.empty() && presentation.hasUserFrame();
+        if (std::exchange(previewReady, ready) != ready) emit previewAvailableChanged();
+    }
+
+    bool paired(const QString& id) const
+    {
+        return std::ranges::any_of(trusted, [&id](const QVariant& item) { return item.toMap().value("id").toString() == id; });
+    }
+
+    void resolveDevice(const std::wstring& service, std::string target)
+    {
+        resolving = discovery.resolve(service);
+        if (resolving) {
+            resolveTarget = std::move(target);
+            tick.setInterval(15);
+        }
+        localMessage = resolving ? tr("正在解析附近设备…") : tr("无法解析该设备。");
+        refreshStatus();
+    }
+
     void cancelResolve()
     {
         if (!resolving) return;
         discovery.cancelResolve();
+        resolveTarget.clear();
         resolving = false;
         tick.setInterval(300);
         localMessage.clear();
@@ -821,17 +893,26 @@ private:
         const auto role = view.recovery == RecoveryStage::grace ? videoState
             : state == SessionState::controlling ? state : SessionState::idle;
         const bool restoring = view.recovery == RecoveryStage::restoring && lastRecovery != view.recovery;
-        if (role != videoState || (recovering() && lastRecovery == RecoveryStage::none)) input.reset();
+        const bool videoChanged = role != videoState || (controlling() && view.traceId != videoTraceId);
+        // A synchronous session call may have consumed the desktop change before the queued update.
+        const bool desktopChanged = std::exchange(previousSignInDesktop, view.signInDesktop) != view.signInDesktop;
+        const bool messageChanged = previousSignInError != view.signInError;
+        if (messageChanged) previousSignInError = view.signInError;
+        if (videoChanged || (recovering() && lastRecovery == RecoveryStage::none)) input.reset();
         lastRecovery = view.recovery;
-        if (role != videoState || restoring) {
+        if (videoChanged || restoring) {
             videoState = role;
+            videoTraceId = view.traceId;
             // Queue the preference before the first capture. Reconnect restores it in Session.
             if (controlAvailable() && mouseModePreference != MouseMode::automatic) applyMouseMode();
             rateGuidance = {};
             presentation.resetVideo();
             if (restoring && presentation.minimized())
                 session.post([](Session& current) { current.setVideoPaused(true); });
+        } else if (controlling() && ((desktopChanged && view.signInDesktop) || (messageChanged && !view.signInError.empty()))) {
+            presentation.resetVideo();
         }
+        if (messageChanged) emit desktopMessageChanged();
         input.updateState();
         if (capturing() && gameMouse() && !input.canReadRawInput()) {
             localMessage = QStringLiteral("Windows 未能读取鼠标的原始移动量。");
@@ -859,16 +940,18 @@ private:
                 view = session.call([settings](Session& current) { current.requestVideoSettings(settings); });
         }
 
+        updatePreview();
         const std::array activity{audioPlaying(), mouseActive(), keyboardActive()};
         if (std::exchange(previousActivity, activity) != activity) emit activityChanged();
-        QVariantList current{statusText(), peerName(), pairingCode(), listening(), trayStartup, unattended, installing, busy(), pairing(),
+        QVariantList current{statusText(), peerName(), peerId(), pairingCode(), approvalText(), connecting(),
+                             listening(), trayStartup, unattended, installing, busy(), pairing(),
                              authorizing(), connected(), controlAvailable(), fileDragAvailable(), capturing(), inputEngaged(),
                              audioAllowed(), audioRequested(), audioStatus(),
                              adaptiveAudio(), audioPreference(),
                              recoveryStage(), reconnectAttempts(), recoverySeconds(), desktopLoadingStage(),
                              gameMouse(), mouseBackend(), cursorTurnAvailable(), rawTurnAvailable(), cursorRendering(), inputNotice(),
                              videoSettingsPending(), switchingScreen, videoSettingsNotice()};
-        if (previousVideoCapabilities != view.videoCapabilities || previousVideoSettings != view.videoSettings
+        if (desktopChanged || previousVideoCapabilities != view.videoCapabilities || previousVideoSettings != view.videoSettings
             || previousVideoEncrypted != view.videoEncrypted) {
             previousVideoEncrypted = view.videoEncrypted;
             previousVideoCapabilities = view.videoCapabilities;
@@ -889,7 +972,8 @@ private:
         QVariantList nextNearby;
         for (const auto& device : discovery.nearby())
             nextNearby.append(QVariantMap{{"name", QString::fromStdWString(device.displayName)},
-                                          {"service", QString::fromStdWString(device.serviceName)}});
+                                          {"service", QString::fromStdWString(device.serviceName)},
+                                          {"id", QString::fromStdString(device.deviceId)}});
         if (!trustedRefreshPending) {
             trustedRefreshPending = true;
             session.post([this](Session& current) {
@@ -922,15 +1006,7 @@ private:
             || view.videoRoundTrip != snapshot.status.videoRoundTrip
             || view.videoPacketLossPercent != snapshot.status.videoPacketLossPercent;
         const bool targetChanged = view.hostTargetBps != snapshot.status.hostTargetBps;
-        const bool desktopChanged = view.signInDesktop != snapshot.status.signInDesktop;
-        const bool messageChanged = view.signInError != snapshot.status.signInError;
         view = std::move(snapshot.status);
-        // Entering sign-in must clear private pixels. On unlock the next stream
-        // start replaces the login image without blanking the window first.
-        if (controlling() && ((desktopChanged && view.signInDesktop) || (messageChanged && !view.signInError.empty())))
-            presentation.resetVideo();
-        if (desktopChanged) emit videoOptionsChanged();
-        if (messageChanged) emit desktopMessageChanged();
         if (newSample) refreshConnectionMetrics();
         if ((newSample || targetChanged) && controlling() && presentation.hasFrame())
             presentation.refreshDesktopStats();
@@ -943,13 +1019,21 @@ private:
     void updateDevicesAndStats()
     {
         if (auto resolved = discovery.takeResolved(); resolved && resolving) {
+            const auto target = std::move(resolveTarget);
             cancelResolve();
             if (*resolved && view.state == SessionState::idle) {
                 auto& device = resolved->value();
-                view = session.call([&device, initial = readVideoPreferences(preferences)](Session& current) {
+                bool changedPeer = false;
+                view = session.call([&device, &target, &changedPeer, initial = readVideoPreferences(preferences)](Session& current) {
+                    if (!target.empty() && (device.deviceId != target
+                        || !std::ranges::contains(current.trustedDevices(), target, &TrustedDevice::id))) {
+                        changedPeer = true;
+                        return;
+                    }
                     current.connect(std::move(device.endpoint), std::move(device.deviceId),
                                     initial.settings, initial.automaticCodec);
                 });
+                if (changedPeer) localMessage = tr("设备身份或配对状态已改变，已取消连接。");
             } else if (!*resolved) {
                 localMessage = QString::fromStdString(resolved->error());
             }
@@ -989,6 +1073,8 @@ int runInterface(bool background)
 {
     AppBridge bridge;
     QQmlApplicationEngine engine;
+    // The QML grabToImage callback needs a context on the C++-owned video item.
+    QQmlEngine::setContextForObject(bridge.desktopItem(), engine.rootContext());
     auto* tray = createSystemTray(&bridge);
     engine.setInitialProperties({
         {"visible", !background || !tray->property("available").toBool()},

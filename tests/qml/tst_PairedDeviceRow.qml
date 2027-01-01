@@ -13,6 +13,8 @@ Item {
             width: 360
             deviceName: "Workstation"
             allowed: true
+            deviceId: "workstation-id"
+            listening: true
         }
     }
     SignalSpy { id: forgetSpy; signalName: "forgetRequested" }
@@ -22,20 +24,12 @@ Item {
         name: "PairedDeviceRow"
         when: windowShown
 
-        function openConfirmation(row) {
-            const more = findChild(row, "moreButton")
-            const menu = findChild(row, "deviceMenu")
-            const dialog = findChild(row, "unpairDialog")
-            verify(!!more, "Object exists")
-            verify(!!menu, "Object exists")
+        function openConfirmation(row, revoke = false) {
+            const button = findChild(row, revoke ? "revokeButton" : "forgetButton")
+            verify(!!button, "Object exists")
+            mouseClick(button)
+            const dialog = findChild(row, revoke ? "revokeDialog" : "unpairDialog")
             verify(!!dialog, "Object exists")
-            mouseClick(more)
-            tryCompare(menu, "opened", true)
-            compare(menu.count, 1)
-            const edge = menu.contentItem.mapToItem(more, menu.contentItem.width + menu.rightPadding, 0)
-            verify(Math.abs(edge.x - more.width) <= 2)
-            compare(menu.itemAt(0).text, "取消配对…")
-            mouseClick(menu.itemAt(0))
             tryCompare(dialog, "opened", true)
             return dialog
         }
@@ -45,33 +39,54 @@ Item {
             verify(!!row, "Component exists")
             forgetSpy.target = row
             forgetSpy.clear()
-            const dialog = openConfirmation(row)
+            let dialog = openConfirmation(row)
             compare(forgetSpy.count, 0)
             keyClick(Qt.Key_Escape)
-            tryCompare(dialog, "visible", false)
+            tryVerify(() => !findChild(row, "unpairDialog"))
             compare(forgetSpy.count, 0)
-            openConfirmation(row)
+            dialog = openConfirmation(row)
             const keep = findChild(dialog, "keepPairing")
             verify(!!keep, "Object exists")
             mouseClick(keep)
-            tryCompare(dialog, "visible", false)
+            tryVerify(() => !findChild(row, "unpairDialog"))
             compare(forgetSpy.count, 0)
-            openConfirmation(row)
+            dialog = openConfirmation(row)
             const confirm = findChild(dialog, "confirmUnpair")
             verify(!!confirm, "Object exists")
             mouseClick(confirm)
             tryCompare(forgetSpy, "count", 1)
         }
 
-        function test_revokeIsDirect() {
+        function test_deviceChangeClosesConfirmation() {
+            const row = createTemporaryObject(rowComponent, root)
+            verify(!!row, "Component exists")
+            forgetSpy.target = row
+            forgetSpy.clear()
+            openConfirmation(row)
+            row.deviceId = "other-device-id"
+            tryVerify(() => !findChild(row, "unpairDialog"))
+            compare(forgetSpy.count, 0)
+        }
+
+        function test_revokeNeedsConfirmation() {
             const row = createTemporaryObject(rowComponent, root)
             verify(!!row, "Component exists")
             revokeSpy.target = row
             revokeSpy.clear()
-            const revoke = findChild(row, "revokeButton")
-            verify(!!revoke, "Object exists")
-            mouseClick(revoke)
+            forgetSpy.target = row
+            forgetSpy.clear()
+            const dialog = openConfirmation(row, true)
+            tryCompare(findChild(dialog, "keepPermission"), "activeFocus", true)
+            keyClick(Qt.Key_Escape)
+            tryVerify(() => !findChild(row, "revokeDialog"))
+            openConfirmation(row, true)
+            row.allowed = false
+            tryVerify(() => !findChild(row, "revokeDialog"))
+            compare(revokeSpy.count, 0)
+            row.allowed = true
+            mouseClick(findChild(openConfirmation(row, true), "confirmRevoke"))
             tryCompare(revokeSpy, "count", 1)
+            compare(forgetSpy.count, 0)
         }
     }
 }

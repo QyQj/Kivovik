@@ -1,201 +1,252 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.FluentWinUI3
 import QtQuick.Layouts
 
-ScrollView {
+Rectangle {
     id: page
     required property QtObject bridge
     required property QtObject tray
-    contentWidth: availableWidth
-    clip: true
-    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+    required property bool remoteVisible
+    signal desktopRequested()
 
+    property string section: "discovery"
+    property string selectedId: ""
+    readonly property var selected: selectedId ? bridge.trustedDevices.find(d => d.id === selectedId) ?? null : null
+    readonly property bool activePeer: !!selected && bridge.connected && bridge.peerId === selectedId
+    readonly property bool online: !!selected && bridge.devices.some(d => d.id === selectedId)
+    readonly property bool wide: width >= 900
+    readonly property bool narrow: width <= 640
+    readonly property bool dark: palette.window.hslLightness < 0.5
+    property bool collapsed: false
+    readonly property int sidebarWidth: narrow ? 0 : wide && !collapsed ? 232 : 56
+    color: dark ? "#202632" : "#ecf1f9"
 
-    ColumnLayout {
-        width: Math.min(1120, page.availableWidth - 48)
-        x: (page.availableWidth - width) / 2
-        spacing: 20
+    function navigate(destination: string, deviceId: string) {
+        if (destination === "device") {
+            navigation.expanded = true
+            selectedId = deviceId
+        }
+        section = destination
+        if (destination !== "device") selectedId = ""
+        const view = content.contentItem as Flickable
+        view.contentY = 0
+        if (drawer.visible) {
+            drawer.returnToPage = true
+            drawer.close()
+        } else {
+            title.forceActiveFocus()
+        }
+    }
 
-        GridLayout {
-            Layout.fillWidth: true
-            Layout.topMargin: 28
-            Layout.bottomMargin: 8
-            columns: page.availableWidth - 48 >= 820 ? 2 : 1
-            columnSpacing: 16
-            rowSpacing: 12
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 6
-                RowLayout {
-                    spacing: 10
-                    Label {
-                        Layout.alignment: Qt.AlignBaseline
-                        text: qsTr("Kivovik · 回映")
-                        font.pointSize: page.font.pointSize * 2
-                        font.weight: Font.DemiBold
-                    }
-                    Label {
-                        objectName: "applicationVersion"
-                        Layout.alignment: Qt.AlignBaseline
-                        text: qsTr("v%1").arg(Qt.application.version)
-                        opacity: 0.72
-                    }
-                }
-                Label {
-                    Layout.fillWidth: true
-                    text: qsTr("本机  %1").arg(page.bridge.computerName)
-                    textFormat: Text.PlainText
-                    elide: Text.ElideRight
-                }
+    function showDevice(deviceId: string) {
+        navigate("device", deviceId)
+    }
+
+    onSelectedChanged: {
+        if (!selected && section === "device") Qt.callLater(() => {
+            if (!page.selected && page.section === "device") page.navigate("discovery", "")
+        })
+    }
+    onWideChanged: {
+        collapsed = false
+        drawer.close()
+    }
+    onNarrowChanged: drawer.close()
+
+    ConnectionApprovalDialog {
+        bridge: page.bridge
+        onAboutToShow: drawer.close()
+    }
+
+    Drawer {
+        id: drawer
+        objectName: "navigationDrawer"
+        property bool returnToPage: false
+        property Item trigger
+        width: 232
+        height: page.height
+        padding: 0
+        dragMargin: 0
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        background: Rectangle { color: page.color }
+        onAboutToShow: returnToPage = false
+        onOpened: navigation.focusToggle()
+        onClosed: {
+            if (returnToPage) title.forceActiveFocus()
+            else if (page.narrow) menuButton.forceActiveFocus(Qt.TabFocusReason)
+            else if (trigger && trigger.visible) trigger.forceActiveFocus(Qt.TabFocusReason)
+            else navigation.focusToggle()
+        }
+    }
+
+    MainNavigation {
+        id: navigation
+        objectName: "mainNavigation"
+        parent: drawer.visible ? drawer.contentItem : page
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.margins: 8
+        width: (drawer.visible || page.narrow ? drawer.width : page.sidebarWidth) - 16
+        visible: !page.narrow || drawer.visible
+        compact: !drawer.visible && page.sidebarWidth === 56
+        section: page.section
+        selectedId: page.selectedId
+        bridge: page.bridge
+        onNavigate: (section, deviceId) => page.navigate(section, deviceId)
+        onToggleRequested: trigger => {
+            if (drawer.visible) drawer.close()
+            else if (page.wide) page.collapsed = !page.collapsed
+            else {
+                drawer.trigger = trigger
+                drawer.open()
             }
-            GridLayout {
-                id: switches
-                Layout.alignment: Qt.AlignRight
-                columnSpacing: 12
-                rowSpacing: 6
-                columns: startupSwitch.implicitWidth + listenSwitch.implicitWidth + unattendedSwitch.implicitWidth
-                         + 2 * columnSpacing <= page.availableWidth - 48 ? 3 : 2
-                Switch {
-                    id: startupSwitch
-                    Layout.columnSpan: switches.columns === 3 ? 1 : 2
-                    objectName: "startupSwitch"
-                    text: qsTr("开机自启")
-                    enabled: !page.bridge.startupPending
-                    checked: page.bridge.startupEnabled
-                    Accessible.description: ToolTip.text
-                    ToolTip.text: qsTr("登录 Windows 后自动启动托盘程序，不改变远控权限。")
-                    ToolTip.visible: hovered || visualFocus
-                    onToggled: {
-                        page.bridge.setStartup(checked)
-                        checked = Qt.binding(() => page.bridge.startupEnabled)
-                    }
-                }
-                Switch {
-                    id: listenSwitch
-                    enabled: !page.bridge.startupPending
-                    objectName: "listenSwitch"
-                    text: qsTr("允许本机被控制")
-                    checked: page.bridge.listening
-                    Accessible.description: ToolTip.text
-                    ToolTip.text: qsTr("关闭后同时停用无人值守。再次开启时仅允许托盘运行期间连接。")
-                    ToolTip.visible: hovered || visualFocus
-                    onToggled: {
-                        page.bridge.setListening(checked)
-                        checked = Qt.binding(() => page.bridge.listening)
-                    }
-                }
-                Switch {
-                    id: unattendedSwitch
-                    objectName: "unattendedSwitch"
-                    text: qsTr("无人值守")
-                    enabled: !page.bridge.startupPending && (checked || (page.bridge.listening && !page.bridge.busy))
-                    checked: page.bridge.unattendedEnabled
-                    Accessible.description: ToolTip.text
-                    ToolTip.text: qsTr("允许已授权设备在登录 Windows 前或退出托盘后连接。需先允许本机被控制。")
-                    ToolTip.visible: hovered || visualFocus
-                    onToggled: {
-                        page.bridge.setUnattended(checked)
-                        checked = Qt.binding(() => page.bridge.unattendedEnabled)
-                    }
-                }
-            }
         }
+    }
 
-        Button {
-            Layout.alignment: Qt.AlignRight
-            visible: !page.tray.available
-            text: qsTr("退出 Kivovik")
-            onClicked: page.tray.quit()
-        }
-
-        ConnectionSessionCard {
-            objectName: "currentSession"
-            Layout.fillWidth: true
-            visible: page.bridge.busy
-            bridge: page.bridge
-        }
-
-        Label {
-            Layout.fillWidth: true
-            objectName: "connectionNotice"
-            visible: text.length > 0
-            text: page.bridge.statusText
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-        }
-
-        GridLayout {
-            Layout.fillWidth: true
-            Layout.bottomMargin: 24
-            columns: page.availableWidth - 48 >= 820 ? 2 : 1
-            columnSpacing: 20
-            rowSpacing: 20
-
-            ConnectionSection {
-                heading: qsTr("附近设备")
+    Rectangle {
+        id: panel
+        anchors.fill: parent
+        anchors.leftMargin: page.sidebarWidth
+        topLeftRadius: page.narrow ? 0 : 9
+        color: page.dark ? "#292c32" : "#f6f7fa"
+        border.color: page.dark ? "#16ffffff" : "#1a151d33"
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 1
+            spacing: 0
+            Item { visible: session.progress; Layout.fillHeight: true }
+            ConnectionSessionCard {
+                id: session
+                objectName: "currentSession"
                 Layout.fillWidth: true
-                Layout.preferredWidth: 560
-                Layout.alignment: Qt.AlignTop
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-                    TextField {
-                        id: address
-                        Layout.fillWidth: true
-                        text: page.bridge.initialAddress
-                        placeholderText: qsTr("输入对方的 IPv4 地址")
-                        Accessible.name: qsTr("对方的 IPv4 地址")
-                        enabled: !page.bridge.busy
-                        selectByMouse: true
-                        onAccepted: if (connectButton.enabled) page.bridge.connectAddress(text)
-                    }
-                    Button {
-                        id: connectButton
-                        text: qsTr("连接")
-                        highlighted: true
-                        enabled: !page.bridge.busy && address.text.trim().length > 0
-                        onClicked: page.bridge.connectAddress(address.text)
-                    }
-                }
-                Label {
-                    Layout.fillWidth: true
-                    visible: page.bridge.devices.length === 0 || page.bridge.discoveryText.length > 0
-                    text: page.bridge.discoveryText || qsTr("正在查找允许被控制的设备…")
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                }
-                Repeater {
-                    model: page.bridge.devices
-                    delegate: ItemDelegate {
-                        required property var modelData
-                        Layout.fillWidth: true
-                        text: modelData.name
-                        enabled: !page.bridge.busy
-                        onClicked: page.bridge.connectDevice(modelData.service)
-                    }
-                }
+                Layout.alignment: Qt.AlignHCenter
+                bridge: page.bridge
+                selectedPeer: page.activePeer
+                onDesktopRequested: page.desktopRequested()
+                onDeviceRequested: deviceId => page.showDevice(deviceId)
             }
-
-            ConnectionSection {
-                heading: qsTr("已配对设备")
+            Item { visible: session.progress; Layout.fillHeight: true }
+            Label {
                 Layout.fillWidth: true
-                Layout.preferredWidth: 380
-                Layout.alignment: Qt.AlignTop
-                Label {
-                    visible: page.bridge.trustedDevices.length === 0
-                    text: qsTr("还没有配对设备")
-                }
-                Repeater {
-                    model: page.bridge.trustedDevices
-                    delegate: PairedDeviceRow {
-                        id: trustedDevice
-                        required property var modelData
-                        deviceName: modelData.name
-                        allowed: modelData.allowed
+                Layout.leftMargin: 24
+                Layout.rightMargin: 24
+                Layout.topMargin: 10
+                objectName: "connectionNotice"
+                visible: text.length > 0 && !session.progress
+                text: page.bridge.statusText
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+            ScrollView {
+                id: content
+                objectName: "pageContent"
+                Layout.fillHeight: true
+                Layout.fillWidth: true
+                visible: !session.progress
+                contentWidth: availableWidth
+                contentHeight: body.y + body.implicitHeight + 18
+                clip: true
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                ColumnLayout {
+                    id: body
+                    width: Math.min(984, content.availableWidth - (content.availableWidth < 656 ? 48 : 72))
+                    x: (content.availableWidth - width) / 2
+                    y: page.section === "settings" || session.visible ? 12 : 24
+                    spacing: page.section === "settings" ? 10 : 20
+
+                    RowLayout {
                         Layout.fillWidth: true
-                        onRevokeRequested: page.bridge.revoke(trustedDevice.modelData.id)
-                        onForgetRequested: page.bridge.forget(trustedDevice.modelData.id)
+                        spacing: 10
+                        ToolButton {
+                            id: menuButton
+                            objectName: "openNavigationButton"
+                            visible: page.narrow
+                            text: "\ue700"
+                            font.family: "Segoe Fluent Icons"
+                            font.pixelSize: 18
+                            Accessible.name: qsTr("打开导航")
+                            ToolTip.text: Accessible.name
+                            ToolTip.visible: hovered || visualFocus
+                            onClicked: drawer.open()
+                        }
+                        Label {
+                            id: title
+                            objectName: "pageTitle"
+                            Layout.fillWidth: true
+                            text: page.section === "settings" ? qsTr("设置") : page.selected?.name ?? qsTr("发现")
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            font.pointSize: 20
+                            font.weight: Font.DemiBold
+                            Accessible.role: Accessible.Heading
+                            ToolTip.visible: truncated && titleHover.hovered
+                            ToolTip.text: text
+                            HoverHandler { id: titleHover }
+                        }
+                        Label {
+                            objectName: "applicationVersion"
+                            visible: page.section === "settings"
+                            text: qsTr("v%1").arg(Qt.application.version)
+                            opacity: 0.72
+                        }
+                        Button {
+                            visible: !page.tray.available
+                            text: qsTr("退出 Kivovik")
+                            onClicked: page.tray.quit()
+                        }
+                        Label {
+                            objectName: "deviceStatus"
+                            visible: !!page.selected
+                            text: page.activePeer ? (page.bridge.recoveryStage ? qsTr("恢复中")
+                                : page.bridge.controlling ? qsTr("已连接") : qsTr("正在控制本机"))
+                                : page.online ? qsTr("在线") : qsTr("未发现")
+                            color: page.activePeer ? palette.accent : !page.online ? palette.text
+                                 : page.dark ? "#70df9f" : "#107c41"
+                        }
+                        Button {
+                            objectName: "deviceDesktopButton"
+                            visible: page.activePeer && page.bridge.controlling
+                            text: qsTr("打开桌面")
+                            highlighted: true
+                            onClicked: page.desktopRequested()
+                        }
+                        Button {
+                            objectName: "deviceConnectButton"
+                            visible: !!page.selected && !page.bridge.recoveryStage
+                            text: page.activePeer ? qsTr("断开连接") : qsTr("连接")
+                            highlighted: !page.activePeer
+                            enabled: page.activePeer || (page.online && !page.bridge.busy)
+                            onClicked: {
+                                if (page.activePeer) page.bridge.disconnectSession()
+                                else page.bridge.connectPairedDevice(page.selectedId)
+                            }
+                        }
+                    }
+
+                    DiscoveryPage {
+                        Layout.fillWidth: true
+                        visible: page.section === "discovery"
+                        bridge: page.bridge
+                        onDeviceRequested: deviceId => page.showDevice(deviceId)
+                        onDesktopRequested: page.desktopRequested()
+                    }
+                    DeviceDetails {
+                        Layout.fillWidth: true
+                        visible: page.section === "device" && !!page.selected
+                        bridge: page.bridge
+                        device: page.selected
+                        online: page.online
+                        remoteVisible: page.remoteVisible
+                    }
+                    SettingsPage {
+                        Layout.fillWidth: true
+                        visible: page.section === "settings"
+                        bridge: page.bridge
                     }
                 }
             }

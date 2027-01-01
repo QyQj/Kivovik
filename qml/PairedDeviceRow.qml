@@ -1,91 +1,99 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.FluentWinUI3
 import QtQuick.Layouts
 
-RowLayout {
+ColumnLayout {
     id: row
-
     required property string deviceName
     required property bool allowed
+    required property string deviceId
+    required property bool listening
     signal revokeRequested()
     signal forgetRequested()
+    spacing: 4
 
-    spacing: 8
+    onDeviceIdChanged: confirmationLoader.active = false
+    onAllowedChanged: if (!allowed && confirmationLoader.revoking) confirmationLoader.active = false
+    onVisibleChanged: if (!visible) confirmationLoader.active = false
 
-    ColumnLayout {
-        spacing: 4
-        Layout.fillWidth: true
-
-        Label {
-            text: row.deviceName
-            textFormat: Text.PlainText
-            font.weight: Font.DemiBold
-            elide: Text.ElideRight
-            Layout.fillWidth: true
-        }
-        Label {
-            text: qsTr("已允许远控和文件传输")
+    SettingRow {
+        glyph: "\uea18"
+        heading: qsTr("本机控制权")
+        topPadding: 12
+        bottomPadding: 12
+        description: !row.allowed ? qsTr("此设备没有控制本机的权限。")
+                   : row.listening ? qsTr("已允许此设备远控本机并传输文件。")
+                   : qsTr("此设备已获授权。本机暂未开启“允许本机被控制”。")
+        Button {
+            objectName: "revokeButton"
             visible: row.allowed
-            wrapMode: Text.Wrap
-            Layout.fillWidth: true
+            text: qsTr("撤销控制权…")
+            Accessible.name: qsTr("撤销 %1 的控制权").arg(row.deviceName)
+            onClicked: confirmationLoader.ask(true)
         }
     }
-
-    Button {
-        objectName: "revokeButton"
-        visible: row.allowed
-        text: qsTr("撤销控制权")
-        Accessible.name: qsTr("撤销 %1 的控制权").arg(row.deviceName)
-        onClicked: row.revokeRequested()
-    }
-    ToolButton {
-        id: moreButton
-        objectName: "moreButton"
-        text: "\ue712"
-        font.family: "Segoe Fluent Icons"
-        Accessible.name: qsTr("%1 的更多操作").arg(row.deviceName)
-        ToolTip.text: qsTr("更多操作")
-        ToolTip.visible: (hovered || visualFocus) && !actions.visible && !confirmation.visible
-        onClicked: actions.popup(moreButton, width - actions.width, height)
-
-        Menu {
-            id: actions
-            objectName: "deviceMenu"
-            popupType: Popup.Item
-            MenuItem {
-                text: qsTr("取消配对…")
-                onTriggered: confirmation.open()
-            }
+    SettingRow {
+        glyph: "\ue74d"
+        topPadding: 12
+        bottomPadding: 12
+        heading: qsTr("取消配对")
+        description: qsTr("再次连接时，需要重新核对配对码。")
+        Button {
+            objectName: "forgetButton"
+            text: qsTr("取消配对…")
+            Accessible.name: qsTr("取消与 %1 的配对").arg(row.deviceName)
+            onClicked: confirmationLoader.ask(false)
         }
-
-        Dialog {
+    }
+    Loader {
+        id: confirmationLoader
+        property string deviceId
+        property bool revoking
+        function ask(revoke: bool) {
+            deviceId = row.deviceId
+            revoking = revoke
+            active = true
+        }
+        active: false
+        visible: false
+        onLoaded: item.open()
+        sourceComponent: Dialog {
             id: confirmation
-            objectName: "unpairDialog"
+            readonly property bool revoking: confirmationLoader.revoking
+            objectName: revoking ? "revokeDialog" : "unpairDialog"
             parent: Overlay.overlay
             anchors.centerIn: parent
-            width: parent ? Math.max(0, Math.min(400, parent.width - 32)) : 400
+            width: parent ? Math.min(400, parent.width - 32) : 400
             modal: true
             focus: true
-            title: qsTr("取消配对？")
+            title: revoking ? qsTr("撤销控制权？") : qsTr("取消配对？")
             closePolicy: Popup.CloseOnEscape
             onOpened: keepButton.forceActiveFocus()
-            onAccepted: row.forgetRequested()
+            onAccepted: {
+                if (confirmationLoader.deviceId !== row.deviceId) return
+                if (!revoking) row.forgetRequested()
+                else if (row.allowed) row.revokeRequested()
+            }
+            onClosed: confirmationLoader.active = false
 
             contentItem: Label {
-                text: qsTr("将移除与“%1”的配对记录。如果该设备已连接，当前会话也会断开。").arg(row.deviceName)
+                text: confirmation.revoking
+                      ? qsTr("“%1”将停止控制本机。配对记录会保留，下次控制本机时需要重新授权。").arg(row.deviceName)
+                      : qsTr("将移除与“%1”的配对记录。如果该设备已连接，当前会话也会断开。").arg(row.deviceName)
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
             }
             footer: DialogButtonBox {
                 Button {
-                    objectName: "confirmUnpair"
-                    text: qsTr("取消配对")
+                    objectName: confirmation.revoking ? "confirmRevoke" : "confirmUnpair"
+                    text: confirmation.revoking ? qsTr("撤销控制权") : qsTr("取消配对")
                     DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
                 }
                 Button {
                     id: keepButton
-                    objectName: "keepPairing"
-                    text: qsTr("保留配对")
+                    objectName: confirmation.revoking ? "keepPermission" : "keepPairing"
+                    text: confirmation.revoking ? qsTr("保留权限") : qsTr("保留配对")
                     highlighted: true
                     DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
                 }
