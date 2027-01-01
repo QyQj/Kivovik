@@ -63,13 +63,15 @@ Name: "firewall"; Description: "允许被控服务和串流通过 Windows 防火
 Name: "{#DisplayTask}"; Description: "启用 Kivovik 虚拟屏"; Flags: unchecked checkedonce; Check: not ManagedDriver('Display')
 Name: "{#HidTask}"; Description: "启用虚拟键盘和鼠标"; Flags: unchecked checkedonce; Check: not ManagedDriver('Hid')
 Name: "startmenuicon"; Description: "创建开始菜单快捷方式"
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
+Name: "desktopicon"; Description: "在当前用户桌面创建快捷方式"; Flags: unchecked
 Name: "startup"; Description: "开机自启"; Flags: unchecked checkedonce
 
 [Registry]
 Root: HKLM64; Subkey: "Software\Kivovik"; ValueType: string; ValueName: "InstallDirectory"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 [InstallDelete]
+Type: files; Name: "{commondesktop}\Kivovik.lnk"; Check: PreviousDesktopIcon(ExpandConstant('{commondesktop}\Kivovik.lnk'))
+Type: files; Name: "{userdesktop}\Kivovik.lnk"; Tasks: not desktopicon; Check: PreviousDesktopIcon(ExpandConstant('{userdesktop}\Kivovik.lnk'))
 Type: files; Name: "{commonprograms}\Kivovik\Kivovik.lnk"; Tasks: not startmenuicon
 Type: files; Name: "{app}\KivovikUser.exe"
 Type: files; Name: "{app}\KivovikDisplay.exe"
@@ -104,7 +106,7 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Che
 
 [Icons]
 Name: "{commonprograms}\Kivovik\Kivovik"; Filename: "{app}\Kivovik.exe"; Tasks: startmenuicon
-Name: "{commondesktop}\Kivovik"; Filename: "{app}\Kivovik.exe"; Tasks: desktopicon
+Name: "{userdesktop}\Kivovik"; Filename: "{app}\Kivovik.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Kivovik.exe"; WorkingDir: "{app}"; Description: "打开 Kivovik"; Flags: postinstall nowait skipifsilent runasoriginaluser; Check: CanLaunchClient

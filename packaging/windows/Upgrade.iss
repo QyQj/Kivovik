@@ -121,6 +121,22 @@ begin
   Result := True;
 end;
 
+function PreviousDesktopIcon(const Filename: String): Boolean;
+var
+  Shell, Shortcut: Variant;
+begin
+  Result := False;
+  if (PreviousUninstaller = '') or not FileExists(Filename) or not PlainResourcePath(Filename) then Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Shortcut := Shell.CreateShortcut(Filename);
+    Result := (CompareText(Shortcut.TargetPath, AddBackslash(PreviousDirectory) + 'Kivovik.exe') = 0)
+      and (Shortcut.Arguments = '');
+  except
+    Log('Keeping desktop shortcut ' + Filename + ': ' + GetExceptionMessage);
+  end;
+end;
+
 function LegacyLogDirectory: String;
 begin
   Result := ExpandConstant('{#LegacyMachineDir}\Uninstall-') + GetMD5OfUnicodeString(Lowercase(PreviousDirectory));

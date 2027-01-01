@@ -49,6 +49,7 @@
 
 1. **下载并安装**  
    前往 [GitHub Releases](https://github.com/QyQj/Kivovik/releases/latest) 下载最新的 `Kivovik-*-windows-x64-setup.exe`，在两台电脑上安装**同一版本**。
+   - 如需桌面入口，勾选「在当前用户桌面创建快捷方式」。快捷方式只放在运行安装程序的 Windows 帐户桌面。
    - 只有**被控电脑**需要按需勾选「启用 Kivovik 虚拟屏」或「启用虚拟键盘和鼠标」，主控电脑直接默认安装即可。
 2. **首次配对**  
    - 在**被控电脑**打开「设置」，开启「允许本机被控制」。
