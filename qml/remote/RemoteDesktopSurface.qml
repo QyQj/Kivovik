@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
 
 Rectangle {
     id: surface
@@ -31,35 +32,48 @@ Rectangle {
         visible: !surface.hasFrame && surface.bridge.controlling && !surface.bridge.recoveryStage
         readonly property string errorMessage: surface.bridge.desktopMessage
 
-        BusyIndicator {
-            objectName: "desktopLoadingIndicator"
+        ConnectionIllustration {
             anchors.horizontalCenter: parent.horizontalCenter
-            width: 44
-            height: 44
-            visible: !loading.errorMessage
-            running: visible && Window.visibility !== Window.Minimized && Window.visibility !== Window.Hidden
-            Accessible.ignored: true
+            warning: !!loading.errorMessage
+            glyph: warning ? "\ue7ba" : "\ue72e"
         }
         Label {
-            objectName: "desktopLoadingText"
-            width: parent.width
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.Wrap
-            textFormat: Text.PlainText
-            font.pixelSize: 18
-            font.weight: Font.Medium
-            text: {
-                if (loading.errorMessage) return loading.errorMessage
-                switch (surface.bridge.desktopLoadingStage) {
-                case "display": return qsTr("正在初始化显示设备…")
-                case "decoders": return qsTr("正在检测本机解码能力…")
-                case "channel": return qsTr("正在建立视频通道…")
-                case "negotiate": return qsTr("正在协商画面格式…")
-                case "settings": return qsTr("正在应用画面设置…")
-                case "receive": return qsTr("正在接收远端画面…")
-                case "decode": return qsTr("正在解码远端画面…")
-                case "present": return qsTr("正在显示远端画面…")
-                default: return qsTr("正在等待远端画面…")
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: loading.errorMessage ? qsTr("暂时无法显示桌面") : qsTr("正在准备远程桌面")
+            font.pixelSize: 24
+            font.weight: Font.DemiBold
+        }
+        RowLayout {
+            anchors.horizontalCenter: parent.horizontalCenter
+            spacing: 10
+            BusyIndicator {
+                objectName: "desktopLoadingIndicator"
+                Layout.preferredWidth: 20
+                Layout.preferredHeight: 20
+                visible: !loading.errorMessage
+                running: visible && Window.visibility !== Window.Minimized && Window.visibility !== Window.Hidden
+                Accessible.ignored: true
+            }
+            Label {
+                objectName: "desktopLoadingText"
+                Layout.maximumWidth: loading.width - 40
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                color: Qt.alpha(palette.windowText, 0.8)
+                text: {
+                    if (loading.errorMessage) return loading.errorMessage
+                    switch (surface.bridge.desktopLoadingStage) {
+                    case "display": return qsTr("正在初始化显示设备…")
+                    case "decoders": return qsTr("正在检测本机解码能力…")
+                    case "channel": return qsTr("正在建立视频通道…")
+                    case "negotiate": return qsTr("正在协商画面格式…")
+                    case "settings": return qsTr("正在应用画面设置…")
+                    case "receive": return qsTr("正在接收远端画面…")
+                    case "decode": return qsTr("正在解码远端画面…")
+                    case "present": return qsTr("正在显示远端画面…")
+                    default: return qsTr("正在等待远端画面…")
+                    }
                 }
             }
         }

@@ -6,23 +6,22 @@ import QtQuick.Controls.FluentWinUI3
 FloatingPanel {
     id: bar
 
-    required property bool audioPlaying
-    required property bool mouseActive
-    required property bool keyboardActive
-    required property int elapsedSeconds
-    required property real rttMs
-    required property real variationMs
-    required property real lossPercent
-    required property int bandwidthDeficitPercent
-    required property int codecFrameRate
-    required property real peakEncodeMs
-    required property real peakDecodeMs
-    property bool compact: false
+    required property QtObject bridge
     required property bool floating
+    required property bool inTitle
+    required property real availableWidth
     required property bool expanded
     signal toggleRequested()
+    signal moveRequested(real left, real top)
+    signal resetRequested()
 
-    readonly property real latency: rttMs < 1 ? rttMs : Math.round(rttMs)
+    readonly property bool compact: inTitle ? availableWidth <= 751 : floating && availableWidth < 200
+    readonly property int iconWidth: {
+        if (inTitle && availableWidth <= 900 || floating && availableWidth < 270) return 18
+        return inTitle && availableWidth <= 1250 ? 23 : 26
+    }
+    readonly property real latency: bridge.controlRttMs < 1 ? bridge.controlRttMs : Math.round(bridge.controlRttMs)
+    readonly property string summary: qsTr("控制往返延迟 %1 · 连接时长 %2").arg(signalButton.text).arg(durationLabel.text)
     readonly property int level: latency < 0 ? 0 : latency <= 30 ? 4 : latency <= 60 ? 3 : latency < 100 ? 2 : 1
     readonly property string quality: [qsTr("等待测量"), qsTr("信号差"), qsTr("信号一般"), qsTr("信号良好"), qsTr("信号优")][level]
     readonly property color signalColor: {
@@ -34,20 +33,13 @@ FloatingPanel {
         default: return Qt.alpha(foreground, 0.55)
         }
     }
-    readonly property list<ConnectionAlertButton> alerts: [delay, jitter, packetLoss, bandwidth, encode, decode]
 
-    implicitWidth: indicators.implicitWidth + (floating ? 8 : 0)
-    implicitHeight: indicators.implicitHeight + (floating ? 8 : 0)
+    implicitWidth: indicators.implicitWidth
+    implicitHeight: floating ? 40 : 28
     color: floating ? palette.window : "transparent"
     border.width: floating ? 1 : 0
-
-    function grade(value: real, mild: real, moderate: real, severe: real): int {
-        return value >= severe ? 3 : value >= moderate ? 2 : value >= mild ? 1 : 0
-    }
-
-    function codecGrade(peakMs: real): int {
-        return grade(peakMs * codecFrameRate / 1000, 2, 4, 6)
-    }
+    Accessible.role: Accessible.Grouping
+    Accessible.name: qsTr("连接状态")
 
     function duration(seconds: int): string {
         const pair = n => String(n).padStart(2, "0")
@@ -64,182 +56,193 @@ FloatingPanel {
     Row {
         id: indicators
         anchors.centerIn: parent
-        spacing: bar.compact ? 1 : 4
+        spacing: bar.iconWidth === 18 ? 2 : bar.floating ? 3 : 4
+        leftPadding: bar.floating ? 2 : 0
+        rightPadding: bar.floating ? 8 : 0
 
-        Item {
-            implicitWidth: signalButton.width + (bar.compact ? 0 : indicators.spacing + durationLabel.implicitWidth)
-            implicitHeight: signalButton.height
+        MouseArea {
+            id: handle
+            objectName: "connectionGrip"
+            width: 20
+            height: 28
+            visible: bar.floating
+            activeFocusOnTab: true
+            hoverEnabled: true
+            cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+            Accessible.role: Accessible.Button
+            Accessible.name: qsTr("拖动连接状态，按方向键移动，双击或按空格复位")
+            Accessible.onPressAction: bar.resetRequested()
+            ToolTip.visible: !pressed && (containsMouse || activeFocus)
+            ToolTip.delay: 350
+            ToolTip.text: Accessible.name
+            property point origin
+            onPressed: mouse => {
+                forceActiveFocus(Qt.MouseFocusReason)
+                origin = Qt.point(mouse.x, mouse.y)
+            }
+            onPositionChanged: mouse => {
+                if (pressed) bar.moveRequested(bar.x + mouse.x - origin.x, bar.y + mouse.y - origin.y)
+            }
+            onDoubleClicked: bar.resetRequested()
+            Keys.onLeftPressed: bar.moveRequested(bar.x - 24, bar.y)
+            Keys.onRightPressed: bar.moveRequested(bar.x + 24, bar.y)
+            Keys.onUpPressed: bar.moveRequested(bar.x, bar.y - 24)
+            Keys.onDownPressed: bar.moveRequested(bar.x, bar.y + 24)
+            Keys.onSpacePressed: bar.resetRequested()
+
+            Rectangle {
+                anchors.fill: parent
+                radius: 5
+                color: Qt.alpha(bar.foreground, handle.pressed ? 0.18 : handle.containsMouse ? 0.10 : 0)
+                border.color: bar.foreground
+                border.width: handle.activeFocus ? 1 : 0
+            }
+            Grid {
+                anchors.centerIn: parent
+                columns: 2
+                spacing: 3
+                Repeater {
+                    model: 6
+                    Rectangle { width: 2; height: 2; radius: 1; color: Qt.alpha(bar.foreground, 0.7) }
+                }
+            }
+        }
+
+        ToolButton {
+            id: signalButton
+            objectName: "connectionSignal"
+            implicitWidth: bar.compact ? 24 : 76
+            implicitHeight: 28
+            leftPadding: 0
+            rightPadding: 0
+            topPadding: 0
+            bottomPadding: 0
+            hoverEnabled: true
+            text: bar.level === 0 ? qsTr("— ms") : bar.latency < 1 ? qsTr("<1 ms") : qsTr("%1 ms").arg(bar.latency)
+            Accessible.name: qsTr("连接信息，%1，%2").arg(bar.quality).arg(bar.summary)
+            Accessible.expanded: bar.expanded
+            ToolTip.visible: !bar.expanded && (hovered || visualFocus)
+            ToolTip.delay: 350
+            ToolTip.text: Accessible.name
+            onClicked: bar.toggleRequested()
+
+            contentItem: Item {
+                Row {
+                    x: 5
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 12
+                    spacing: 2
+                    Repeater {
+                        model: 4
+                        Rectangle {
+                            required property int index
+                            y: 12 - height
+                            width: 2
+                            height: 3 + index * 3
+                            radius: 1
+                            color: index < bar.level ? bar.signalColor : Qt.alpha(bar.foreground, 0.22)
+                        }
+                    }
+                }
+                Text {
+                    objectName: "connectionLatency"
+                    x: 26
+                    width: Math.max(0, parent.width - x)
+                    visible: !bar.compact
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: signalButton.text
+                    textFormat: Text.PlainText
+                    fontSizeMode: Text.HorizontalFit
+                    minimumPixelSize: 10
+                    elide: Text.ElideRight
+                    color: bar.level === 1 ? bar.signalColor : bar.foreground
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                }
+            }
+            background: Rectangle {
+                radius: 5
+                color: Qt.alpha(bar.foreground, signalButton.down ? 0.18 : bar.expanded || signalButton.hovered ? 0.10 : 0)
+                border.color: bar.foreground
+                border.width: signalButton.visualFocus ? 2 : 0
+            }
+        }
+
+        Text {
+            id: durationLabel
+            objectName: "connectionTime"
+            visible: bar.inTitle ? bar.availableWidth > 1180 : !bar.floating || bar.availableWidth >= 280
+            height: 28
+            verticalAlignment: Text.AlignVCenter
+            text: bar.duration(bar.bridge.connectionSeconds)
+            font.family: "Consolas"
+            font.pixelSize: 13
+            color: Qt.alpha(bar.foreground, 0.75)
+            Accessible.name: qsTr("连接时长 %1").arg(text)
+        }
+        Rectangle {
+            y: 6
+            width: 1
+            height: 16
+            color: Qt.alpha(bar.foreground, 0.16)
+        }
+        Row {
+            spacing: 1
 
             ToolButton {
-                id: signalButton
-                objectName: "connectionSignal"
-                implicitWidth: 88
+                id: audioButton
+                objectName: "connectionAudio"
+                implicitWidth: bar.iconWidth
                 implicitHeight: 28
-                hoverEnabled: true
                 leftPadding: 0
                 rightPadding: 0
                 topPadding: 0
                 bottomPadding: 0
-                text: bar.level === 0 ? qsTr("— ms") : bar.latency < 1 ? qsTr("<1 ms")
-                                                                    : qsTr("%1 ms").arg(bar.latency)
-                Accessible.name: qsTr("连接信息，%1，控制往返延迟 %2").arg(bar.quality).arg(text)
-                Accessible.expanded: bar.expanded
-                ToolTip.visible: !bar.expanded && (hovered || visualFocus)
+                hoverEnabled: true
+                enabled: bar.bridge.controlling && bar.bridge.audioAllowed && !bar.bridge.videoOptions.signInDesktop
+                Accessible.name: bar.bridge.audioRequested ? qsTr("关闭远端声音") : qsTr("播放远端声音")
+                Accessible.description: bar.bridge.audioStatus
+                Accessible.checkable: true
+                Accessible.checked: bar.bridge.audioRequested
+                ToolTip.visible: hovered || visualFocus
                 ToolTip.delay: 350
-                ToolTip.text: qsTr("%1 · 查看连接信息").arg(bar.quality)
-                onClicked: bar.toggleRequested()
+                ToolTip.text: Accessible.name
+                onClicked: bar.bridge.requestAudio(!bar.bridge.audioRequested)
 
-                contentItem: Item {
-                    Row {
-                        x: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        height: 16
-                        spacing: 2
-                        Repeater {
-                            model: 4
-                            Rectangle {
-                                required property int index
-                                y: 16 - height
-                                width: 3
-                                height: 4 + index * 4
-                                radius: 1
-                                color: index < bar.level ? bar.signalColor : Qt.alpha(bar.foreground, 0.22)
-                            }
-                        }
-                    }
-
-                    Text {
-                        anchors.left: parent.left
-                        anchors.leftMargin: 30
-                        anchors.right: parent.right
-                        anchors.rightMargin: 4
-                        horizontalAlignment: Text.AlignHCenter
-                        anchors.verticalCenter: parent.verticalCenter
-                        anchors.verticalCenterOffset: bar.compact ? -6 : 0
-                        text: signalButton.text
-                        textFormat: Text.PlainText
-                        color: bar.foreground
-                        font.pixelSize: bar.compact ? 12 : 13
-                        font.weight: Font.DemiBold
-                    }
+                contentItem: ActivityIcon {
+                    objectName: "audioActivity"
+                    active: bar.bridge.audioPlaying
+                    dark: bar.dark
+                    Accessible.ignored: true
+                    glyph: bar.bridge.audioRequested || active
+                           ? "M2 7 H5 L10 3 V17 L5 13 H2 Z M13 7 Q16 10 13 13 M16 4 Q21 10 16 16"
+                           : "M2 7 H5 L10 3 V17 L5 13 H2 Z M13 7 L19 13 M19 7 L13 13"
                 }
                 background: Rectangle {
-                    radius: 6
-                    color: Qt.alpha(bar.signalColor, signalButton.down ? 0.25
-                                    : bar.expanded || signalButton.hovered ? 0.18 : 0.09)
-                    border.color: bar.signalColor
-                    border.width: signalButton.visualFocus ? 2 : bar.expanded ? 1 : 0
+                    radius: 5
+                    color: Qt.alpha(bar.foreground, audioButton.down ? 0.18 : audioButton.hovered ? 0.10 : 0)
+                    border.color: bar.foreground
+                    border.width: audioButton.visualFocus ? 2 : 0
                 }
             }
-
-            Text {
-                id: durationLabel
-                objectName: "connectionTime"
-                x: bar.compact ? 28 : signalButton.width + indicators.spacing
-                y: bar.compact ? 13 : 0
-                height: bar.compact ? 14 : signalButton.height
-                leftPadding: bar.compact ? 0 : 5
-                rightPadding: leftPadding
-                verticalAlignment: Text.AlignVCenter
-                text: bar.duration(bar.elapsedSeconds)
-                font.family: "Consolas"
-                font.pixelSize: bar.compact ? 12 : 14
-                color: bar.foreground
-                Accessible.name: qsTr("连接时长 %1").arg(text)
+            ActivityIcon {
+                objectName: "mouseActivity"
+                width: bar.iconWidth
+                active: bar.bridge.mouseActive
+                dark: bar.dark
+                Accessible.name: active ? qsTr("鼠标活动中") : qsTr("鼠标空闲")
+                glyph: "M4 8 A6 6 0 0 1 16 8 V12 A6 6 0 0 1 4 12 Z M10 5 V8"
             }
-        }
-
-        ActivityIcon {
-            objectName: "audioActivity"
-            width: bar.compact ? 16 : implicitWidth
-            active: bar.audioPlaying
-            dark: bar.dark
-            Accessible.name: active ? qsTr("声音播放中") : qsTr("无声音")
-            glyph: "M2 7 H5 L10 3 V17 L5 13 H2 Z M13 7 Q16 10 13 13 M16 4 Q21 10 16 16"
-        }
-        ActivityIcon {
-            objectName: "mouseActivity"
-            width: bar.compact ? 16 : implicitWidth
-            active: bar.mouseActive
-            dark: bar.dark
-            Accessible.name: active ? qsTr("鼠标活动中") : qsTr("鼠标空闲")
-            glyph: "M4 8 A6 6 0 0 1 16 8 V12 A6 6 0 0 1 4 12 Z M10 5 V8"
-        }
-        ActivityIcon {
-            objectName: "keyboardActivity"
-            width: bar.compact ? 16 : implicitWidth
-            active: bar.keyboardActive
-            dark: bar.dark
-            Accessible.name: active ? qsTr("键盘活动中") : qsTr("键盘空闲")
-            glyph: "M3 4 H17 Q19 4 19 6 V14 Q19 16 17 16 H3 Q1 16 1 14 V6 Q1 4 3 4 Z"
-                   + " M5 7 H5.2 M8.3 7 H8.5 M11.5 7 H11.7 M14.8 7 H15 M5 10 H5.2 M8.3 10 H8.5"
-                   + " M11.5 10 H11.7 M14.8 10 H15 M7 13 H13"
-        }
-
-        ConnectionAlertButton {
-            id: delay
-            objectName: "latencyAlert"
-            dark: bar.dark
-            width: bar.compact ? 24 : implicitWidth
-            severity: bar.grade(bar.latency, 100, 140, 180)
-            text: qsTr("高延迟 %1 ms").arg(bar.latency)
-            glyph: "M3 16 A8 8 0 1 1 17 16 M10 12 L15 7 M4 11 H5 M10 5 V6 M15 11 H16 M9 12 A1 1 0 1 0 11 12 A1 1 0 1 0 9 12"
-            onClicked: bar.toggleRequested()
-        }
-
-        ConnectionAlertButton {
-            id: jitter
-            objectName: "variationAlert"
-            dark: bar.dark
-            width: bar.compact ? 24 : implicitWidth
-            severity: bar.grade(bar.variationMs, 30, 45, 60)
-            text: qsTr("延迟波动 %1 ms").arg(Math.round(bar.variationMs))
-            glyph: "M2 11 H5 L8 3 L12 17 L15 8 L17 11 H18"
-            onClicked: bar.toggleRequested()
-        }
-
-        ConnectionAlertButton {
-            id: packetLoss
-            objectName: "lossAlert"
-            dark: bar.dark
-            width: bar.compact ? 24 : implicitWidth
-            severity: bar.grade(bar.lossPercent, 3, 5, 10)
-            text: qsTr("丢包 %1%").arg(bar.lossPercent.toFixed(2))
-            glyph: "M3 3 H8 V8 H3 Z M12 3 H17 V8 H12 Z M3 12 H8 V17 H3 Z M12 12 L17 17 M17 12 L12 17"
-            onClicked: bar.toggleRequested()
-        }
-
-        ConnectionAlertButton {
-            id: bandwidth
-            objectName: "bandwidthAlert"
-            dark: bar.dark
-            width: bar.compact ? 24 : implicitWidth
-            severity: bar.grade(bar.bandwidthDeficitPercent, 40, 60, 80)
-            text: qsTr("带宽不足 · 视频预算为上限的 %1%").arg(100 - bar.bandwidthDeficitPercent)
-            glyph: "M2 2 L6 7 V13 L2 17 M18 2 L14 7 V13 L18 17 M10 2 V17 M7 14 L10 17 L13 14"
-            onClicked: bar.toggleRequested()
-        }
-
-        ConnectionAlertButton {
-            id: encode
-            objectName: "encodeAlert"
-            dark: bar.dark
-            width: bar.compact ? 24 : implicitWidth
-            severity: bar.codecGrade(bar.peakEncodeMs)
-            text: qsTr("编码卡顿 · 峰值 %1 ms（%2 fps）").arg(bar.peakEncodeMs.toFixed(1)).arg(bar.codecFrameRate)
-            glyph: "M2 5 L7 10 L2 15 M18 5 L13 10 L18 15 M10 3 V17"
-            onClicked: bar.toggleRequested()
-        }
-
-        ConnectionAlertButton {
-            id: decode
-            objectName: "decodeAlert"
-            dark: bar.dark
-            width: bar.compact ? 24 : implicitWidth
-            severity: bar.codecGrade(bar.peakDecodeMs)
-            text: qsTr("解码卡顿 · 峰值 %1 ms（%2 fps）").arg(bar.peakDecodeMs.toFixed(1)).arg(bar.codecFrameRate)
-            glyph: "M7 5 L2 10 L7 15 M13 5 L18 10 L13 15 M10 3 V17"
-            onClicked: bar.toggleRequested()
+            ActivityIcon {
+                objectName: "keyboardActivity"
+                width: bar.iconWidth
+                active: bar.bridge.keyboardActive
+                dark: bar.dark
+                Accessible.name: active ? qsTr("键盘活动中") : qsTr("键盘空闲")
+                glyph: "M3 4 H17 Q19 4 19 6 V14 Q19 16 17 16 H3 Q1 16 1 14 V6 Q1 4 3 4 Z"
+                       + " M5 7 H5.2 M8.3 7 H8.5 M11.5 7 H11.7 M14.8 7 H15 M5 10 H5.2 M8.3 10 H8.5"
+                       + " M11.5 10 H11.7 M14.8 10 H15 M7 13 H13"
+            }
         }
     }
 }

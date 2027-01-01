@@ -13,17 +13,16 @@ Rectangle {
         anchors.centerIn: parent
         spacing: 12
 
-        BusyIndicator {
-            objectName: "recoveryIndicator"
+        ConnectionIllustration {
             Layout.alignment: Qt.AlignHCenter
-            visible: !overlay.expired
-            running: visible && Window.visibility !== Window.Minimized && Window.visibility !== Window.Hidden
-            Accessible.ignored: true
+            Layout.bottomMargin: 8
+            glyph: overlay.expired ? "\ue7ba" : "\ue72c"
+            warning: overlay.expired
         }
         Label {
             objectName: "recoveryTitle"
             Layout.alignment: Qt.AlignHCenter
-            font.pixelSize: 22
+            font.pixelSize: 24
             font.weight: Font.DemiBold
             text: {
                 switch (overlay.bridge.recoveryStage) {
@@ -35,24 +34,39 @@ Rectangle {
                 }
             }
         }
-        Label {
-            objectName: "recoveryDetails"
+        RowLayout {
             Layout.alignment: Qt.AlignHCenter
-            color: Qt.alpha(overlay.palette.windowText, 0.75)
-            text: {
-                if (overlay.expired)
-                    return qsTr("请检查网络和对端状态后重试。")
-                if (overlay.bridge.reconnectAttempts > 0)
-                    return qsTr("第 %1 次尝试 · 剩余 %2 秒")
-                        .arg(overlay.bridge.reconnectAttempts).arg(overlay.bridge.recoverySeconds)
-                return qsTr("剩余 %1 秒").arg(overlay.bridge.recoverySeconds)
+            spacing: 10
+            BusyIndicator {
+                objectName: "recoveryIndicator"
+                Layout.preferredWidth: 20
+                Layout.preferredHeight: 20
+                visible: !overlay.expired
+                running: visible && Window.visibility !== Window.Minimized && Window.visibility !== Window.Hidden
+                Accessible.ignored: true
+            }
+            Label {
+                objectName: "recoveryDetails"
+                Layout.maximumWidth: overlay.width - 84
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                color: Qt.alpha(overlay.palette.windowText, 0.75)
+                text: {
+                    if (overlay.expired)
+                        return qsTr("请检查网络和对端状态后重试。")
+                    if (overlay.bridge.reconnectAttempts > 0)
+                        return qsTr("第 %1 次尝试 · 剩余 %2 秒")
+                            .arg(overlay.bridge.reconnectAttempts).arg(overlay.bridge.recoverySeconds)
+                    return qsTr("剩余 %1 秒").arg(overlay.bridge.recoverySeconds)
+                }
             }
         }
         RowLayout {
             Layout.alignment: Qt.AlignHCenter
             Layout.topMargin: 12
-            spacing: 12
+            spacing: 8
             Button {
+                Layout.minimumWidth: 112
                 objectName: "retryConnection"
                 visible: overlay.expired
                 text: qsTr("重新连接")
@@ -60,6 +74,7 @@ Rectangle {
                 onClicked: overlay.bridge.retryConnection()
             }
             Button {
+                Layout.minimumWidth: 112
                 objectName: "cancelRecovery"
                 text: overlay.expired ? qsTr("退出远控") : qsTr("取消连接")
                 onClicked: overlay.bridge.disconnectSession()

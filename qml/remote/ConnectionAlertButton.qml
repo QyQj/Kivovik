@@ -8,11 +8,13 @@ ToolButton {
     id: alert
 
     required property string glyph
+    property string solidGlyph
     required property int severity
     required property bool dark
     readonly property string severityLabel: ["", qsTr("轻度"), qsTr("中度"), qsTr("重度")][severity]
     readonly property color ink: dark ? ["transparent", "#ffe067", "#ff983f", "#ff626e"][severity]
                                       : ["transparent", "#846100", "#a84400", "#bd132b"][severity]
+    readonly property color edge: dark ? "#090e14" : "#ffffff"
     visible: severity > 0
 
     implicitWidth: 28
@@ -27,6 +29,12 @@ ToolButton {
     ToolTip.delay: 250
     ToolTip.text: Accessible.name
 
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.AllButtons & ~Qt.LeftButton
+        onWheel: wheel => wheel.accepted = true
+    }
+
     contentItem: Item {
         Shape {
             anchors.horizontalCenter: parent.horizontalCenter
@@ -35,25 +43,46 @@ ToolButton {
             height: 20
             preferredRendererType: Shape.CurveRenderer
             ShapePath {
-                strokeColor: alert.ink
+                strokeColor: alert.edge
                 fillColor: "transparent"
-                strokeWidth: 1.8
+                strokeWidth: 3.1
                 capStyle: ShapePath.RoundCap
                 joinStyle: ShapePath.RoundJoin
                 PathSvg { path: alert.glyph }
+            }
+            ShapePath {
+                strokeColor: alert.ink
+                fillColor: "transparent"
+                strokeWidth: alert.hovered || alert.down ? 1.9 : 1.5
+                capStyle: ShapePath.RoundCap
+                joinStyle: ShapePath.RoundJoin
+                PathSvg { path: alert.glyph }
+            }
+            ShapePath {
+                strokeColor: alert.edge
+                strokeWidth: 1.5
+                fillColor: alert.edge
+                joinStyle: ShapePath.RoundJoin
+                PathSvg { path: alert.solidGlyph }
+            }
+            ShapePath {
+                strokeColor: "transparent"
+                fillColor: alert.ink
+                PathSvg { path: alert.solidGlyph }
             }
         }
 
         Row {
             anchors.horizontalCenter: parent.horizontalCenter
-            y: 23
-            spacing: 2
+            y: 22
             Repeater {
                 model: alert.severity
                 Rectangle {
-                    width: 4
-                    height: 2
-                    radius: 1
+                    width: 6
+                    height: 4
+                    radius: 2
+                    border.color: alert.edge
+                    border.width: 1
                     color: alert.ink
                 }
             }
@@ -62,7 +91,7 @@ ToolButton {
 
     background: Rectangle {
         radius: 6
-        color: Qt.alpha(alert.ink, alert.down ? 0.28 : alert.hovered ? 0.20 : 0.10)
+        color: "transparent"
         border.color: alert.ink
         border.width: alert.visualFocus ? 2 : 0
     }

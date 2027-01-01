@@ -1,9 +1,11 @@
 import QtQuick
+import QtQuick.Controls
 
 ControlMenu {
     id: root
     required property QtObject bridge
-    title: qsTr("外设")
+    readonly property bool canPlayAudio: bridge.controlling && bridge.audioAllowed && !bridge.videoOptions.signInDesktop
+    title: qsTr("键鼠与声音")
 
     SelectionMenu {
         title: qsTr("鼠标模式")
@@ -52,5 +54,27 @@ ControlMenu {
                   {label: qsTr("关闭"), value: 2}]
         selectedValue: root.bridge.shortcutMode
         onChosen: option => root.bridge.shortcutMode = option.value
+    }
+    MenuSeparator {}
+    MenuItem {
+        text: root.bridge.audioStatus
+        enabled: false
+    }
+    MenuItem {
+        objectName: "playSystemAudio"
+        text: qsTr("播放对方的系统声音")
+        enabled: root.canPlayAudio
+        checkable: true
+        checked: root.bridge.audioRequested
+        onTriggered: root.bridge.requestAudio(checked)
+    }
+    SelectionMenu {
+        title: qsTr("首选音质")
+        enabled: root.canPlayAudio && root.bridge.adaptiveAudio
+        selectedValue: root.bridge.audioPreference
+        options: [{label: qsTr("流畅 · 64 kbps"), value: 0},
+                  {label: qsTr("标准 · 128 kbps"), value: 1},
+                  {label: qsTr("高品质 · 256 kbps"), value: 2}]
+        onChosen: option => root.bridge.selectAudioQuality(option.value)
     }
 }

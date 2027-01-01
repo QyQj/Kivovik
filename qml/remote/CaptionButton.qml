@@ -13,6 +13,8 @@ ToolButton {
     font.family: "Segoe Fluent Icons"
     ToolTip.visible: (hovered || visualFocus) && !nativeHovered
     ToolTip.text: Accessible.name
+    Keys.onReturnPressed: click()
+    Keys.onEnterPressed: click()
 
     contentItem: Text {
         text: button.text

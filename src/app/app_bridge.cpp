@@ -42,6 +42,7 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString approvalText READ approvalText NOTIFY statusChanged)
     Q_PROPERTY(bool previewAvailable READ previewAvailable NOTIFY previewAvailableChanged)
     Q_PROPERTY(QString statusPlacement READ statusPlacement WRITE setStatusPlacement NOTIFY statusPlacementChanged)
+    Q_PROPERTY(int actionLabelMode READ actionLabelMode WRITE setActionLabelMode NOTIFY actionLabelModeChanged)
     Q_PROPERTY(QString pairingCode READ pairingCode NOTIFY statusChanged)
     Q_PROPERTY(bool listening READ listening NOTIFY statusChanged)
     Q_PROPERTY(bool startupEnabled READ startupEnabled NOTIFY statusChanged)
@@ -82,6 +83,7 @@ class AppBridge : public QObject {
     Q_PROPERTY(QString desktopLoadingStage READ desktopLoadingStage NOTIFY statusChanged)
     Q_PROPERTY(QString streamDiagnostic READ streamDiagnostic NOTIFY streamDiagnosticChanged)
     Q_PROPERTY(QString desktopStats READ desktopStats NOTIFY desktopStatsChanged)
+    Q_PROPERTY(QString displayedVideoFormat READ displayedVideoFormat NOTIFY desktopStatsChanged)
     Q_PROPERTY(int connectionSeconds READ connectionSeconds NOTIFY connectionMetricsChanged)
     Q_PROPERTY(double controlRttMs READ controlRttMs NOTIFY connectionMetricsChanged)
     Q_PROPERTY(double rttVariationMs READ rttVariationMs NOTIFY connectionMetricsChanged)
@@ -301,6 +303,19 @@ public:
         emit statusPlacementChanged();
         if (preferences.status() != QSettings::NoError) emit statusChanged();
     }
+    int actionLabelMode() const
+    {
+        const int mode = preferences.value("window/actionLabelMode").toInt();
+        return mode >= 0 && mode <= 2 ? mode : 0;
+    }
+    void setActionLabelMode(int mode)
+    {
+        if (mode < 0 || mode > 2 || mode == actionLabelMode()) return;
+        preferences.setValue("window/actionLabelMode", mode);
+        syncPreferences();
+        emit actionLabelModeChanged();
+        if (preferences.status() != QSettings::NoError) emit statusChanged();
+    }
     int shortcutMode() const { return shortcutSetting; }
     void setShortcutMode(int mode)
     {
@@ -340,6 +355,7 @@ public:
             qWarning() << "Cannot open stream log folder" << directory;
     }
     QString desktopStats() const { return presentation.stats(); }
+    QString displayedVideoFormat() const { return presentation.displayedVideoFormat(); }
     int connectionSeconds() const { return metrics.seconds; }
     double controlRttMs() const { return metrics.rttMs; }
     double rttVariationMs() const { return metrics.variationMs; }
@@ -672,6 +688,7 @@ signals:
     void statusChanged();
     void previewAvailableChanged();
     void statusPlacementChanged();
+    void actionLabelModeChanged();
     void shortcutModeChanged();
     void inputReleased();
     void toggleFullScreenRequested();

@@ -16,7 +16,10 @@ ApplicationWindow {
     property bool sessionShown: false
     property bool detailsOpen: false
     readonly property bool recovering: bridge.recoveryStage.length > 0
-    readonly property bool controlCenterVisible: controlCenter.chainVisible || sessionActions.menuOpen || virtualDialog.active
+    readonly property bool controlCenterVisible: controlCenter.chainVisible || sessionActions.menuOpen
+                                                 || displayTabs.menuOpen || virtualDialog.active
+    readonly property bool toolbarBlocking: floatingBar.visible
+                                            && (!floatingBar.pinned || floatingBar.hovered || released || floatingBar.keyboardFocus)
 
     readonly property bool fullScreen: visibility === Window.FullScreen
     property bool released: false
@@ -30,7 +33,7 @@ ApplicationWindow {
         if (!sessionShown || visibility !== Window.Windowed || switching)
             return
         fitOnFirstFrame = !surface.hasFrame
-        bridge.fitRemoteWindow(remoteWindow, titleBar.implicitHeight + (displayTabs.available ? displayTabs.implicitHeight : 0))
+        bridge.fitRemoteWindow(remoteWindow, titleBar.implicitHeight + indicators.bottomHeight)
     }
 
     Timer {
@@ -43,6 +46,17 @@ ApplicationWindow {
         if (bridge.videoOptions.signInDesktop) return
         bridge.release()
         bridge.files.openWindow(filesWindow)
+    }
+
+    function resumeInput() {
+        resuming = true
+        hideDelay.stop()
+        released = false
+        Qt.callLater(() => {
+            remoteWindow.resuming = false
+            if (surface.inputTarget.pointerInVideo)
+                remoteWindow.bridge.enterSurface()
+        })
     }
 
     function toggleFullScreen() {
@@ -94,10 +108,8 @@ ApplicationWindow {
         enabled: !remoteWindow.recovering
         bridge: remoteWindow.bridge
         fullScreen: remoteWindow.fullScreen
-        compact: fullScreen || titleBar.compactActions
-        availableWidth: fullScreen
-            ? remoteWindow.width - 2 * (connectionBar.x + connectionBar.width) - floatingBar.otherControlsWidth
-            : titleBar.remainingWidth - titleBar.reservedTitleWidth - 32
+        screenTabs: displayTabs
+        onControlCenterRequested: button => controlCenter.popup(button, 0, button.height)
         onFilesRequested: remoteWindow.openFiles()
         onFullScreenRequested: remoteWindow.toggleFullScreen()
     }
@@ -114,6 +126,16 @@ ApplicationWindow {
         objectName: "controlCenterMenu"
         bridge: remoteWindow.bridge
         targetWindow: remoteWindow
+        screenTabs: displayTabs
+        inputPaused: remoteWindow.released
+        onFilesRequested: remoteWindow.openFiles()
+        onInputToggleRequested: {
+            if (remoteWindow.released) remoteWindow.resumeInput()
+            else {
+                remoteWindow.released = true
+                remoteWindow.bridge.release()
+            }
+        }
         onVirtualDisplayRequested: virtualDialog.show(false)
     }
 
@@ -160,6 +182,7 @@ ApplicationWindow {
                 virtualDialog.active = false
                 controlCenter.dismiss()
                 sessionActions.dismiss()
+                displayTabs.dismiss()
             }
             if (recovering) {
                 warningTimer.stop()
@@ -177,6 +200,7 @@ ApplicationWindow {
                 remoteWindow.released = false
                 hideDelay.stop()
                 warningTimer.stop()
+                floatingBar.pinned = false
                 remoteWindow.hide()
             }
         }
@@ -184,25 +208,16 @@ ApplicationWindow {
 
     ColumnLayout {
         anchors.fill: parent
+        anchors.bottomMargin: indicators.bottomHeight
         spacing: 0
         RemoteTitleBar {
             id: titleBar
             quickActions: sessionActions
             visible: !remoteWindow.fullScreen
             menuOpen: remoteWindow.controlCenterVisible
-            statusWidth: connectionBar.x + connectionBar.width
+            statusWidth: indicators.visible ? indicators.titleWidth : 0
             Layout.fillWidth: true
             targetWindow: remoteWindow
-            onControlCenterRequested: button => controlCenter.popup(button, 0, button.height)
-        }
-        LayoutItemProxy {
-            target: displayTabs
-            visible: !remoteWindow.fullScreen && displayTabs.available
-            Layout.fillWidth: true
-            Layout.fillHeight: false
-            Layout.maximumHeight: displayTabs.implicitHeight
-            Layout.leftMargin: 8
-            Layout.rightMargin: 8
         }
         RemoteDesktopSurface {
             id: surface
@@ -216,56 +231,26 @@ ApplicationWindow {
             Layout.alignment: Qt.AlignHCenter
             bridge: remoteWindow.bridge
             inputAvailable: dropAvailable && remoteWindow.active
-            dropAvailable: remoteWindow.sessionShown && !remoteWindow.recovering
+            dropAvailable: remoteWindow.sessionShown && !remoteWindow.recovering && !remoteWindow.released
                             && remoteWindow.visibility !== Window.Minimized
                             && !remoteWindow.controlCenterVisible && !remoteWindow.switching
-                            && !remoteWindow.bridge.files.opening && !floatingBar.visible && !remoteWindow.bridge.screenChangePending
+                            && !remoteWindow.bridge.files.opening && !remoteWindow.toolbarBlocking && !remoteWindow.bridge.screenChangePending
         }
     }
 
-    ConnectionStatusBar {
-        id: connectionBar
-        objectName: "connectionStatusBar"
-        x: 8
-        y: floating ? 8 : Math.round((titleBar.height - height) / 2)
+    SessionIndicators {
+        id: indicators
+        bridge: remoteWindow.bridge
         visible: remoteWindow.sessionShown && !remoteWindow.recovering
         enabled: !remoteWindow.bridge.gameMouse || !remoteWindow.bridge.inputEngaged
-        audioPlaying: remoteWindow.bridge.audioPlaying
-        mouseActive: remoteWindow.bridge.mouseActive
-        keyboardActive: remoteWindow.bridge.keyboardActive
-        elapsedSeconds: remoteWindow.bridge.connectionSeconds
-        rttMs: remoteWindow.bridge.controlRttMs
-        variationMs: remoteWindow.bridge.rttVariationMs
-        lossPercent: remoteWindow.bridge.videoLossPercent
-        bandwidthDeficitPercent: remoteWindow.bridge.bandwidthDeficitPercent
-        codecFrameRate: remoteWindow.bridge.codecFrameRate
-        peakEncodeMs: remoteWindow.bridge.peakEncodeMs
-        peakDecodeMs: remoteWindow.bridge.peakDecodeMs
-        compact: !floating && remoteWindow.width < 760
-        floating: remoteWindow.fullScreen
+        fullScreen: remoteWindow.fullScreen
+        titleX: titleBar.statusX
+        titleHeight: remoteWindow.fullScreen ? 0 : titleBar.height
+        toolbarBottom: floatingBar.visible ? floatingBar.y + floatingBar.height : 0
+        videoRect: Qt.rect(surface.x + surface.inputTarget.x, surface.y + surface.inputTarget.y,
+                           surface.inputTarget.width, surface.inputTarget.height)
         expanded: remoteWindow.detailsOpen
         onToggleRequested: remoteWindow.detailsOpen = !remoteWindow.detailsOpen
-    }
-
-    Loader {
-        x: connectionBar.x
-        y: (remoteWindow.fullScreen ? connectionBar.y + connectionBar.height : titleBar.height) + 6
-        width: Math.min(376, remoteWindow.width - 16)
-        height: Math.min(implicitHeight, remoteWindow.height - y - 8)
-        active: remoteWindow.detailsOpen
-        enabled: connectionBar.enabled
-        sourceComponent: ConnectionDetails {
-            objectName: "connectionDetails"
-            stats: remoteWindow.bridge.desktopStats
-            diagnostic: remoteWindow.bridge.streamDiagnostic
-            capturing: remoteWindow.bridge.capturing
-            gameMouse: remoteWindow.bridge.gameMouse
-            mouseBackend: remoteWindow.bridge.mouseBackend
-            quality: connectionBar.quality
-            signalColor: connectionBar.signalColor
-            alerts: connectionBar.alerts
-            onCloseRequested: remoteWindow.detailsOpen = false
-        }
     }
 
     Shortcut {
@@ -304,27 +289,27 @@ ApplicationWindow {
     }
     FullScreenBar {
         id: floatingBar
-        screenTabs: displayTabs
         objectName: "fullScreenBar"
+        readonly property bool keyboardFocus: activeFocus && !!(remoteWindow.activeFocusItem as Control)?.visualFocus
         anchors.top: parent.top
         anchors.horizontalCenter: parent.horizontalCenter
         width: implicitWidth
         released: remoteWindow.released
-        visible: remoteWindow.fullScreen && !remoteWindow.recovering && !remoteWindow.resuming && (released || remoteWindow.controlCenterVisible
-                  || topEdge.hovered || hovered || hideDelay.running)
+        visible: remoteWindow.fullScreen && !remoteWindow.recovering && !remoteWindow.resuming
+                 && (released || remoteWindow.controlCenterVisible || pinned || keyboardFocus
+                     || topEdge.hovered || hovered || hideDelay.running)
         onHoveredChanged: if (!hovered && visible && !remoteWindow.resuming) hideDelay.restart()
-        onMenuRequested: button => controlCenter.popup(button, 0, button.height)
-        onResumeRequested: {
-            remoteWindow.resuming = true
-            hideDelay.stop()
-            remoteWindow.released = false
-            Qt.callLater(() => {
-                remoteWindow.resuming = false
-                if (surface.inputTarget.pointerInVideo)
-                    remoteWindow.bridge.enterSurface()
-            })
-        }
+        onResumeRequested: remoteWindow.resumeInput()
         quickActions: sessionActions
+    }
+    Button {
+        objectName: "resumeWindowInput"
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: indicators.bottomHeight + 34
+        visible: remoteWindow.released && !remoteWindow.fullScreen && !remoteWindow.recovering
+        text: qsTr("已释放键鼠 · 继续接管")
+        onClicked: remoteWindow.resumeInput()
     }
     Timer { id: hideDelay; interval: 500 }
     ToolTip {

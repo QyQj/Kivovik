@@ -152,6 +152,9 @@ qt_add_qml_module(Kivovik
         qml/PairedDeviceRow.qml
         qml/remote/RemoteWindow.qml
         qml/remote/ScreenTabs.qml
+        qml/remote/SessionCommands.qml
+        qml/remote/SessionIndicators.qml
+        qml/remote/ConnectionAlerts.qml
         qml/remote/ConnectionIllustration.qml
         qml/remote/ActivityIcon.qml
         qml/remote/ConnectionStatusBar.qml
@@ -179,6 +182,7 @@ qt_add_qml_module(Kivovik
         qml/remote/QualityMenu.qml
         qml/remote/EncoderMenu.qml
         qml/remote/PeripheralsMenu.qml
+        qml/remote/ControlCenterHeader.qml
         qml/remote/ControlCenterMenu.qml
         qml/remote/CaptionButton.qml
         qml/remote/RemoteDesktopSurface.qml

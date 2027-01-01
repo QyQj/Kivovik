@@ -28,6 +28,7 @@ public:
     QQuickWindow* window() const;
     bool hasFrame() const;
     bool hasUserFrame() const;
+    QString displayedVideoFormat() const;
     bool usesLocalCursor() const;
     QSize sourceSize() const;
     QString loadingStage() const;

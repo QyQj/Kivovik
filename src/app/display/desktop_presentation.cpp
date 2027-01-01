@@ -37,6 +37,12 @@ struct DesktopPresentation::Impl : QObject {
     QQuickWindow* window() const { return remoteDisplay; }
     bool hasFrame() const { return !desktopItem.frameSize().isEmpty(); }
     bool hasUserFrame() const { return userFrame && hasFrame(); }
+    QString displayedVideoFormat() const
+    {
+        if (!hasFrame()) return {};
+        const auto codec = displayedCodec == VideoCodec::hevc ? QStringLiteral("HEVC") : codecName(displayedCodec);
+        return codec + (displayedChroma444 ? QStringLiteral(" · 4:4:4") : QStringLiteral(" · 4:2:0"));
+    }
     bool usesLocalCursor() const { return displayedLocalCursor; }
     QSize sourceSize() const { return displayedSourceSize; }
     QString loadingStage() const;
@@ -873,6 +879,7 @@ bool DesktopPresentation::ready() const { return impl->ready(); }
 QQuickWindow* DesktopPresentation::window() const { return impl->window(); }
 bool DesktopPresentation::hasFrame() const { return impl->hasFrame(); }
 bool DesktopPresentation::hasUserFrame() const { return impl->hasUserFrame(); }
+QString DesktopPresentation::displayedVideoFormat() const { return impl->displayedVideoFormat(); }
 bool DesktopPresentation::usesLocalCursor() const { return impl->usesLocalCursor(); }
 QSize DesktopPresentation::sourceSize() const { return impl->sourceSize(); }
 QString DesktopPresentation::loadingStage() const { return impl->loadingStage(); }

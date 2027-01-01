@@ -7,6 +7,7 @@ FloatingPanel {
     id: details
 
     required property string stats
+    required property string summary
     required property string diagnostic
     required property bool capturing
     required property bool gameMouse
@@ -52,7 +53,10 @@ FloatingPanel {
         y: 7
         width: 28
         height: 28
-        padding: 0
+        leftPadding: 0
+        rightPadding: 0
+        topPadding: 0
+        bottomPadding: 0
         hoverEnabled: true
         Accessible.name: qsTr("收起连接信息")
         onClicked: details.closeRequested()
@@ -94,6 +98,17 @@ FloatingPanel {
             width: scroll.availableWidth
             topPadding: 9
             spacing: 6
+
+            Text {
+                objectName: "connectionSummary"
+                width: body.width - 30
+                x: 14
+                text: details.summary
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: details.foreground
+                font.pixelSize: 13
+            }
 
             Repeater {
                 model: details.alerts

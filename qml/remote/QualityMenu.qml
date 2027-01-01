@@ -5,7 +5,7 @@ ControlMenu {
     required property QtObject bridge
     readonly property var options: bridge.videoOptions
     readonly property bool available: !bridge.videoSettingsPending
-    title: qsTr("画质")
+    title: qsTr("画质与编码")
 
     SelectionMenu {
         title: qsTr("色度采样")
@@ -36,4 +36,15 @@ ControlMenu {
         selected: root.bridge.allowRenderSkipping
         onChosen: root.bridge.allowRenderSkipping = !root.bridge.allowRenderSkipping
     }
+    SelectionMenu {
+        title: qsTr("桌面采集")
+        options: root.options.canUseWgc || root.options.canUseDxgi
+                 ? [{label: qsTr("Windows Graphics Capture (WGC)"), value: 0, enabled: root.options.canUseWgc},
+                    {label: qsTr("DXGI 桌面复制"), value: 1, enabled: root.options.canUseDxgi}]
+                 : [{label: qsTr("GDI 软件采集"), value: 0, enabled: false}]
+        selectedValue: root.options.capture
+        available: !root.bridge.videoSettingsPending
+        onChosen: option => root.bridge.changeCaptureBackend(option.value)
+    }
+    EncoderMenu { bridge: root.bridge }
 }

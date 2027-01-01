@@ -30,6 +30,9 @@ Item {
         property string peerId: ""
         property bool previewAvailable: false
         property string statusPlacement: "title"
+        property int actionLabelMode: 0
+        property string displayedVideoFormat: ""
+        function requestAudio(value) { audioRequested = value }
         property bool controlling: false
         property string recoveryStage: ""
         property int reconnectAttempts: 0
@@ -225,9 +228,11 @@ Item {
         function init() {
             bridge.connected = false
             bridge.connecting = false
-            bridge.peerId = bridge.approvalText = ""
+            bridge.peerId = bridge.approvalText = bridge.displayedVideoFormat = ""
             bridge.previewAvailable = false
+            bridge.actionLabelMode = 0
             bridge.statusPlacement = "title"
+            bridge.audioAllowed = bridge.audioRequested = false
             bridge.controlling = false
             bridge.fileDragAvailable = false
             bridge.files.preview = []
@@ -247,7 +252,7 @@ Item {
             bridge.controlRttMs = bridge.rttVariationMs = bridge.videoLossPercent = -1
             bridge.bandwidthDeficitPercent = bridge.codecFrameRate = 0
             bridge.peakEncodeMs = bridge.peakDecodeMs = 0
-            bridge.fits = 0
+            bridge.fits = bridge.fitTitleHeight = 0
             bridge.recoveryStage = ""
             bridge.pairing = bridge.authorizing = bridge.gameMouse = false
             bridge.mouseBackend = ""
@@ -495,6 +500,16 @@ Item {
             tryCompare(remote, "visible", false)
             compare(spinner.running, false)
         }
+        function openDisplayMenu(center) {
+            for (let i = 0; i < center.count; ++i) {
+                const displays = center.menuAt(i)
+                if (displays?.objectName !== "screenAndPrivacy") continue
+                mouseClick(center.itemAt(i))
+                tryCompare(displays, "opened", true)
+                return displays
+            }
+            fail("Missing screen and privacy menu")
+        }
         function test_virtualDisplayAndSignIn() {
             connectAs(true)
             const original = bridge.videoOptions
@@ -511,6 +526,7 @@ Item {
                 tryCompare(option, "enabled", true)
                 mouseClick(findChild(remote, "controlCenterButton"))
                 tryCompare(center, "opened", true)
+                openDisplayMenu(center)
                 mouseClick(option)
                 const loader = findChild(remote, "virtualDisplayLoader")
                 const dialog = loader.item
@@ -523,6 +539,7 @@ Item {
 
                 mouseClick(findChild(remote, "controlCenterButton"))
                 tryCompare(center, "opened", true)
+                openDisplayMenu(center)
                 mouseClick(option)
                 const loginDialog = loader.item
                 tryCompare(loginDialog, "opened", true)
@@ -536,6 +553,7 @@ Item {
                 tryCompare(remote, "controlCenterVisible", false)
                 mouseClick(findChild(remote, "controlCenterButton"))
                 tryCompare(center, "opened", true)
+                openDisplayMenu(center)
                 mouseClick(option)
                 tryCompare(loader.item, "opened", true)
                 loader.item.close()
@@ -572,9 +590,8 @@ Item {
             const remove = findChild(remote, "removeVirtualDisplay")
             const loader = findChild(remote, "virtualDisplayLoader")
             const strip = findChild(remote, "screenTabStrip")
-            const next = findChild(remote, "nextScreenTabs")
-            const previous = findChild(remote, "previousScreenTabs")
-            verify(!!tabs && !!plus && !!replace && !!edit && !!remove && !!loader && !!strip && !!next && !!previous)
+            const picker = findChild(remote, "screenPicker")
+            verify(!!tabs && !!plus && !!replace && !!edit && !!remove && !!loader && !!strip && !!picker)
             compare(tabs.visible, false)
             bridge.desktopItem.implicitWidth = 1920
             bridge.desktopItem.implicitHeight = 1080
@@ -592,24 +609,33 @@ Item {
                     remote.showNormal()
                     tryCompare(remote, "visibility", Window.Windowed)
                     remote.width = remote.minimumWidth
-                    tryVerify(() => bridge.fitTitleHeight > 32)
+                    remote.height = remote.minimumHeight
+                    tryCompare(bridge, "fitTitleHeight", 48)
                 }
                 tryCompare(tabs, "visible", true)
                 tryVerify(() => tabs.height >= 28 && tabs.height <= 44)
                 tryVerify(() => bridge.inputArea.height > 100)
-                tryCompare(next, "visible", true)
-                tryVerify(() => strip.width > 100 && strip.width < strip.contentWidth)
                 compare(plus.enabled, false)
                 compare(replace.visible, false)
-                tryCompare(next, "enabled", true)
-                mouseClick(next)
-                tryVerify(() => strip.contentX > 0)
-                mouseClick(previous)
-                tryCompare(strip, "contentX", 0)
-                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {canUseVirtualDisplay: true})
+                if (!data.fullScreen) {
+                    tryCompare(picker, "visible", true)
+                    mouseClick(picker)
+                    tryCompare(picker.menu, "opened", true)
+                    compare(bridge.inputArea.enabled, false)
+                    compare(picker.menu.itemAt(0).checked, true)
+                    mouseClick(picker.menu.itemAt(1))
+                    tryCompare(bridge, "videoRequest", ["select", 2, -1])
+                    tryCompare(picker.menu, "opened", false)
+                    compare(picker.menu.itemAt(0).checked, true)
+                    bridge.videoRequest = []
+                }
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {
+                    canUseVirtualDisplay: true, screens: screens.slice(0, 2)
+                })
+                tryCompare(strip, "visible", true)
                 tryCompare(replace, "visible", true)
-                const first = findChild(strip.contentItem, "screenTab0")
-                const second = findChild(strip.contentItem, "screenTab1")
+                const first = findChild(strip, "screenTab0")
+                const second = findChild(strip, "screenTab1")
                 verify(!!first && !!second)
                 tryCompare(first, "highlighted", true)
                 first.forceActiveFocus(Qt.TabFocusReason)
@@ -632,7 +658,11 @@ Item {
                     screens: converted, virtualDisplay: true, virtualCount: 1, width: 1920, height: 1080,
                     bitsPerChannel: 8, refreshMilliHz: 60000, privacy: false
                 })
-                tryVerify(() => strip.contentX > 0)
+                tryCompare(tabs, "current", 9)
+                if (tabs.overflow) {
+                    compare(picker.menu.itemAt(9).checked, true)
+                    compare(picker.menu.itemAt(0).checked, false)
+                }
                 tryCompare(remove, "visible", true)
                 compare(remove.text, qsTr("还原物理屏"))
                 mouseClick(remove)
@@ -662,7 +692,7 @@ Item {
                 bridge.videoOptions = Object.assign({}, bridge.videoOptions, {virtualCount: 1, privacy: true})
                 compare(plus.enabled, false)
                 compare(remove.visible, false)
-                const blocked = findChild(strip.contentItem, "screenTab0")
+                const blocked = findChild(strip, "screenTab0")
                 verify(!!blocked)
                 compare(blocked.enabled, false)
             } finally {
@@ -703,6 +733,7 @@ Item {
                 verify(waitForRendering(open))
                 mouseClick(open)
                 tryCompare(menu, "opened", true)
+                openDisplayMenu(menu)
                 compare(virtual.enabled, false)
                 compare(restore.visible, true)
                 mouseClick(restore)
@@ -712,8 +743,10 @@ Item {
                 compare(virtual.enabled, true)
                 const strip = findChild(remote, "screenTabStrip")
                 verify(!!strip)
-                const physical = findChild(strip.contentItem, "screenTab0")
+                const physical = findChild(strip, "screenTab0")
                 verify(!!physical)
+                tryCompare(menu, "chainVisible", false)
+                verify(waitForRendering(physical))
                 mouseClick(physical)
                 tryCompare(bridge, "videoRequest", ["select", 1, -1])
             } finally {
@@ -737,7 +770,7 @@ Item {
                     canUseVirtualDisplay: true, virtualDisplay: true, virtualCount: 2,
                     supportsOddSize: false, removeNeedsSoftware: true
                 })
-                const primary = findChild(strip.contentItem, "screenTab0")
+                const primary = findChild(strip, "screenTab0")
                 verify(!!primary)
                 verify(waitForRendering(primary))
                 compare(primary.incompatible, true)
@@ -946,13 +979,13 @@ Item {
         function test_fitOnRestore() {
             connectAs(true)
             tryCompare(remote, "visibility", Window.Maximized)
-            tryCompare(bridge.titleLabel, "height", 40)
+            tryCompare(bridge.titleLabel, "height", 48)
             waitForRendering(bridge.titleLabel, 1000)
             compare(bridge.fits, 0)
             bridge.maximizeButton.clicked()
             tryCompare(remote, "visibility", Window.Windowed)
             tryCompare(bridge, "fits", 1)
-            compare(bridge.fitTitleHeight, 32)
+            compare(bridge.fitTitleHeight, 48)
             tryCompare(bridge.titleLabel, "height", bridge.fitTitleHeight)
 
             bridge.desktopItem.implicitWidth = 1920
@@ -964,7 +997,7 @@ Item {
 
             remote.showMaximized()
             tryCompare(remote, "visibility", Window.Maximized)
-            tryCompare(bridge.titleLabel, "height", 40)
+            tryCompare(bridge.titleLabel, "height", 48)
             waitForRendering(bridge.titleLabel, 1000)
             remote.showNormal()
             tryCompare(bridge, "fits", 3)
@@ -1042,7 +1075,8 @@ Item {
             tryCompare(remote, "visibility", Window.Windowed)
             remote.width = remote.minimumWidth
             remote.height = remote.minimumHeight
-            tryVerify(() => bridge.titleLabel.x >= bar.x + bar.width)
+            tryVerify(() => bridge.titleLabel.mapToItem(remote.contentItem, 0, 0).x
+                             >= bar.mapToItem(remote.contentItem, bar.width, 0).x)
             bridge.desktopStats = Array(18).fill("UDP").join("\n")
             mouseClick(loss)
             tryCompare(remote, "detailsOpen", true)
@@ -1102,18 +1136,19 @@ Item {
             tryCompare(remote, "visibility", Window.Windowed)
             remote.width = remote.minimumWidth
             remote.height = remote.minimumHeight
-            tryCompare(center, "compact", true)
-            tryVerify(() => bridge.titleLabel.x >= bar.x + bar.width && bridge.titleLabel.width > 20)
+            tryVerify(() => bridge.titleLabel.mapToItem(remote.contentItem, 0, 0).x
+                             >= bar.mapToItem(remote.contentItem, bar.width, 0).x && bridge.titleLabel.width > 20)
+            const compact = center.compact
+            const before = center.mapToItem(remote.contentItem, 0, 0).x
             let right = bridge.titleLabel.mapToItem(remote.contentItem, bridge.titleLabel.width, 0).x
-            for (const name of ["bitrateButton", "frameRateButton", "resolutionButton", "fileTransferButton", "fullScreenButton"]) {
+            for (const name of ["fullScreenButton", "fileTransferButton", "controlCenterButton"]) {
                 const button = findChild(remote, name)
-                verify(!!button, "Object exists")
-                verify(button.visible && button.compact && button.glyph.length > 0)
+                verify(!!button && button.visible && button.glyph.length > 0)
+                compare(button.compact, compact)
                 const left = button.mapToItem(remote.contentItem, 0, 0).x
                 verify(left >= right && button.width >= 24)
                 right = left + button.width
             }
-            verify(center.mapToItem(remote.contentItem, 0, 0).x >= right)
             for (const alert of [bandwidth, encode, decode]) {
                 mouseClick(alert)
                 tryCompare(remote, "detailsOpen", true)
@@ -1128,7 +1163,8 @@ Item {
             bridge.peakDecodeMs = 0
             bridge.bandwidthDeficitPercent = 0
             verify(!bandwidth.visible && !decode.visible)
-            tryCompare(center, "compact", false)
+            tryCompare(center, "compact", compact)
+            compare(center.mapToItem(remote.contentItem, 0, 0).x, before)
         }
 
         function test_connectionMouseBackend() {
@@ -1218,6 +1254,11 @@ Item {
                 bridge.toggleFullScreenRequested()
                 tryCompare(remote, "fullScreen", true)
                 bridge.inputReleased()
+            }
+            if (!data.fullScreen) {
+                remote.showNormal()
+                remote.width = 1120
+                remote.height = 720
             }
             tryCompare(bitrate, "visible", true)
             const original = bridge.videoOptions
@@ -1320,15 +1361,17 @@ Item {
                 tryCompare(resolution, "text", qsTr("3840 × 2160"))
 
                 remote.width = remote.minimumWidth
-                tryCompare(files, "compact", true)
-                tryCompare(bitrate, "text", qsTr("100M"))
+                tryCompare(files, "visible", true)
+                tryCompare(bitrate, "text", qsTr("100 Mbps"))
                 compare(bitrate.hint, qsTr("码率上限 · 100 Mbps"))
                 compare(fps.text, qsTr("144 FPS"))
-                compare(resolution.text, qsTr("3840×2160"))
+                compare(resolution.text, qsTr("3840 × 2160"))
                 for (const button of [bitrate, fps, resolution]) {
                     verify(button.glyph.length > 0)
-                    tryCompare(button, "compact", false)
-                    tryVerify(() => button.width >= Math.floor(button.labeledWidth))
+                    if (button.visible) {
+                        tryCompare(button, "compact", true)
+                        verify(button.width >= 24)
+                    }
                 }
                 tryVerify(() => bridge.titleLabel.width > 20)
             } finally {
@@ -1368,21 +1411,24 @@ Item {
             const maximize = bridge.maximizeButton
             const center = findChild(remote, "controlCenterButton")
             tryCompare(remote, "visibility", Window.Maximized)
-            tryCompare(title, "height", 40)
+            tryCompare(title, "height", 48)
             compare(maximize.height, title.height)
 
             remote.showNormal()
             tryCompare(remote, "visibility", Window.Windowed)
-            tryCompare(title, "height", 32)
+            tryCompare(title, "height", 48)
             compare(maximize.height, title.height)
-            compare(title.font.pixelSize, center.contentItem.children[0].font.pixelSize)
+            verify(title.width >= 24)
+            verify(title.mapToItem(remote.contentItem, title.width, 0).x <= center.mapToItem(remote.contentItem, 0, 0).x)
             verify(center.height <= title.height)
             verify(center.availableHeight >= center.implicitContentHeight)
 
             remote.showMaximized()
-            tryCompare(title, "height", 40)
+            tryCompare(title, "height", 48)
             const fullScreen = findChild(remote, "fullScreenButton")
             verify(!!fullScreen, "Object exists")
+            tryCompare(remote, "visibility", Window.Maximized)
+            verify(waitForRendering(fullScreen))
             mouseClick(fullScreen)
             tryCompare(remote, "fullScreen", true)
             tryCompare(title, "visible", false)
@@ -1516,6 +1562,151 @@ Item {
             remote.close()
             tryCompare(bridge, "disconnects", 1)
         }
+        function test_centerCommands() {
+            connectAs(true)
+            tryCompare(remote, "active", true)
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
+            const area = bridge.inputArea
+            const menu = findChild(remote, "controlCenterMenu")
+            const center = findChild(remote, "controlCenterButton")
+            const pause = findChild(menu, "releaseFromCenter")
+            const resume = findChild(remote, "resumeWindowInput")
+            const files = findChild(menu, "transferFromCenter")
+            const original = bridge.videoOptions
+            try {
+                tryCompare(area, "enabled", true)
+                mouseClick(center)
+                tryCompare(menu, "opened", true)
+                mouseClick(pause)
+                tryCompare(menu, "chainVisible", false)
+                tryCompare(resume, "visible", true)
+                compare(area.enabled, false)
+                mouseMove(remote.contentItem, remote.width / 2, remote.height / 2)
+                compare(area.enabled, false)
+                mouseClick(resume)
+                tryCompare(area, "enabled", true)
+                bridge.videoOptions = Object.assign({}, original, {screens: [
+                    {number: 1, slot: -1, current: true, primary: true, width: 1920, height: 1080, refreshMilliHz: 60000},
+                    {number: 2, slot: -1, current: false, primary: false, width: 1280, height: 720, refreshMilliHz: 60000}
+                ]})
+                verify(waitForRendering(center))
+                mouseClick(center)
+                tryCompare(menu, "opened", true)
+                const screens = openDisplayMenu(menu)
+                compare(screens.itemAt(0).checked, true)
+                mouseClick(screens.itemAt(1))
+                tryCompare(bridge, "videoRequest", ["select", 2, -1])
+                tryCompare(menu, "chainVisible", false)
+                mouseClick(center)
+                tryCompare(menu, "opened", true)
+                bridge.videoOptions = Object.assign({}, bridge.videoOptions, {signInDesktop: true})
+                tryCompare(files, "enabled", false)
+                bridge.videoOptions = original
+                tryCompare(files, "enabled", true)
+                mouseClick(files)
+                tryVerify(() => !!bridge.files.targetWindow && bridge.files.targetWindow.visible)
+                bridge.files.targetWindow.close()
+                compare(bridge.disconnects, 0)
+            } finally {
+                bridge.videoOptions = original
+                bridge.videoRequest = []
+            }
+        }
+        function test_statusPlacementSync() {
+            openSettings()
+            const choice = findChild(main, "statusPlacementBox")
+            choice.activated(2)
+            tryCompare(bridge, "statusPlacement", "bottom")
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
+            connectAs(true)
+            tryCompare(remote, "active", true)
+            const footer = findChild(remote, "connectionFooter")
+            const center = findChild(remote, "controlCenterButton")
+            const menu = findChild(remote, "controlCenterMenu")
+            const status = findChild(remote, "connectionStatusBar")
+            const toggle = findChild(remote, "actionLabelToggle")
+            tryCompare(footer, "visible", true)
+            remote.showNormal()
+            tryCompare(remote, "visibility", Window.Windowed)
+            remote.width = 1120
+            remote.height = 710
+            tryCompare(bridge, "fitTitleHeight", 48 + 32)
+            tryVerify(() => Math.abs(bridge.inputArea.height - 630) <= 1)
+            tryCompare(toggle, "visible", true)
+            mouseClick(toggle)
+            tryCompare(bridge, "actionLabelMode", 2)
+            tryCompare(center, "compact", true)
+            verify(waitForRendering(center))
+            mouseClick(center)
+            tryCompare(menu, "opened", true)
+            compare(bridge.inputArea.enabled, false)
+            mouseClick(findChild(menu, "placement_floating"))
+            tryCompare(choice, "currentIndex", 1)
+            tryCompare(footer, "visible", false)
+            compare(status.floating, true)
+            mouseClick(findChild(menu, "placement_title"))
+            tryCompare(choice, "currentIndex", 0)
+            compare(status.inTitle, true)
+            keyClick(Qt.Key_Escape)
+            tryCompare(menu, "chainVisible", false)
+            tryCompare(bridge.inputArea, "enabled", true)
+            compare(bridge.actionLabelMode, 2)
+            remote.showMinimized()
+            tryCompare(remote, "visibility", Window.Minimized)
+            tray.restoreRequested()
+            tryCompare(main, "active", true)
+            const desktop = findChild(main, "openDesktopButton")
+            tryCompare(desktop, "visible", true)
+            mouseClick(desktop)
+            tryCompare(remote, "visibility", Window.Windowed)
+            tryCompare(remote, "active", true)
+            compare(bridge.disconnects, 0)
+        }
+        function test_pinnedToolbarInput() {
+            bridge.statusPlacement = "bottom"
+            bridge.desktopItem.implicitWidth = 1920
+            bridge.desktopItem.implicitHeight = 1080
+            connectAs(true)
+            tryCompare(remote, "active", true)
+            const footer = findChild(remote, "connectionFooter")
+            const status = findChild(remote, "connectionStatusBar")
+            const bar = findChild(remote, "fullScreenBar")
+            const pin = findChild(remote, "pinFullScreenBar")
+            tryCompare(footer, "visible", true)
+            bridge.toggleFullScreenRequested()
+            tryCompare(remote, "fullScreen", true)
+            tryCompare(remote, "switching", false)
+            compare(footer.visible, false)
+            compare(status.floating, true)
+            mouseMove(remote.contentItem, remote.width / 2, 2)
+            tryCompare(bar, "visible", true)
+            verify(waitForRendering(pin))
+            mouseMove(pin)
+            tryCompare(bridge.inputArea, "enabled", false)
+            mouseClick(pin)
+            tryCompare(bar, "pinned", true)
+            mouseMove(remote.contentItem, remote.width / 2, remote.height / 2)
+            tryCompare(bridge.inputArea, "enabled", true)
+            tryCompare(bridge.inputArea, "pointerInVideo", true)
+            compare(bar.visible, true)
+            bridge.capturing = bridge.inputEngaged = true
+            const clicks = bridge.clicks
+            mouseClick(bridge.inputArea)
+            tryCompare(bridge, "clicks", clicks + 1)
+            mouseMove(pin)
+            tryCompare(bridge.inputArea, "enabled", false)
+            mouseClick(pin)
+            tryCompare(bar, "pinned", false)
+            compare(bridge.clicks, clicks + 1)
+            mouseMove(remote.contentItem, remote.width / 2, remote.height / 2)
+            tryCompare(bar, "visible", false)
+            bridge.toggleFullScreenRequested()
+            tryCompare(remote, "fullScreen", false)
+            tryCompare(footer, "visible", true)
+            compare(bridge.statusPlacement, "bottom")
+        }
         function test_fullScreenHint() {
             connectAs(true)
             const hint = findChild(remote, "fullScreenHint")
@@ -1526,7 +1717,7 @@ Item {
             tryCompare(remote, "fullScreen", true)
             mouseMove(remote.contentItem, 100, 100)
             tryCompare(hint, "visible", true)
-            verify(hint.height > 0 && hint.height <= 8 && hint.width < bar.width)
+            tryVerify(() => hint.height > 0 && hint.height <= 8 && hint.width < bar.width)
             verify(Math.abs(hint.mapToItem(remote.contentItem, hint.width / 2, 0).x - remote.width / 2) <= 1)
             mouseMove(hint, hint.width / 2, hint.height - 1)
             tryCompare(bar, "visible", true)

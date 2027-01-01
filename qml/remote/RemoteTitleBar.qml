@@ -9,17 +9,14 @@ ToolBar {
     required property TitleBarActions quickActions
     required property bool menuOpen
     required property real statusWidth
-    readonly property bool compactActions: remainingWidth < quickActions.labeledWidth + centerButton.labeledWidth + 64
-    readonly property bool narrow: width < 740
-    readonly property real reservedTitleWidth: narrow ? 24 : 32
-    readonly property real captionWidth: narrow ? 34 : 46
-    readonly property real remainingWidth: width - statusWidth - 3 * captionWidth - centerButton.Layout.rightMargin
+    readonly property bool narrow: width <= 900
+    readonly property real captionWidth: narrow ? 32 : 46
+    readonly property real statusX: statusSlot.x
     readonly property bool maximized: targetWindow.visibility === Window.Maximized
-    readonly property alias dragRegion: title
+    readonly property Item dragRegion: quickActions.dragRegion
     readonly property alias maximizeButton: maximize
-    signal controlCenterRequested(Item button)
 
-    implicitHeight: Math.max(maximized ? 40 : 32, titleRow.implicitHeight)
+    implicitHeight: 48
     topPadding: 0
     bottomPadding: 0
     leftPadding: 0
@@ -33,57 +30,48 @@ ToolBar {
     }
 
     RowLayout {
-        id: titleRow
         anchors.fill: parent
         spacing: 0
         opacity: bar.targetWindow.active || bar.menuOpen ? 1 : 0.65
 
-        Label {
-            id: title
-            Layout.leftMargin: bar.statusWidth
-            leftPadding: 10
-            rightPadding: 8
-            verticalAlignment: Text.AlignVCenter
-            text: bar.targetWindow.title
-            textFormat: Text.PlainText
-            elide: Text.ElideRight
-            Layout.fillWidth: true
-            Layout.fillHeight: true
+        Image {
+            Layout.leftMargin: bar.narrow ? 6 : 12
+            source: Qt.resolvedUrl(".").toString().startsWith("qrc:") ? "qrc:/assets/Kivovik.svg" : "../../assets/Kivovik.svg"
+            sourceSize: Qt.size(18, 18)
+            Accessible.ignored: true
         }
-        LayoutItemProxy { target: bar.quickActions }
-        ToolButton {
-            id: centerButton
-            objectName: "controlCenterButton"
-            enabled: bar.quickActions.enabled
-            readonly property real labeledWidth: centerText.implicitWidth + 30
-            readonly property bool compact: bar.remainingWidth < bar.quickActions.implicitWidth + labeledWidth + bar.reservedTitleWidth
-            text: qsTr("控制中心")
-            Accessible.name: text
-            ToolTip.visible: compact && (hovered || visualFocus)
+        Label {
+            id: peer
+            Layout.leftMargin: bar.narrow ? 5 : 8
+            Layout.rightMargin: bar.narrow ? 5 : 10
+            Layout.maximumWidth: bar.narrow ? 52 : Math.min(144, bar.width * 0.08)
+            text: bar.quickActions.bridge.peerName
+            textFormat: Text.PlainText
+            font.weight: Font.DemiBold
+            elide: Text.ElideRight
+            ToolTip.visible: truncated && hover.hovered
+            ToolTip.delay: 350
             ToolTip.text: text
-            onClicked: bar.controlCenterRequested(centerButton)
-            leftPadding: compact ? 8 : 6
-            rightPadding: leftPadding
-            topPadding: bar.maximized ? 8 : 4
-            bottomPadding: topPadding
-            implicitHeight: implicitContentHeight + topPadding + bottomPadding
+            HoverHandler { id: hover }
+        }
+        Item {
+            id: statusSlot
+            Layout.preferredWidth: bar.statusWidth
+        }
+        Rectangle {
+            visible: bar.statusWidth > 0 && bar.quickActions.screenTabs.available
+            Layout.leftMargin: bar.narrow ? 4 : 10
+            Layout.rightMargin: bar.narrow ? 4 : 10
+            implicitWidth: 1
+            implicitHeight: 20
+            color: Qt.alpha(bar.palette.windowText, 0.16)
+        }
+        LayoutItemProxy {
+            target: bar.quickActions
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            Layout.fillHeight: true
             Layout.rightMargin: bar.narrow ? 4 : 8
-
-            contentItem: RowLayout {
-                spacing: 8
-                Label {
-                    id: centerText
-                    visible: !centerButton.compact
-                    text: centerButton.text
-                    Accessible.ignored: true
-                }
-                Label {
-                    text: centerButton.compact ? "\ue713" : "\ue70d"
-                    font.family: "Segoe Fluent Icons"
-                    font.pixelSize: centerButton.compact ? 16 : 10
-                    Accessible.ignored: true
-                }
-            }
         }
         CaptionButton {
             Layout.preferredWidth: bar.captionWidth

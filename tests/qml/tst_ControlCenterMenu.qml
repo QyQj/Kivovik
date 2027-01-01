@@ -25,6 +25,7 @@ Item {
         property bool videoSettingsPending: false
         property string videoSettingsNotice: ""
         property int shortcutMode: 0
+        property string statusPlacement: "title"
         property int preferredMouseMode: 0
         property int gameTurnMode: 3
         property bool cursorTurnAvailable: true
@@ -35,6 +36,7 @@ Item {
         property var requests: []
         property var videoOptions: ({})
         function release() { releases++ }
+        function disconnectSession() { requests = [["disconnect"]] }
         function changeVideoResolution(width, height) { requests = [["resolution", width, height]] }
         function changeCaptureBackend(value) { requests = [["capture", value]] }
         function changeEncodeSkipping(value) { requests = [["encodeSkipping", value]]; videoSettingsPending = true }
@@ -47,7 +49,12 @@ Item {
     Window { id: testWindow; width: 1000; height: 720 }
     Component {
         id: menuComponent
-        ControlCenterMenu { bridge: testBridge; targetWindow: testWindow }
+        ControlCenterMenu {
+            bridge: testBridge
+            targetWindow: testWindow
+            inputPaused: false
+            screenTabs: ScreenTabs { bridge: testBridge; visible: false }
+        }
     }
     Component { id: bitrateComponent; BitrateMenu { bridge: testBridge } }
     Component { id: frameRateComponent; FrameRateMenu { bridge: testBridge } }
@@ -69,6 +76,7 @@ Item {
             testBridge.cursorTurnAvailable = true
             testBridge.rawTurnAvailable = true
             testBridge.shortcutMode = 0
+            testBridge.statusPlacement = "title"
             testBridge.requests = []
             testBridge.gameMouseSpeedPercent = 100
             testBridge.videoSettingsPending = false
@@ -91,12 +99,15 @@ Item {
             tryCompare(menu, "opened", true)
             return menu
         }
-        function qualityMenu(menu) {
-            const quality = menu.menuAt(1)
-            verify(!!quality, "Object exists")
-            mouseClick(menu.itemAt(1))
-            tryCompare(quality, "opened", true)
-            return quality
+        function openSection(menu, title) {
+            for (let i = 0; i < menu.count; ++i) {
+                const section = menu.menuAt(i)
+                if (!section || section.title !== title) continue
+                mouseClick(menu.itemAt(i))
+                tryCompare(section, "opened", true)
+                return section
+            }
+            fail("No menu section " + title)
         }
         function clickOutside(menu) {
             const point = Qt.point(menu.margins / 2, Math.min(root.height, root.Window.window.height) / 2)
@@ -107,21 +118,18 @@ Item {
         function test_audioQualitySelection() {
             testBridge.audioAllowed = true
             const menu = openMenu()
-            const sound = menu.menuAt(5)
-            verify(!!sound, "Sound menu exists")
-            mouseClick(menu.itemAt(5))
-            tryCompare(sound, "opened", true)
-            const quality = sound.menuAt(2)
+            const sound = openSection(menu, qsTr("键鼠与声音"))
+            const quality = sound.menuAt(9)
             verify(!!quality, "Audio quality menu exists")
             compare(quality.enabled, false)
             testBridge.adaptiveAudio = true
             tryCompare(quality, "enabled", true)
-            mouseClick(sound.itemAt(2))
+            mouseClick(sound.itemAt(9))
             tryCompare(quality, "opened", true)
             mouseClick(quality.itemAt(2))
             tryCompare(testBridge, "audioPreference", 2)
             testBridge.audioStatus = "播放中 · 标准 · 128 kbps"
-            tryCompare(sound.itemAt(0), "text", testBridge.audioStatus)
+            tryCompare(sound.itemAt(7), "text", testBridge.audioStatus)
             compare(quality.selectedValue, 2)
         }
         function test_audioPermissionAndPlayback_data() {
@@ -129,11 +137,8 @@ Item {
         }
         function test_audioPermissionAndPlayback(data) {
             const menu = openMenu()
-            const sound = menu.menuAt(5)
-            verify(!!sound, "Sound menu exists")
-            mouseClick(menu.itemAt(5))
-            tryCompare(sound, "opened", true)
-            const toggle = sound.itemAt(1)
+            const sound = openSection(menu, qsTr("键鼠与声音"))
+            const toggle = findChild(sound, "playSystemAudio")
             verify(!!toggle, "Playback toggle exists")
             compare(toggle.enabled, false)
             testBridge.audioAllowed = true
@@ -157,7 +162,7 @@ Item {
                 codec: data.codec, codecs: [{label: data.label, value: data.codec, hardware: true, software: true}]
             })
             const menu = openMenu()
-            const quality = qualityMenu(menu)
+            const quality = openSection(menu, qsTr("画质与编码"))
             const chroma = quality.menuAt(0)
             verify(!!chroma, "Object exists")
             mouseClick(quality.itemAt(0))
@@ -180,10 +185,7 @@ Item {
                 codecs: [testBridge.videoOptions.codecs[0], {label: data.label, value: data.codec, hardware: true, software: true}]
             })
             const menu = openMenu()
-            const encoder = menu.menuAt(3)
-            verify(!!encoder, "Object exists")
-            mouseClick(menu.itemAt(3))
-            tryCompare(encoder, "opened", true)
+            const encoder = openSection(openSection(menu, qsTr("画质与编码")), qsTr("编码"))
             const formats = encoder.menuAt(0)
             verify(!!formats, "Object exists")
             mouseClick(encoder.itemAt(0))
@@ -224,10 +226,7 @@ Item {
         function test_mouseModeChoice() {
             testBridge.gameMouseSpeedPercent = 45
             const menu = openMenu()
-            const peripherals = menu.menuAt(4)
-            verify(!!peripherals, "Object exists")
-            mouseClick(menu.itemAt(4))
-            tryCompare(peripherals, "opened", true)
+            const peripherals = openSection(menu, qsTr("键鼠与声音"))
             const modes = peripherals.menuAt(0)
             verify(!!modes, "Object exists")
             tryCompare(modes, "title", qsTr("鼠标模式"))
@@ -254,10 +253,7 @@ Item {
             testBridge.preferredMouseMode = 2
             testBridge.gameMouseSpeedPercent = 55
             const menu = openMenu()
-            const peripherals = menu.menuAt(4)
-            verify(!!peripherals, "Object exists")
-            mouseClick(menu.itemAt(4))
-            tryCompare(peripherals, "opened", true)
+            const peripherals = openSection(menu, qsTr("键鼠与声音"))
             const turns = peripherals.menuAt(4)
             verify(!!turns, "Object exists")
             tryCompare(turns, "title", qsTr("游戏右键转向"))
@@ -291,9 +287,7 @@ Item {
         }
         function test_shortcutChoice() {
             const menu = openMenu()
-            const peripherals = menu.menuAt(4)
-            mouseClick(menu.itemAt(4))
-            tryCompare(peripherals, "opened", true)
+            const peripherals = openSection(menu, qsTr("键鼠与声音"))
             const shortcuts = peripherals.menuAt(5)
             mouseClick(peripherals.itemAt(5))
             tryCompare(shortcuts, "opened", true)
@@ -316,10 +310,7 @@ Item {
                 canUseDxgi: data.dxgi, canUseWgc: data.wgc, capture: data.wgc || !data.dxgi ? 0 : 1
             })
             const menu = openMenu()
-            const capture = menu.menuAt(2)
-            verify(!!capture, "Capture menu exists")
-            mouseClick(menu.itemAt(2))
-            tryCompare(capture, "opened", true)
+            const capture = openSection(openSection(menu, qsTr("画质与编码")), qsTr("桌面采集"))
             if (!data.dxgi && !data.wgc) {
                 compare(capture.count, 1)
                 compare(capture.itemAt(0).text, qsTr("GDI 软件采集"))
@@ -342,21 +333,57 @@ Item {
                 if (submenu)
                     groups.push(submenu.title)
             }
-            compare(groups, ["画质", "桌面采集", "编码", "外设", "声音", "窗口", "工具"])
-            compare(menu.count, 12)
-            compare(menu.itemAt(9).visible, false)
-            compare(menu.itemAt(8).text, qsTr("虚拟屏与隐私…"))
+            compare(groups, ["分辨率  ·  1920 × 1080", "帧率上限  ·  60 FPS", "码率上限  ·  12 Mbps",
+                             "画质与编码", "屏幕与隐私", "键鼠与声音", "工具"])
+            compare(findChild(menu, "restoreAllScreens").visible, false)
+            compare(findChild(menu, "virtualDisplaySettings").text, qsTr("虚拟屏与隐私…"))
             compare(menu.itemAt(menu.count - 1).text, qsTr("断开连接"))
-            const quality = qualityMenu(menu)
-            compare(quality.count, 5)
+            const quality = openSection(menu, qsTr("画质与编码"))
+            compare(quality.count, 7)
             compare(quality.menuAt(0).title, qsTr("色度采样"))
             compare(quality.itemAt(1).text, qsTr("静止区域优先"))
             clickOutside(menu)
             compare(testBridge.releases, 1)
         }
+        function test_statusPlacement() {
+            const menu = openMenu()
+            const title = findChild(menu, "placement_title")
+            const floating = findChild(menu, "placement_floating")
+            const bottom = findChild(menu, "placement_bottom")
+            verify(!!title && !!floating && !!bottom)
+            compare(title.checked, true)
+            mouseClick(floating)
+            tryCompare(testBridge, "statusPlacement", "floating")
+            compare(menu.opened, true)
+            floating.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Right)
+            tryCompare(bottom, "activeFocus", true)
+            keyClick(Qt.Key_Space)
+            tryCompare(testBridge, "statusPlacement", "bottom")
+            compare(bottom.checked, true)
+            compare(floating.checked, false)
+            testBridge.statusPlacement = "title"
+            tryCompare(title, "checked", true)
+            compare(testBridge.requests.length, 0)
+        }
+        function test_qualityShortcuts_data() {
+            return [{tag: "resolution", index: 2, option: 0, request: ["resolution", 1920, 1080]},
+                    {tag: "fps", index: 3, option: 1, request: ["fps", 30]},
+                    {tag: "bitrate", index: 4, option: 2, request: ["bitrate", 14, false]}]
+        }
+        function test_qualityShortcuts(data) {
+            const menu = openMenu()
+            const choices = menu.menuAt(data.index)
+            verify(!!choices)
+            mouseClick(menu.itemAt(data.index))
+            tryCompare(choices, "opened", true)
+            mouseClick(choices.itemAt(data.option))
+            tryCompare(testBridge, "requests", [data.request])
+            compare(testBridge.releases, 1)
+        }
         function test_encodeSkipping() {
             const menu = openMenu()
-            const quality = qualityMenu(menu)
+            const quality = openSection(menu, qsTr("画质与编码"))
             const encode = quality.itemAt(2)
             verify(!!encode, "Encode skipping control exists")
             compare(encode.text, qsTr("允许编码跳帧"))
@@ -381,7 +408,7 @@ Item {
         }
         function test_independentFrameSkipping() {
             const menu = openMenu()
-            const quality = qualityMenu(menu)
+            const quality = openSection(menu, qsTr("画质与编码"))
             const decode = quality.itemAt(3)
             const render = quality.itemAt(4)
             verify(!!decode && !!render, "Both frame skipping controls exist")
@@ -444,7 +471,7 @@ Item {
         function test_positionAfterSettingsReply() {
             testBridge.videoSettingsPending = true
             const menu = openMenu()
-            const quality = menu.itemAt(1)
+            const quality = menu.itemAt(2)
             const disconnect = menu.itemAt(menu.count - 1)
             verify(!!quality && !!disconnect, "Menu actions exist")
             const beforeQuality = quality.mapToItem(root, 0, 0)
@@ -480,9 +507,7 @@ Item {
         }
         function test_outsideClickIsConsumed() {
             const menu = openMenu()
-            const peripherals = menu.menuAt(4)
-            mouseClick(menu.itemAt(4))
-            tryCompare(peripherals, "opened", true)
+            const peripherals = openSection(menu, qsTr("键鼠与声音"))
             const slider = openSlider(peripherals, 2)
             keyClick(Qt.Key_End)
             compare(slider.value, 300)
@@ -535,10 +560,7 @@ Item {
 
         function test_mouseSpeedSlider() {
             const menu = openMenu()
-            const peripherals = menu.menuAt(4)
-            verify(!!peripherals, "Object exists")
-            mouseClick(menu.itemAt(4))
-            tryCompare(peripherals, "opened", true)
+            const peripherals = openSection(menu, qsTr("键鼠与声音"))
             const slider = openSlider(peripherals, 2)
             compare(slider.value, 100)
             keyClick(Qt.Key_Home)
@@ -561,6 +583,20 @@ Item {
             tryCompare(testBridge, "gameMouseSpeedPercent", 100)
             compare(menu.chainVisible, true)
             clickOutside(menu)
+        }
+        function test_smallWindowCommands() {
+            root.Window.window.height = 360
+            const menu = openMenu()
+            verify(menu.height <= 344)
+            mouseWheel(menu.contentItem, 100, 150, 0, -1200)
+            tryVerify(() => menu.contentItem.contentY > 0)
+            tryCompare(menu.contentItem, "moving", false)
+            const disconnect = findChild(menu, "disconnectSession")
+            const point = disconnect.mapToItem(menu.contentItem, 0, 0)
+            verify(point.y >= 0 && point.y + disconnect.height <= menu.contentItem.height)
+            mouseClick(disconnect)
+            tryCompare(testBridge, "requests", [["disconnect"]])
+            compare(root.clicks, 0)
         }
         function test_smallWindowScrolling() {
             root.Window.window.height = 360
@@ -587,13 +623,13 @@ Item {
             menu.forceActiveFocus()
             keyClick(Qt.Key_Down)
             keyClick(Qt.Key_Right)
-            const quality = menu.menuAt(1)
-            tryCompare(quality, "opened", true)
-            const pos = quality.contentItem.mapToItem(root, 0, 0)
+            const resolution = menu.menuAt(2)
+            tryCompare(resolution, "opened", true)
+            const pos = resolution.contentItem.mapToItem(root, 0, 0)
             verify(pos.x >= 0)
-            verify(pos.x + quality.contentItem.width <= root.width)
+            verify(pos.x + resolution.contentItem.width <= root.width)
             keyClick(Qt.Key_Escape)
-            tryCompare(quality, "visible", false)
+            tryCompare(resolution, "visible", false)
             compare(menu.chainVisible, true)
             keyClick(Qt.Key_Escape)
             tryCompare(menu, "chainVisible", false)
