@@ -145,6 +145,7 @@ void checkSessionReconnect()
     }, "Close stale TLS and attempt a redial after ten seconds");
     waitFor(controller, host, [&] { return controller.status().reconnectAttempts == 2; },
             "Retry after a refused connection");
+    require(controller.status().peerId == host.deviceId(), "Keep the paired target during a redial");
     host.setListening(false);
     require(host.setListening(true, target, ListenScope::loopback), "Restore the original endpoint without the relay");
     waitFor(controller, host, [&] {
@@ -179,7 +180,8 @@ void checkSessionReconnect()
     host.disconnect();
     waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; },
             "A deliberate host disconnect must stop recovery");
-    require(controller.status().recovery == RecoveryStage::none, "Do not retry after deliberate disconnect");
+    require(controller.status().recovery == RecoveryStage::none && controller.status().peerId.empty(),
+            "A deliberate disconnect clears the peer and stops retries");
 
     host.setListening(false);
     {

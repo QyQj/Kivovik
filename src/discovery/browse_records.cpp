@@ -147,10 +147,10 @@ public:
         }
 
         std::vector<NearbyDevice> devices;
-        const auto append = [&](const Entry& entry) {
-            devices.push_back({entry.name, entry.name.substr(0, entry.name.find(L'.'))});
+        const auto append = [&](const Entry& entry, std::wstring_view id = {}) {
+            devices.push_back({entry.name, entry.name.substr(0, entry.name.find(L'.')), std::string(id.begin(), id.end())});
         };
-        for (const auto& [id, entry] : byId) append(*entry);
+        for (const auto& [id, entry] : byId) append(*entry, id);
         for (const auto& [name, entry] : pending)
             if (!identifiedNames.contains(name)) append(*entry);
         std::ranges::sort(devices, {}, &NearbyDevice::displayName);

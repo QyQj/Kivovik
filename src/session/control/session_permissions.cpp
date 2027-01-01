@@ -61,7 +61,7 @@ void Session::forget(std::string_view deviceId)
     }
     const QByteArray id(deviceId.data(), static_cast<qsizetype>(deviceId.size()));
     impl->store.remove(impl->peerGroup(id).chopped(1));
-    if (impl->remoteId == id || (impl->reconnect && impl->reconnect->device == deviceId))
+    if (impl->expectedDevice == deviceId || impl->remoteId == id || (impl->reconnect && impl->reconnect->device == deviceId))
         impl->endByUser(L"已取消配对。");
     if (!impl->persist()) {
         setListening(false);

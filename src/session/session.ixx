@@ -132,6 +132,7 @@ struct SessionStatus {
     std::uint64_t clipboardSession = 0;
     std::uint64_t clipboardRevision = 0;
     std::wstring peerName;
+    std::string peerId;
     std::string pairingCode;
     std::wstring message;
     std::wstring inputMessage;

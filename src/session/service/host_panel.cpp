@@ -140,10 +140,12 @@ public:
         if (version != shared.updated.load()) return false;
         remote = next;
         remote.channel.back() = 0;
+        remote.peer.back() = 0;
         status.trayChannel = unlocked ? remote.channel.data() : L"";
         status.state = remote.state;
         status.listenEnabled = remote.listening;
         status.peerName = remote.name.data();
+        status.peerId = remote.state == SessionState::hosting ? remote.peer.data() : "";
         status.pairingCode = remote.code.data();
         status.message = remote.message.data();
         status.signInDesktop = remote.signIn;

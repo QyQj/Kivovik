@@ -14,6 +14,7 @@ struct Endpoint {
 struct NearbyDevice {
     std::wstring serviceName;
     std::wstring displayName;
+    std::string deviceId;
 };
 
 struct ResolvedDevice {

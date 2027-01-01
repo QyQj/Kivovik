@@ -42,7 +42,8 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
 
     BrowseRecords records;
     records.update(&ptr, now);
-    if (records.resolve(service, now) || records.nearby(L"other", now).size() != 1)
+    const auto pending = records.nearby(L"other", now);
+    if (records.resolve(service, now) || pending.size() != 1 || !pending.front().deviceId.empty())
         throw std::runtime_error("Browse PTR alone must remain visible and require resolution");
     wchar_t alias[] = L"Host [12345678] (2)._kivovik._tcp.local.";
     wchar_t another[] = L"HOST [12345678]-3._KIVOVIK._TCP.LOCAL";
@@ -60,7 +61,8 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
         || (*device)->deviceId != std::string(selfId.begin(), selfId.end()) || !records.nearby(selfId, now).empty())
         throw std::runtime_error("Use the advertised host, port and identity on click");
     const auto partial = records.nearby(L"other", now);
-    if (partial.size() != 1 || partial.front().serviceName != L"Host [12345678]._kivovik._tcp.local")
+    if (partial.size() != 1 || partial.front().deviceId != (*device)->deviceId
+        || partial.front().serviceName != L"Host [12345678]._kivovik._tcp.local")
         throw std::runtime_error("Keep the identified service when another alias only has PTR");
     // A single callback can include two aliases with the same identity and timestamp.
     // The suffixed name sorts first, but only the original still has a usable endpoint.
@@ -88,7 +90,9 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
         throw std::runtime_error("Merge aliases by full identity and use the latest announcement");
     id.back() = L'b';
     records.update(&txt, now + 2s);
-    if (records.nearby(selfId, now + 2s).size() != 1 || records.nearby(L"other", now + 2s).size() != 2)
+    const auto sameTag = records.nearby(L"other", now + 2s);
+    if (records.nearby(selfId, now + 2s).size() != 1 || sameTag.size() != 2
+        || sameTag[0].deviceId.empty() || sameTag[1].deviceId.empty() || sameTag[0].deviceId == sameTag[1].deviceId)
         throw std::runtime_error("Keep different full identities that share a short identifier");
     id.back() = L'a';
     ptr.pNext = nullptr;
@@ -96,6 +100,13 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
     records.update(&ptr, now + 3s);
     ptr.Data.PTR.pNameHost = service;
     txt.pName = service;
+    txt.dwTtl = 1;
+    records.update(&txt, now);
+    const auto expired = records.nearby(L"other", now + 4s);
+    if (expired.size() != 1 || !expired.front().deviceId.empty())
+        throw std::runtime_error("An expired TXT record cannot identify a paired device");
+    txt.dwTtl = 4500;
+    records.update(&txt, now);
     if (records.resolve(service, now + 60s))
         throw std::runtime_error("A long-lived PTR must not extend the IPv4 address lifetime");
     txt.Data.TXT.pStringArray[0] = invalidVersion.data();
@@ -107,7 +118,8 @@ extern "C" void checkDiscoveryRecords() noexcept(false)
     id[3] = L'X';
     records.update(&txt, now);
     const auto invalidIdentity = records.resolve(service, now);
-    if (!invalidIdentity || *invalidIdentity)
+    const auto unidentified = records.nearby(L"other", now);
+    if (!invalidIdentity || *invalidIdentity || unidentified.size() != 1 || !unidentified.front().deviceId.empty())
         throw std::runtime_error("Reject invalid TXT identities");
     ptr.dwTtl = 0;
     records.update(&ptr, now);

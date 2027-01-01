@@ -64,6 +64,7 @@ void session_detail::Context::transportLost(std::wstring message, bool upgrading
     view.waitingForUpgrade = reconnect->upgrade;
     view.state = SessionState::connecting;
     view.peerName = reconnect->name;
+    view.peerId = reconnect->device;
     view.reconnectAttempts = reconnect->attempts;
     const auto now = Clock::now();
     view.recoverySeconds = reconnect->remaining(now);
@@ -108,6 +109,7 @@ void session_detail::Context::updateRecovery(Clock::time_point now)
     if (!view.recoverySeconds && (!restoring || frameTimedOut)) {
         closeConnection(reconnect->upgrade ? L"等待被控端升级超时。" : L"自动重连超时。", false);
         view.peerName = reconnect->name;
+        view.peerId = reconnect->device;
         view.recovery = RecoveryStage::expired;
         view.reconnectAttempts = reconnect->attempts;
         return;

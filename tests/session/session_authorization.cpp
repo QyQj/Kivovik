@@ -41,12 +41,15 @@ void checkDefaultAuthorization()
     waitFor(controller, host, [&] {
         return controller.status().state == SessionState::pairing && host.status().state == SessionState::pairing;
     }, "Automatic authorization still requires device pairing");
+    require(controller.status().peerId.empty() && host.status().peerId.empty(), "No active peer before authorization");
     require(!host.needsDesktopFrame(), "Do not capture before pairing");
     controller.confirmPairing(true);
     host.confirmPairing(true);
     waitFor(controller, host, [&] {
         return controller.status().state == SessionState::controlling && host.status().state == SessionState::hosting;
     }, "Pairing grants remote control without a separate approval");
+    require(controller.status().peerId == host.deviceId() && host.status().peerId == controller.deviceId(),
+            "Both roles expose the authenticated device identity");
     for (const auto invalid : {"", "/", "wrong", "peers/other"}) {
         host.forget(invalid);
         host.revoke(invalid);
@@ -84,6 +87,7 @@ void checkDefaultAuthorization()
 
     host.revoke(controller.deviceId());
     waitFor(controller, host, [&] { return controller.status().state == SessionState::idle; }, "Revoke a default grant");
+    require(controller.status().peerId.empty() && host.status().peerId.empty(), "Revocation clears the active peer");
     if (supportsTimerPolicy) {
         const auto idle = readPolicy();
         require((idle.ControlMask & timer) && (idle.StateMask & timer), "Restore the previous timer policy after revocation");
@@ -119,6 +123,11 @@ void checkDefaultAuthorization()
         controller.disconnect();
         waitFor(controller, host, [&] { return host.status().state == SessionState::idle; }, "End the re-paired session");
     }
+    controller.connect({"127.0.0.1", port}, host.deviceId());
+    require(controller.status().state == SessionState::connecting, "Dial the selected paired device");
+    controller.forget(host.deviceId());
+    require(controller.status().state == SessionState::idle && controller.status().peerId.empty()
+            && controller.trustedDevices().empty(), "Forgetting the target cancels the dial before TLS identifies it");
 }
 
 void checkChromaSession()

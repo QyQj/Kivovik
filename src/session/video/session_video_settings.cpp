@@ -443,6 +443,7 @@ void session_detail::Context::startActiveSession()
 {
     timerPeriodActive = timeBeginPeriod(1) == TIMERR_NOERROR;
     view.state = incoming ? SessionState::hosting : SessionState::controlling;
+    view.peerId = remoteId.toStdString();
     if (peerClipboard) view.clipboardSession = nextClipboardSession++;
     updateDesktopMessage();
     if (!incoming) {
